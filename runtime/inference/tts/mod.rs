@@ -18,6 +18,7 @@ mod pcm;
 use crate::protocol::pocket::READY;
 use crate::{
     InferenceError,
+    models::catalog::{Bound, Speech},
     protocol::pocket::MAX_TEXT_BYTES,
     workers::{Job, Lease},
 };
@@ -74,7 +75,7 @@ impl<'a> Reading<'a> {
 impl crate::Runtime {
     pub fn speak(
         &self,
-        binding: &'static crate::models::catalog::Speech,
+        binding: &Bound<Speech>,
         input: &str,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Reading<'_>> {
@@ -83,7 +84,7 @@ impl crate::Runtime {
 
     pub fn speak_language(
         &self,
-        binding: &'static crate::models::catalog::Speech,
+        binding: &Bound<Speech>,
         input: &str,
         language: Option<&str>,
         check: &dyn Fn() -> Result<()>,
@@ -95,7 +96,7 @@ impl crate::Runtime {
 impl crate::workers::Executor {
     pub(crate) fn speak(
         &self,
-        binding: &'static crate::models::catalog::Speech,
+        binding: &Bound<Speech>,
         input: &str,
         language: Option<&str>,
         check: &dyn Fn() -> Result<()>,
@@ -114,7 +115,11 @@ impl crate::workers::Executor {
             Synth::Pocket(_) | Synth::Phonon => input.as_bytes(),
             Synth::Qwen => {
                 // Omitted language preserves the selected speaker's dialect.
-                framed = format!("{}:{}\0{input}", binding.voice, language.unwrap_or("auto"));
+                framed = format!(
+                    "{}:{}\0{input}",
+                    binding.worker_voice(),
+                    language.unwrap_or("auto")
+                );
                 framed.as_bytes()
             }
             _ => {
@@ -124,7 +129,7 @@ impl crate::workers::Executor {
             }
         };
         Reading::begin(
-            self.lease(Model::Speech(binding.worker_binding()), check)?,
+            self.lease(&Model::Speech(binding.worker_binding()), check)?,
             data,
             check,
         )

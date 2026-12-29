@@ -189,7 +189,7 @@ fn a_single_reference_request_selects_its_worker_and_never_returns_a_voice_id() 
         let root = cache();
         let runtime = Arc::new(Runtime::with_workers(
             &root,
-            vec![(model, loaded_reader()?)],
+            vec![(model.clone(), loaded_reader()?)],
         ));
         let door = Door::open(&Options::loopback(0), &root, runtime.clone())?;
         let link = &door.links.here;
@@ -206,7 +206,7 @@ fn a_single_reference_request_selects_its_worker_and_never_returns_a_voice_id() 
             ],
             &silence(16_000, 3),
         );
-        assert!(!runtime.state(model).1);
+        assert!(!runtime.state(&model).1);
         drop(door);
         fs::remove_dir_all(root)?;
         if input == "no audio" {
@@ -252,12 +252,12 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
         return Ok(());
     }
     let binding = catalog::speech(POCKET, None).unwrap();
-    let model = Model::Speech(binding);
+    let model = Model::Speech(binding.clone());
     for failure in ["dirty", "no audio", "cancel"] {
         let root = cache();
         let runtime = Arc::new(Runtime::with_workers(
             &root,
-            vec![(model, loaded_reader()?)],
+            vec![(model.clone(), loaded_reader()?)],
         ));
         let door = Door::open(&Options::loopback(0), &root, runtime.clone())?;
         let link = &door.links.here;
@@ -289,7 +289,7 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
                 assert!(reply.contains("\r\nx-should-retry: false\r\n"));
             }
             _ => {
-                let active = runtime.speak(binding, "cooperate", &|| Ok(()))?;
+                let active = runtime.speak(&binding, "cooperate", &|| Ok(()))?;
                 let busy = read("clean", false);
                 api_error(&busy, 409, "busy");
                 assert!(busy.contains("\r\nx-should-retry: false\r\n"));
@@ -302,10 +302,10 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
                 client.write_all((post("no audio", false) + &"\r\n".repeat(2048)).as_bytes())?;
                 client.shutdown(Shutdown::Write)?;
                 accept(listener.accept()?.0, &door.desk.upgrade().unwrap())?;
-                assert!(runtime.state(model).1);
+                assert!(runtime.state(&model).1);
 
                 let left = std::cell::Cell::new(false);
-                let reading = runtime.speak(binding, "clean", &|| {
+                let reading = runtime.speak(&binding, "clean", &|| {
                     ensure!(!left.replace(true), Cancelled);
                     Ok(())
                 });
@@ -313,7 +313,7 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
                 assert!(read("clean", false).ends_with("\x01\x02"));
             }
         }
-        assert_eq!(runtime.state(model).1, failure == "cancel");
+        assert_eq!(runtime.state(&model).1, failure == "cancel");
         drop(door);
         fs::remove_dir_all(root)?;
     }

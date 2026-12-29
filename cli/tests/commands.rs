@@ -48,7 +48,7 @@ fn refused_commands_and_options_leave_no_cache() {
         help.contains("Usage: boubou") && !help.contains('\u{1b}'),
         "{help}"
     );
-    for command in ["run", "serve", "pull", "doctor", "list"] {
+    for command in ["run", "pin", "forget", "serve", "pull", "doctor", "list"] {
         assert!(help.contains(&format!("  {command} ")), "{help}");
     }
     for retired in ["ask", "devices", "clone", "voices"] {

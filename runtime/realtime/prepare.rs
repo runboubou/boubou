@@ -128,10 +128,11 @@ impl State {
         edit: &Update,
         isolated_audio: Option<bool>,
     ) -> Result<Settings, InvalidSetting> {
-        let settings = base.change(edit, self.models, isolated_audio)?;
+        let settings = base.change(edit, &self.models, isolated_audio)?;
         if settings.voice != self.settings.voice
             && settings
                 .voice
+                .as_ref()
                 .is_some_and(|voice| self.jobs.missing_voice(voice))
         {
             return Err(InvalidSetting {

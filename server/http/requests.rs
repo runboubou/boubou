@@ -223,7 +223,8 @@ impl Request<'_, '_> {
                 return Refusal::ShuttingDown.send(&mut client, self.cors, self.parsed);
             };
             let visitor = RefCell::new(&mut client);
-            let result = self.desk.runtime.detect(binding, form.file, &|| {
+            let model = binding.id();
+            let result = self.desk.runtime.detect(&binding, form.file, &|| {
                 self.waiting(&mut *visitor.borrow_mut(), &self.desk.cancelled)
             });
             let body = match result {
@@ -270,7 +271,7 @@ impl Request<'_, '_> {
             Ok(binding) => binding,
             Err(cause) => return self.unsupported(&mut client, cause),
         };
-        self.transcription(client, binding, &form)
+        self.transcription(client, &binding, &form)
     }
 }
 

@@ -81,6 +81,59 @@ fn worker_lifetime_follows_its_host() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_worker_cannot_survive_by_leaving_its_group() -> Result<()> {
+    const ROLE: &str = "BOUBOU_TEST_LEAVING_WORKER";
+    let role = std::env::var(ROLE);
+    if role.as_deref() == Ok("worker") {
+        // SAFETY: descriptor 4 is this worker's channel. The other calls only
+        // move this process to the group of the host, as confined code still can.
+        let mut channel = unsafe {
+            assert_eq!(libc::setpgid(0, libc::getpgid(libc::getppid())), 0);
+            File::from_raw_fd(4)
+        };
+        channel.write_all(b"1")?;
+        thread::sleep(Duration::from_secs(10));
+        return Ok(());
+    }
+    let test = std::env::current_exe()?;
+    let name = thread::current().name().unwrap().to_owned();
+    let start = || -> Result<Server> {
+        let mut command = Server::command(&test);
+        command.args(["--exact", &name]).env(ROLE, "worker");
+        // The host's output ends only when the worker and its watcher exit.
+        inherit(&mut command, 1, None)?;
+        let worker = Server::native(command, File::open("/dev/null")?)?;
+        worker
+            .stream()
+            .set_read_timeout(Some(Duration::from_secs(5)))?;
+        worker.stream().read_exact(&mut [0])?;
+        Ok(worker)
+    };
+    if role.is_ok() {
+        let _worker = start()?;
+        std::io::stderr().write_all(b"1")?;
+        std::io::stdin().read_exact(&mut [0])?;
+        return Ok(());
+    }
+
+    start()?.stop()?;
+    let mut host = Command::new(&test)
+        .args(["--exact", &name, "--nocapture"])
+        .env(ROLE, "host")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    host.stderr.take().unwrap().read_exact(&mut [0])?;
+    host.kill()?;
+    let killed = Instant::now();
+    host.stdout.take().unwrap().read_to_end(&mut Vec::new())?;
+    host.wait()?;
+    assert!(killed.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_process_is_gone_only_when_its_last_thread_is() {
@@ -172,5 +225,57 @@ fn startup_cancellation_stops_a_worker_that_never_becomes_ready() -> Result<()> 
     cancel.join().unwrap();
     assert!(error.is::<crate::Cancelled>(), "{error:#}");
     assert!(began.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
+#[test]
+fn a_worker_receives_only_the_descriptors_meant_for_it() -> Result<()> {
+    let file = File::open("/dev/null")?;
+    let mut command = Server::command("/bin/sh");
+    command.env(FILES, "").args([
+        "-c",
+        r#"for fd; do if test -r "/dev/fd/$fd"; then echo open; else echo closed; fi; done >&4"#,
+        "sh",
+    ]);
+    let given = inherit(&mut command, file.as_raw_fd(), None)?;
+    // Loading other models and waiting for memory can separate preparation from
+    // launch. A library can open its own files in between.
+    // SAFETY: file is open. On success the copy belongs to us.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 6) };
+    ensure!(fd >= 6, "Cannot duplicate descriptor");
+    // SAFETY: F_DUPFD returned a fresh descriptor without close-on-exec.
+    let leaked = unsafe { OwnedFd::from_raw_fd(fd) };
+    command.args([given, leaked.as_raw_fd()].map(|fd| fd.to_string()));
+    let worker = Server::native(command, file)?;
+    worker
+        .stream()
+        .set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut lines = BufReader::new(worker.stream()).lines();
+    assert_eq!(lines.next().context("Missing reply")??, "open");
+    assert_eq!(lines.next().context("Missing reply")??, "closed");
+    Ok(())
+}
+
+#[test]
+fn a_pinned_reader_gets_no_writable_charge() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let probe = dir.path().join("reader");
+    std::fs::write(
+        &probe,
+        "#!/bin/sh\nif [ -e /dev/fd/5 ]; then echo exposed; else echo private; fi >&4\n",
+    )?;
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700))?;
+    let mut command = Server::command(probe);
+    command.arg("--bb1").env(FILES, "");
+    let charge = tempfile::tempfile()?;
+    crate::workers::budget::attach(&mut command, &charge)?;
+    let worker = Server::native(command, charge)?;
+    worker
+        .stream()
+        .set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = String::new();
+    BufReader::new(worker.stream()).read_line(&mut line)?;
+    assert_eq!(line, "private\n");
     Ok(())
 }

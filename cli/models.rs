@@ -1,44 +1,109 @@
 //! Standalone model preparation and the request-driven service.
-use crate::interrupted;
-use anyhow::{Context, Result, ensure};
-use boubou_runtime::{Runtime, check_cancel, models::catalog::Model};
+use crate::{interrupted, pin, run};
+use anyhow::{Context, Result, anyhow, bail};
+use boubou_runtime::{
+    Runtime,
+    models::{
+        catalog::{self, Model, Unsupported},
+        pin::{self as runtime_pin, Record},
+    },
+};
 use boubou_server::http::{Apis, DEFAULT_PORT, Options};
-use clap::builder::PossibleValuesParser;
-use std::path::Path;
+use std::{fmt::Write, io, path::Path};
 
 #[derive(clap::Args)]
 pub struct Selection {
-    #[arg(value_parser = PossibleValuesParser::new(supported().map(Model::id)))]
+    /// Listed ID, short alias, @record.json or stored bd1. ID.
+    #[arg(value_parser = parse_target)]
     model: String,
     /// Require this model's exact backend.
     #[arg(long)]
     backend: Option<String>,
-    /// Prepare this model's named built-in voice.
+    /// Select a named voice offered by this model.
     #[arg(long)]
     voice: Option<String>,
 }
 
-impl Selection {
-    pub fn resolve(&self) -> Result<Model> {
-        let model = Model::supported()
-            .find(|m| {
-                m.id() == self.model && self.backend.as_deref().is_none_or(|id| id == m.backend())
-            })
-            .context("Unsupported backend for this model.")?;
-        match (&self.voice, model) {
-            (None, _) => Ok(model),
-            (Some(voice), Model::Speech(binding)) => binding
-                .with_voice(Some(voice))
-                .map(Model::Speech)
-                .map_err(|_| anyhow::anyhow!("Unsupported voice for this model and backend.")),
-            _ => anyhow::bail!("Only speech models have built-in voices."),
+fn parse_target(value: &str) -> Result<String, String> {
+    if let Some(path) = value.strip_prefix('@') {
+        if path.is_empty() {
+            return Err("provide a pin record path after @".into());
         }
+        return Ok(value.to_string());
+    }
+    if runtime_pin::valid_id(value) {
+        return Ok(value.to_string());
+    }
+    let canonical = runtime_pin::alias(value);
+    match builtin(canonical, None) {
+        Ok(_) => Ok(value.to_string()),
+        Err(Unsupported::Hardware(reason)) => Err(reason.into()),
+        _ if pin::is_hub_source(value) => {
+            Err("pin a Hugging Face source first with `boubou pin`".into())
+        }
+        _ => Err("use a model from `boubou list`, a short alias, @file or a stored bd1. ID".into()),
+    }
+}
+
+pub fn builtin(id: &str, backend: Option<&str>) -> Result<Model, Unsupported> {
+    let mut operation = None;
+    let mut selected = None;
+    for binding in Model::supported().filter(|m| m.id() == id) {
+        if operation.is_some_and(|op| op != binding.operation()) {
+            return Err(Unsupported::Model);
+        }
+        operation = Some(binding.operation());
+        if backend.is_none_or(|b| b == binding.backend()) {
+            selected.get_or_insert(binding);
+        }
+    }
+    if operation.is_some() {
+        return selected.ok_or(Unsupported::Backend);
+    }
+    // An unavailable generator is absent from discovery. Still report a missing device.
+    catalog::generation(id, backend).map(Model::Generation)
+}
+
+impl Selection {
+    pub fn resolve(&self, record: Option<&Record>) -> Result<Model> {
+        let backend = self.backend.as_deref();
+        let voice = self.voice.as_deref();
+        if let Some(record) = record {
+            return record.model(backend, voice);
+        }
+        let model = builtin(runtime_pin::alias(&self.model), backend)
+            .map_err(|_| anyhow!("Unsupported backend for this model."))?;
+        match (model, voice) {
+            (model, None) => Ok(model),
+            (Model::Speech(s), voice) => s
+                .with_voice(voice)
+                .map(Model::Speech)
+                .map_err(|_| anyhow!("Unsupported voice for this model and backend.")),
+            _ => bail!("Only speech models have built-in voices."),
+        }
+    }
+
+    fn pull_command(&self, cache: &Path) -> String {
+        let mut command = format!(
+            "boubou pull {}",
+            pin::quote(runtime_pin::alias(&self.model))
+        );
+        if let Some(backend) = &self.backend {
+            command.push_str(&pin::option("backend", backend));
+        }
+        if let Some(voice) = &self.voice {
+            command.push_str(&pin::option("voice", voice));
+        }
+        if self.model.starts_with('@') || runtime_pin::valid_id(&self.model) {
+            command.push_str(&pin::cache_option(cache));
+        }
+        command
     }
 }
 
 pub fn supported() -> impl Iterator<Item = Model> {
     let mut listed = std::collections::HashSet::new();
-    Model::supported().filter(move |model| listed.insert(model.id()))
+    Model::supported().filter(move |model| listed.insert(model.id().to_owned()))
 }
 
 #[derive(clap::Args)]
@@ -110,43 +175,103 @@ impl Serve {
 }
 
 pub fn pull(selection: Selection, cache: &Path, offline: bool) -> Result<()> {
-    let model = selection.resolve()?;
-    let stopped = interrupted()?;
-    Runtime::new(cache, offline).prepare(model, &|| check_cancel(&stopped))?;
-    eprintln!(
-        "Verified files for {}. Run boubou serve --offline.",
-        model.id()
-    );
-    Ok(())
+    let runtime = Runtime::new(cache, offline);
+    let check = run::interruptible()?;
+    let record = pin::local_record(&runtime, cache, &selection.model, &check)?;
+    let model = selection.resolve(record.as_ref())?;
+    if record.is_some() {
+        model.check_capacity().map_err(anyhow::Error::msg)?;
+    }
+    runtime.prepare(&model, &check)?;
+    if record.is_some() {
+        run::stderr(format!("Verified files for {}.\n", model.id()))
+    } else {
+        run::stderr(format!(
+            "Verified files for {}. Run boubou serve --offline.\n",
+            model.id()
+        ))
+    }
 }
 
 pub fn doctor(selection: Selection, cache: &Path) -> Result<()> {
-    let model = selection.resolve()?;
-    let id = model.id();
-    println!("Model: {id} · {} · {}", model.operation(), model.backend());
-    let mut pull = format!("boubou pull {id}");
-    if let Some(backend) = selection.backend {
-        pull.push_str(&format!(" --backend {backend}"));
-    }
-    if let Some(voice) = selection.voice {
-        if voice.contains(char::is_whitespace) {
-            pull.push_str(&format!(" --voice \"{voice}\""));
-        } else {
-            pull.push_str(&format!(" --voice {voice}"));
-        }
-    }
     let runtime = Runtime::new(cache, true);
-    // Preparing a missing file would create the cache only to hold its lock.
-    ensure!(
-        runtime.installed(model),
-        "{id} is missing or incomplete. Run `{pull}` while online."
-    );
-    let stopped = interrupted()?;
-    runtime
-        .prepare(model, &|| check_cancel(&stopped))
-        .with_context(|| format!("{id} did not verify. Run `{pull}` while online to repair it"))?;
-    println!("Files: verified");
-    Ok(())
+    let check = run::interruptible()?;
+    let record = pin::local_record(&runtime, cache, &selection.model, &check)?;
+    let model = selection.resolve(record.as_ref());
+    let write = run::writer(io::stdout(), &check)?;
+    let mut report = String::new();
+    if let Some(record) = &record {
+        let manifest = record.manifest()?;
+        writeln!(
+            report,
+            "Model: {} · {}/{}",
+            record.id, manifest.reader, manifest.variant
+        )?;
+        match &model {
+            Ok(model) => writeln!(
+                report,
+                "Reader: {} · {}",
+                model.operation(),
+                model.backend()
+            )?,
+            Err(error) => writeln!(report, "Eligibility: ineligible ({error})")?,
+        }
+        writeln!(report, "Origins:")?;
+        for (i, origin) in manifest.sources.iter().enumerate() {
+            writeln!(report, "  [{i}] hf.co/{}@{}", origin.repo, origin.revision)?;
+        }
+        writeln!(report, "Assets:")?;
+        for part in manifest.files {
+            writeln!(
+                report,
+                "  {}: [{}] {} ({} bytes, sha256:{})",
+                part.role, part.source, part.path, part.size, part.sha256
+            )?;
+        }
+        let mut speakers = manifest.voices;
+        if let Some(first) = speakers.first_mut() {
+            first.push_str(" (default)");
+            writeln!(report, "Speakers: {}", speakers.join(", "))?;
+        } else {
+            writeln!(report, "Speakers: none")?;
+        }
+    } else if let Ok(model) = &model {
+        writeln!(
+            report,
+            "Model: {} · {} · {}",
+            model.id(),
+            model.operation(),
+            model.backend()
+        )?;
+    }
+    write(report.into_bytes())?;
+    let model = model?;
+    if let Err(error) = runtime.verify(&model, &check) {
+        if record.is_none()
+            || matches!(
+                error.downcast_ref(),
+                Some(boubou_runtime::InferenceError::MissingFiles)
+            )
+        {
+            return Err(error).with_context(|| {
+                format!(
+                    "{} did not verify. Run `{}` while online to repair it",
+                    model.id(),
+                    selection.pull_command(cache)
+                )
+            });
+        }
+        return Err(error);
+    }
+    if record.is_some() {
+        model.check_capacity().map_err(anyhow::Error::msg)?;
+        write(b"Eligibility: eligible\n".to_vec())?;
+    }
+    let summary = match model {
+        Model::Speech(s) => format!("Files: verified for voice {}\n", s.voice()),
+        _ => "Files: verified\n".into(),
+    };
+    write(summary.into_bytes())
 }
 
 #[test]

@@ -262,7 +262,7 @@ pub struct Response {
 impl Response {
     /// Can a new user turn fit the worker and history byte limits on its own?
     /// The loaded model still has to count tokens, including retained history.
-    pub fn fits_user_turn(&self, models: Selection) -> Result<bool> {
+    pub fn fits_user_turn(&self, models: &Selection) -> Result<bool> {
         let Some(text) = &self.user_text else {
             anyhow::bail!("Expected a user turn")
         };

@@ -1,0 +1,497 @@
+//! Pin records by ID, so a host can find the exact files after a restart.
+use super::{download, integrity, waiting};
+use crate::{
+    InferenceError,
+    models::{
+        catalog::Model,
+        pin::{MAX_RECORD, Record, valid_id},
+    },
+};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::{
+    fs,
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+const MAX_TOTAL: u64 = 16 << 20;
+
+/// IDs are case sensitive, but some file systems are not. Name the file by the digest in hex.
+fn location(root: &Path, id: &str) -> Result<PathBuf> {
+    ensure!(valid_id(id), "Invalid model ID");
+    let digest = URL_SAFE_NO_PAD.decode(&id["bd1.".len()..])?;
+    let relative = Path::new("records").join(crate::digest::hex(&digest));
+    integrity::safe_destination(root, &relative)?;
+    Ok(root.join(relative))
+}
+
+/// Never writes, not even a lock. A rename publishes each record whole.
+pub(crate) fn load(root: &Path, id: &str) -> Result<Record> {
+    let path = location(root, id)?;
+    let read = || -> Result<Record> {
+        let mut bytes = Vec::new();
+        download::open(&path)?
+            .take(MAX_RECORD as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        let record = Record::parse(&bytes)?;
+        ensure!(record.id == id, "The record belongs to another model");
+        Ok(record)
+    };
+    match read() {
+        Err(error) if error.is::<crate::models::pin::Incompatible>() => Err(error),
+        result => result
+            .context(InferenceError::MissingFiles)
+            .with_context(|| {
+                format!("The record of {id} is missing or corrupt. Prepare its original pin again.")
+            }),
+    }
+}
+
+/// Include damaged records so their IDs can still be forgotten.
+pub(crate) fn ids(root: &Path) -> Result<Vec<String>> {
+    integrity::safe_destination(root, Path::new("records/new"))?;
+    let dir = match fs::read_dir(root.join("records")) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut ids = Vec::new();
+    for entry in dir {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(hex) = name
+            .to_str()
+            .filter(|s| crate::models::pin::lower_hex(s, 64))
+        else {
+            continue;
+        };
+        if entry.file_type()?.is_file() {
+            let mut bytes = [0u8; 32];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)?;
+            }
+            ids.push(format!("bd1.{}", URL_SAFE_NO_PAD.encode(bytes)));
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+pub(crate) fn forget(root: &Path, id: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let path = location(root, id)?;
+    ensure!(path.try_exists()?, "This cache has no record for {id}");
+    let _lock = download::preparation(root, "records", check)?;
+    check()?;
+    fs::remove_file(path).context("Cannot remove this model record")
+}
+
+/// A preparation holds off cleanup from the first verification until publication.
+/// An already valid mapping requires no writable lock or record directory.
+pub(super) struct Pending<'a> {
+    root: &'a Path,
+    records: Vec<Record>,
+    wait: Duration,
+    _keep: Option<fs::File>,
+}
+
+impl<'a> Pending<'a> {
+    pub(super) fn begin(
+        root: &'a Path,
+        models: &[Model],
+        wait: Duration,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let mut records: Vec<Record> = Vec::new();
+        for pin in models.iter().filter_map(Model::pin) {
+            if !records.iter().any(|r| r.id == pin.id) {
+                records.push(Record {
+                    id: pin.id.clone(),
+                    pin: pin.encoded.clone(),
+                });
+            }
+        }
+        Self::new(root, records, wait, check)
+    }
+
+    fn new(
+        root: &'a Path,
+        records: Vec<Record>,
+        wait: Duration,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let keep = if records
+            .iter()
+            .all(|r| load(root, &r.id).is_ok_and(|stored| stored == *r))
+        {
+            None
+        } else {
+            for record in &records {
+                record.manifest()?;
+            }
+            let guard = download::retain(root, &waiting(wait, check))?;
+            check_room(root, &records, check)?;
+            Some(guard)
+        };
+        Ok(Self {
+            root,
+            records,
+            wait,
+            _keep: keep,
+        })
+    }
+
+    pub(super) fn publish(self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        // Without the guard, a record found at the start can be gone by now.
+        if self.records.iter().all(|r| load(self.root, &r.id).is_ok()) {
+            return Ok(());
+        }
+        let _writer = download::preparation(self.root, "records", &waiting(self.wait, check))?;
+        // The preflight did not reserve storage against other preparers.
+        check()?;
+        check_room(self.root, &self.records, check)?;
+        for record in self.records {
+            if load(self.root, &record.id).is_ok() {
+                continue;
+            }
+            let path = location(self.root, &record.id)?;
+            let dir = self.root.join("records");
+            fs::create_dir_all(&dir)?;
+            let partial = dir.join("new.part");
+            match fs::remove_file(&partial) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            let bytes = serde_json::to_vec(&record)?;
+            download::check_space(&dir, bytes.len() as u64)?;
+            let mut options = fs::File::options();
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.write(true).create_new(true).open(&partial)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            check()?;
+            publish(&partial, &path, &waiting(self.wait, check))?;
+            #[cfg(unix)]
+            fs::File::open(&dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+fn check_room(root: &Path, records: &[Record], check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let mut needed = 0u64;
+    for record in records {
+        // Corrupt entries can be repaired even when the store is full.
+        if !location(root, &record.id)?.try_exists()? {
+            needed += serde_json::to_vec(record)?.len() as u64;
+        }
+    }
+    if needed == 0 {
+        return Ok(());
+    }
+    match fs::read_dir(root.join("records")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        entries => {
+            for entry in entries? {
+                check()?;
+                let entry = entry?;
+                if entry.file_name() != "new.part" {
+                    match entry.metadata() {
+                        // The preflight runs beside `forget`.
+                        Err(e) if e.kind() == ErrorKind::NotFound => (),
+                        meta => needed = needed.saturating_add(meta?.len()),
+                    }
+                }
+            }
+        }
+    }
+    ensure!(
+        needed <= MAX_TOTAL,
+        download::NoSpace::Records {
+            desktop: super::desktop_root().is_ok_and(|dir| dir == root)
+        }
+    );
+    Ok(())
+}
+
+/// Windows cannot replace a damaged record while a reader has it open. Reads are short.
+fn publish(partial: &Path, path: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let mut attempts = 0;
+    while let Err(error) = fs::rename(partial, path) {
+        let held = cfg!(windows)
+            && matches!(
+                error.raw_os_error(),
+                Some(ACCESS_DENIED | SHARING_VIOLATION)
+            );
+        attempts += 1;
+        if !held || attempts == 100 {
+            return Err(error.into());
+        }
+        check()?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::pin::{Manifest, Origin, Part};
+
+    fn save(root: &Path, record: &Record, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        Pending::new(root, vec![record.clone()], Duration::MAX, check)?.publish(check)
+    }
+
+    fn record(size: u64) -> Record {
+        Manifest {
+            reader: "silero".into(),
+            variant: "16k".into(),
+            sources: vec![Origin {
+                repo: "owner/vad".into(),
+                revision: "a".repeat(40),
+            }],
+            files: vec![Part {
+                role: "graph".into(),
+                source: 0,
+                path: "onnx/model.onnx".into(),
+                size,
+                sha256: "b".repeat(64),
+            }],
+            voices: Vec::new(),
+        }
+        .record()
+        .unwrap()
+    }
+
+    fn root(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("boubou-records-{name}-{}", std::process::id()))
+    }
+
+    fn stored(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root.join("records"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    #[test]
+    fn forgetting_is_explicit_and_only_removes_the_chosen_record() -> Result<()> {
+        let root = root("forget");
+        let (one, two) = (record(1), record(2));
+        let check = || Ok(());
+        save(&root, &one, &check)?;
+        save(&root, &two, &check)?;
+        let active = load(&root, &one.id)?;
+        assert_eq!(ids(&root)?.len(), 2);
+        assert!(forget(&root, "../wrong", &check).is_err());
+        assert!(forget(&root, &one.id, &|| Err(crate::Cancelled.into())).is_err());
+        assert_eq!(load(&root, &one.id)?, one);
+        forget(&root, &one.id, &check)?;
+        assert!(load(&root, &one.id).is_err());
+        assert_eq!(ids(&root)?, std::slice::from_ref(&two.id));
+        assert_eq!(load(&root, &two.id)?, two);
+        assert_eq!(active.manifest()?, one.manifest()?);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_removed_during_preparation_is_stored_again() -> Result<()> {
+        let root = root("removed");
+        let first = record(1);
+        let check = || Ok(());
+        save(&root, &first, &check)?;
+        let pending = Pending::new(&root, vec![first.clone()], Duration::ZERO, &check)?;
+        forget(&root, &first.id, &check)?;
+        pending.publish(&check)?;
+        assert_eq!(load(&root, &first.id)?, first);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_forgotten_during_the_room_check_frees_its_space() -> Result<()> {
+        let root = root("freed");
+        let old = record(1);
+        save(&root, &old, &|| Ok(()))?;
+        let forgetting = || match load(&root, &old.id) {
+            Ok(_) => forget(&root, &old.id, &|| Ok(())),
+            Err(_) => Ok(()),
+        };
+        Pending::new(&root, vec![record(2)], Duration::ZERO, &forgetting)?.publish(&|| Ok(()))?;
+        assert_eq!(ids(&root)?, [record(2).id]);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stores_once_and_reads_without_writing() -> Result<()> {
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
+        let root = root("store");
+        let first = record(1);
+        let missing = load(&root, &first.id).unwrap_err();
+        assert!(matches!(
+            missing.downcast_ref(),
+            Some(InferenceError::MissingFiles)
+        ));
+        assert!(load(&root, "bd1.../../outside").is_err());
+        let mut mismatched = first.clone();
+        mismatched.id = record(2).id;
+        assert!(save(&root, &mismatched, &|| Ok(())).is_err());
+        assert!(!root.exists());
+
+        save(&root, &first, &|| Ok(()))?;
+        let [path] = &stored(&root)[..] else {
+            panic!("expected one record")
+        };
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() == 64 && !name.contains(|c: char| c.is_ascii_uppercase()));
+
+        // A cleanup holds the whole cache. Reuse needs no lock, a new record waits.
+        let cleanup = download::preparation_lock(&root)?;
+        assert_eq!(load(&root, &first.id)?, first);
+        let cancelled = || Err(crate::Cancelled.into());
+        save(&root, &first, &cancelled)?;
+        let error = save(&root, &record(2), &cancelled).unwrap_err();
+        assert!(error.is::<crate::Cancelled>());
+        assert_eq!(stored(&root).len(), 1);
+        drop(cleanup);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_store_repairs_records_but_refuses_new_ones() -> Result<()> {
+        let root = root("full");
+        let first = record(1);
+        save(&root, &first, &|| Ok(()))?;
+        let path = stored(&root).remove(0);
+        let filler = fs::File::create(root.join("records/filler"))?;
+        filler.set_len(MAX_TOTAL)?;
+        let oversized = vec![b' '; MAX_RECORD + 1];
+        let other = serde_json::to_vec(&record(2))?;
+        for damaged in [&b""[..], b"{\"id\":", &other, &oversized] {
+            fs::write(&path, damaged)?;
+            assert!(load(&root, &first.id).is_err());
+            // An interrupted write neither blocks a repair nor counts as storage.
+            fs::write(root.join("records/new.part"), &oversized)?;
+            save(&root, &first, &|| Ok(()))?;
+            assert_eq!(load(&root, &first.id)?, first);
+            assert_eq!(stored(&root).len(), 2);
+        }
+        assert!(save(&root, &record(2), &|| Ok(())).is_err());
+
+        // Two writers compete for room that fits one record.
+        let size = path.metadata()?.len();
+        filler.set_len(MAX_TOTAL - 2 * size)?;
+        drop(filler);
+        let request = Pending::new(
+            &root,
+            vec![record(2), record(3)],
+            Duration::ZERO,
+            &|| Ok(()),
+        );
+        assert!(request.err().unwrap().is::<download::NoSpace>());
+        let saved = thread::scope(|scope| {
+            [2, 3]
+                .map(|n| {
+                    scope.spawn({
+                        let root = &root;
+                        move || save(root, &record(n), &|| Ok(()))
+                    })
+                })
+                .map(|writer| writer.join().unwrap().is_ok())
+        });
+        assert_eq!(saved.iter().filter(|&&ok| ok).count(), 1);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn publishing_observes_the_writer_deadline_and_checks_space_again() -> Result<()> {
+        let root = root("writer");
+        let begin = || Pending::new(&root, vec![record(1)], Duration::ZERO, &|| Ok(()));
+        let first = begin()?;
+        let writer = download::preparation(&root, "records", &|| Ok(()))?;
+        let error = first.publish(&|| Ok(())).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(crate::Unavailable::Busy)
+        ));
+        drop(writer);
+
+        let second = begin()?;
+        fs::create_dir(root.join("records"))?;
+        fs::File::create(root.join("records/filler"))?.set_len(MAX_TOTAL)?;
+        assert!(
+            second
+                .publish(&|| Ok(()))
+                .unwrap_err()
+                .is::<download::NoSpace>()
+        );
+        assert!(load(&root, &record(1).id).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_writers_never_expose_a_partial_record() -> Result<()> {
+        let root = root("concurrent");
+        let records: Vec<_> = (1..5).map(record).collect();
+        thread::scope(|scope| {
+            for turn in 0..16 {
+                let (root, records) = (&root, &records);
+                scope.spawn(move || {
+                    for step in 0..records.len() {
+                        let record = &records[(turn + step) % records.len()];
+                        save(root, record, &|| Ok(())).unwrap();
+                        assert_eq!(&load(root, &record.id).unwrap(), record);
+                    }
+                });
+            }
+        });
+        assert_eq!(stored(&root).len(), records.len());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_never_redirect_a_read_or_write() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = root("links");
+        let first = record(1);
+        save(&root, &first, &|| Ok(()))?;
+        let path = stored(&root).remove(0);
+        let outside = root.join("outside");
+        fs::rename(&path, &outside)?;
+        let original = fs::read(&outside)?;
+
+        symlink(&outside, root.join("records/new.part"))?;
+        save(&root, &first, &|| Ok(()))?;
+        assert!(path.symlink_metadata()?.is_file());
+
+        fs::write(&outside, "private")?;
+        fs::remove_file(&path)?;
+        symlink(&outside, &path)?;
+        assert!(load(&root, &first.id).is_err());
+        assert!(save(&root, &first, &|| Ok(())).is_err());
+        assert_eq!(fs::read(&outside)?, b"private");
+
+        fs::remove_file(&path)?;
+        fs::write(&path, &original)?;
+        fs::rename(root.join("records"), root.join("moved"))?;
+        symlink("moved", root.join("records"))?;
+        assert!(load(&root, &first.id).is_err());
+        assert!(save(&root, &first, &|| Ok(())).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}

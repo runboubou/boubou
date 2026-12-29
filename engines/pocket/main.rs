@@ -4,6 +4,7 @@
 mod frames;
 #[path = "../pcm.rs"]
 mod pcm;
+mod phonon;
 mod protocol;
 mod text;
 #[path = "../worker.rs"]
@@ -17,7 +18,7 @@ use ptts::{
     transformer::{LayerAttentionState, StreamingMHAState, StreamingTransformerState},
     tts_model::{TTSConfig, TTSModel, TTSState},
 };
-use std::{env, process::ExitCode};
+use std::process::ExitCode;
 use xn::{CPU, CpuDevice, Tensor, Unquantized, nn::VB};
 
 type Cpu = Unquantized<f32, CpuDevice>;
@@ -340,7 +341,7 @@ fn phonon_model(
     config: &[u8],
     tokens: &[u8],
     weights: &std::path::Path,
-    speaker: &std::path::Path,
+    speaker: &[u8],
 ) -> Result<Generator> {
     use ptts::loader;
 
@@ -348,7 +349,10 @@ fn phonon_model(
     let tokenizer = tokenizer(tokens, &config)?;
     let weights = loader::load_weights::<Cpu>(weights, &CPU)?;
     let model = TTSModel::load(&weights, Box::new(tokenizer), &config, &Default::default())?;
-    let emb = loader::load_voice_emb(
+    if worker::pinned() {
+        phonon::speaker(speaker)?;
+    }
+    let emb = loader::load_voice_emb_from_bytes(
         speaker,
         config.embeddings_ext.as_deref(),
         model.speaker_proj(),
@@ -375,7 +379,7 @@ fn phonon(mut args: impl Iterator<Item = String>) -> Result<()> {
         &worker::asset(&mut args, true)?.1,
         &worker::asset(&mut args, true)?.1,
         &worker::asset(&mut args, false)?.0,
-        &worker::asset(&mut args, false)?.0,
+        &worker::asset(&mut args, true)?.1,
     )?;
     ensure!(args.next().is_none(), "Unexpected Phonon resource");
     worker::serve(protocol::PHONON, MAX_TEXT_BYTES, |input, job| {
@@ -398,10 +402,10 @@ fn phonon(mut args: impl Iterator<Item = String>) -> Result<()> {
 fn main() -> ExitCode {
     worker::main(|| {
         xn::set_num_threads(4);
-        let mut args = env::args().skip(1);
+        let mut args = worker::arguments();
         match args.next().as_deref() {
             Some("phonon") => return phonon(args),
-            Some("pocket") => (),
+            Some("pocket") if !worker::pinned() => (),
             _ => bail!("Unknown xn family"),
         }
         let pocket = Pocket::load(args)?;
@@ -467,12 +471,12 @@ mod tests {
     #[test]
     #[ignore = "requires BOUBOU_TEST_PHONON and BOUBOU_TEST_PHONON_SPEAKER (The Thing Under the Stairs)"]
     fn phonon_requires_eos_and_emits_the_tail_even_on_the_boundary() -> Result<()> {
-        let dir = std::path::PathBuf::from(env::var("BOUBOU_TEST_PHONON")?);
+        let dir = std::path::PathBuf::from(std::env::var("BOUBOU_TEST_PHONON")?);
         let reader = phonon_model(
             &std::fs::read(dir.join("config.json"))?,
             &std::fs::read(dir.join("tokenizer.json"))?,
             &dir.join("model.safetensors"),
-            std::path::Path::new(&env::var("BOUBOU_TEST_PHONON_SPEAKER")?),
+            &std::fs::read(std::env::var("BOUBOU_TEST_PHONON_SPEAKER")?)?,
         )?;
         let text = "Soft, clean, blue, green, left, right, stop, bright, open, close, dark, young, brave, live, free, slow, calm, now, drive, sleep, stay beside the window.";
         let mut chunks = text::phonon(reader.tokenizer()?, text)?;

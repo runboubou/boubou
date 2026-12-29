@@ -911,7 +911,7 @@ fn idle_detection_without_a_dialogue_write_preserves_the_position() {
         all(),
         Selection::resolve([("stt", "whisper-base")]).unwrap(),
     ] {
-        let d = Driver::new(models);
+        let d = Driver::new(models.clone());
         d.update(
             json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"threshold":0.0}}}}),
         );

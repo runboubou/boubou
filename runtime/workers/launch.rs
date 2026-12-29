@@ -7,7 +7,7 @@ use crate::{
     activity::{Phase, phase},
     models::{
         cache::Access,
-        catalog::{Decoder, Model, Reader, Synth},
+        catalog::{Bound, Decoder, Model, Reader, Speech, Synth},
     },
     protocol::{candle, llama, onnx, pocket, whisper},
 };
@@ -26,7 +26,7 @@ use std::{fs, os::fd::AsRawFd, path::Path};
 
 impl Model {
     #[cfg(target_os = "macos")]
-    fn needs_scratch(self) -> bool {
+    fn needs_scratch(&self) -> bool {
         match self {
             Self::Speech(b) => b.reader == Synth::Omni,
             Self::Reference(b) => b.reader == Reader::OmniVoice,
@@ -34,7 +34,7 @@ impl Model {
         }
     }
 
-    pub(super) fn worker(self) -> &'static str {
+    pub(super) fn worker(&self) -> &'static str {
         match self {
             Self::Speech(b) => match b.reader {
                 Synth::Pocket(_) | Synth::Phonon => "pocket",
@@ -53,7 +53,7 @@ impl Model {
         }
     }
 
-    pub(crate) fn ready(self) -> &'static [u8] {
+    pub(crate) fn ready(&self) -> &'static [u8] {
         match self {
             Self::Speech(b) => match b.reader {
                 Synth::Pocket(_) => pocket::READY,
@@ -67,7 +67,7 @@ impl Model {
                 Synth::Omni => candle::STOCK,
             },
             Self::Recognition(b) => match b.decoder {
-                Decoder::Whisper(_) => whisper::READY,
+                Decoder::Whisper(_) => whisper::ready(b.pin().is_some()),
                 Decoder::Parakeet => onnx::PARAKEET,
             },
             Self::Generation(b) => llama::ready(b.cuda),
@@ -115,7 +115,7 @@ fn verify_signature(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn executable(model: Model) -> Result<PathBuf> {
+fn executable(model: &Model) -> Result<PathBuf> {
     let name = format!("boubou-{}{}", model.worker(), env::consts::EXE_SUFFIX);
     let exe = env::current_exe()?;
     #[cfg(unix)]
@@ -149,7 +149,7 @@ pub(super) struct Launch {
 }
 
 impl Launch {
-    pub(super) fn verify(model: Model, check: &dyn Fn() -> Result<()>) -> Result<Self> {
+    pub(super) fn verify(model: &Model, check: &dyn Fn() -> Result<()>) -> Result<Self> {
         phase(Phase::Verifying);
         check()?;
         let exe = executable(model)?;
@@ -176,6 +176,19 @@ impl Launch {
         }
         let mut command = Server::command(exe);
         command.env_clear();
+        if model.pin().is_some() {
+            ensure!(
+                crate::models::pin::supported() && !model.uses_vram(),
+                "This device lacks an isolated reader for pinned models"
+            );
+            command.arg("--bb1");
+            #[cfg(unix)]
+            command.env(super::unix::FILES, "");
+            // A graph can compute the size of a new tensor at run time.
+            if model.worker() == "onnx" {
+                command.arg(model.peak().to_string());
+            }
+        }
         if model.worker() == "candle" {
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
             command
@@ -190,7 +203,7 @@ impl Launch {
                         command.arg(layout).arg(b.languages().next().unwrap());
                     }
                     Synth::Kitten | Synth::Kokoro => {
-                        command.arg(b.voice);
+                        command.arg(b.worker_voice());
                     }
                     _ => (),
                 }
@@ -201,6 +214,11 @@ impl Launch {
                     .arg(b.context_tokens.to_string())
                     .arg(b.defaults.total.to_string())
                     .arg(b.cuda.to_string());
+                if let Some(pin) = b.pin() {
+                    command
+                        .arg(&pin.variant)
+                        .arg(crate::models::pin::quant(&pin.files[0].path)?.to_string());
+                }
             }
             Model::Detector(b) => {
                 command.arg(if b.turn_completion {
@@ -252,7 +270,7 @@ impl Launch {
     }
 }
 
-pub(super) fn ready(server: &Server, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+pub(super) fn ready(server: &Server, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
     phase(Phase::Loading);
     let expected = model.ready();
     // Readiness includes hashing and loading the selected weights. Allow
@@ -261,7 +279,12 @@ pub(super) fn ready(server: &Server, model: Model, check: &dyn Fn() -> Result<()
     let deadline = Instant::now() + Duration::from_secs(30 + bytes.div_ceil(128 << 20));
     // Reject a shorter worker banner at the first mismatch.
     let socket = server.stream();
-    for &byte in expected {
+    let prefix = if model.pin().is_some() {
+        &b"bb1\n"[..]
+    } else {
+        &[]
+    };
+    for &byte in prefix.iter().chain(expected) {
         let mut status = [0];
         receive_until(socket, &mut status, deadline, check)?;
         ensure!(status[0] == byte, "Incompatible inference worker");
@@ -274,18 +297,22 @@ pub(super) fn ready(server: &Server, model: Model, check: &dyn Fn() -> Result<()
 }
 
 impl Executor {
-    pub(crate) fn installed(&self, model: Model, any_voice: bool) -> bool {
+    pub(crate) fn installed(&self, model: &Model, any_voice: bool) -> bool {
         matches!(model, Model::Detector(d) if d.embedded())
             || (executable(model).is_ok() && self.files.present(model, any_voice))
     }
 
     /// Keep the ordered session thread on presence checks only.
-    pub(crate) fn missing_voice(&self, voice: &'static crate::models::catalog::Speech) -> bool {
-        let model = Model::Speech(voice);
-        self.mode != Mode::Online && (executable(model).is_err() || !self.files.can_reuse(model))
+    pub(crate) fn missing_voice(&self, voice: &Bound<Speech>) -> bool {
+        let model = Model::Speech(voice.clone());
+        // Online content may fetch built-ins, but launches a pin in inspect-only mode.
+        if self.mode == Mode::Online && model.pin().is_none() {
+            return false;
+        }
+        executable(&model).is_err() || !self.files.can_reuse(&model, self.mode != Mode::Online)
     }
 
-    pub(crate) fn check_runner(model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    pub(crate) fn check_runner(model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return check();
         }
@@ -299,7 +326,7 @@ impl Executor {
 
     pub(super) fn attach_files(
         &self,
-        model: Model,
+        model: &Model,
         launch: &mut Launch,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
@@ -307,6 +334,7 @@ impl Executor {
         let (access, wait) = match self.mode {
             Mode::Desktop => (Access::Reuse, Duration::ZERO),
             Mode::Offline => (Access::Reuse, Duration::from_secs(300)),
+            Mode::Online if model.pin().is_some() => (Access::Inspect, Duration::ZERO),
             Mode::Online => (Access::Download, Duration::from_secs(300)),
         };
         let files = match self.files.open(model, access, wait, check) {
@@ -318,7 +346,11 @@ impl Executor {
             }
             result => result?,
         };
-        for (asset, file) in files {
+        for (i, (asset, file)) in files.into_iter().enumerate() {
+            // The publisher's speaker index is a host-side pairing check.
+            if !model.startup_asset(i) {
+                continue;
+            }
             #[cfg(unix)]
             let fd = super::unix::inherit(&mut launch.command, file.as_raw_fd(), None)?;
             #[cfg(windows)]
@@ -376,7 +408,7 @@ pub(crate) fn test_worker(command: Command) -> Result<Server> {
 pub(crate) fn ready_reader(server: &Server, check: &dyn Fn() -> Result<()>) -> Result<()> {
     ready(
         server,
-        Model::Speech(&crate::models::catalog::POCKET),
+        &Model::Speech(crate::models::catalog::POCKET),
         check,
     )
 }

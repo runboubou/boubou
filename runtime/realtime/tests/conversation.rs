@@ -24,7 +24,7 @@ fn budget_updates_confirm_the_binding_and_count_the_exact_next_prompt() {
         let events = d.count(100);
         assert_eq!(updated(&events)["context_budget"]["total_tokens"], total);
         assert_eq!(
-            one!(events, Output::Updated(s) => s.models.llm.unwrap().context_tokens),
+            one!(events, Output::Updated(s) => s.models.llm.as_ref().unwrap().context_tokens),
             262144
         );
     }

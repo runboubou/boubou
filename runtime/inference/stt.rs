@@ -1,7 +1,7 @@
 //! Transcription for direct calls and Realtime.
 use crate::{
     Runtime,
-    models::catalog::{Model, Recognizer},
+    models::catalog::{Bound, Model, Recognizer},
     workers::{Executor, Job},
 };
 use anyhow::Result;
@@ -10,7 +10,7 @@ impl Runtime {
     /// Recognize one mono, 16 kHz PCM16 recording.
     pub fn recognize(
         &self,
-        binding: &'static Recognizer,
+        binding: &Bound<Recognizer>,
         pcm: &[i16],
         language: Option<&str>,
         check: &dyn Fn() -> Result<()>,
@@ -21,7 +21,7 @@ impl Runtime {
     /// Return a language code only when the selected decoder reports one.
     pub fn recognize_language(
         &self,
-        binding: &'static Recognizer,
+        binding: &Bound<Recognizer>,
         pcm: &[i16],
         language: Option<&str>,
         check: &dyn Fn() -> Result<()>,
@@ -33,7 +33,7 @@ impl Runtime {
 impl Executor {
     pub(crate) fn recognize(
         &self,
-        binding: &'static Recognizer,
+        binding: &Bound<Recognizer>,
         pcm: &[i16],
         language: Option<&str>,
         check: &dyn Fn() -> Result<()>,
@@ -51,7 +51,7 @@ impl Executor {
         input.push(0);
         input.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
         let mut job = Job::begin(
-            self.lease(Model::Recognition(binding), check)?,
+            self.lease(&Model::Recognition(binding.clone()), check)?,
             &input,
             check,
         )?;

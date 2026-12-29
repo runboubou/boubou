@@ -519,6 +519,7 @@ dependencies = [
  "libc",
  "ptts",
  "safetensors 0.7.0",
+ "serde",
  "serde_json",
  "sha2",
  "windows-sys 0.61.2",
@@ -530,6 +531,7 @@ name = "boubou-runtime"
 version = "0.1.0-beta.22"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "dirs",
  "earshot",
  "fs2",
@@ -542,6 +544,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "shlex 2.0.1",
  "symphonia",

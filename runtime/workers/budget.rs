@@ -40,6 +40,9 @@ impl std::fmt::Display for DeviceMemory {
 pub(super) struct Peak {
     ram: u64,
     vram: Option<u64>,
+    // Linux services can also set a per-process address-space ceiling.
+    #[cfg(target_os = "linux")]
+    largest_reader: u64,
 }
 
 /// The CUDA decoder's weights and KV cache live on its device. Linux can
@@ -56,61 +59,95 @@ fn host_bytes(peak: u64, cuda: bool) -> u64 {
 }
 
 impl Model {
-    pub(crate) fn host_peak(self, context: u32) -> u64 {
+    pub(crate) fn host_peak(&self, context: u32) -> u64 {
         host_bytes(self.peak_for(context), self.uses_vram())
+    }
+
+    /// Check physical feasibility at the binding's default context, without reserving it.
+    pub fn check_capacity(&self) -> Result<(), String> {
+        Peak::new(self, self.peak()).check_capacity()
     }
 }
 
 impl Selection {
-    pub fn required_memory(self) -> u64 {
+    pub(super) fn peak(&self) -> Peak {
         self.models()
-            .map(|model| model.host_peak(self.context_tokens()))
+            .map(|model| Peak::new(&model, model.peak_for(self.context_tokens())))
             .sum()
     }
 
-    fn check_host_memory(self, total: Option<u64>) -> Result<(), String> {
-        let bytes = self.required_memory();
+    pub fn required_memory(&self) -> u64 {
+        self.peak().ram
+    }
+
+    /// A selection that exceeds physical RAM cannot recover by waiting
+    /// for other sessions. Transient headroom is checked at admission.
+    pub fn check_capacity(&self) -> Result<(), String> {
+        self.peak().check_capacity()
+    }
+}
+
+impl Peak {
+    fn check_host_memory(&self, total: Option<u64>) -> Result<(), String> {
+        let bytes = self.ram;
         #[cfg(windows)]
         let bytes = bytes.saturating_add(windows_reserve(bytes, 0, None));
         if total.is_none_or(|total| bytes > total) {
             let gib = bytes.div_ceil(1 << 30);
             return Err(format!(
-                "The selected models and context need at least {gib} GiB of memory."
+                "BouBou budgets {gib} GiB of memory for this selection and context. Choose a smaller model or context."
             ));
         }
         Ok(())
     }
 
-    /// A selection that exceeds physical RAM cannot recover by waiting
-    /// for other sessions. Transient headroom is checked at admission.
-    pub fn check_capacity(self) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    fn fits_process_limit(self) -> bool {
+        if self.largest_reader == 0 {
+            return true;
+        }
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit fills the supplied structure on success.
+        unsafe {
+            libc::getrlimit(libc::RLIMIT_AS, &mut limit) == 0
+                && self.largest_reader <= limit.rlim_cur
+        }
+    }
+
+    fn check_capacity(&self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if !self.fits_process_limit() {
+            return Err("A pinned model exceeds this host's per-process memory limit.".into());
+        }
         self.check_host_memory(platform::memory())?;
         #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
-        if let Some(llm) = self.llm.filter(|model| model.cuda) {
+        if let Some(needed) = self.vram {
             let card = platform::device().ok();
             #[cfg(target_os = "linux")]
             let card = card.flatten();
-            let needed = llm.peak_for(self.context_tokens());
             let (total, _) = card
                 .and_then(|gpu| gpu.memory().ok())
                 .ok_or("Cannot measure video memory.")?;
             if total < needed {
                 let gib = needed.div_ceil(1 << 30);
                 return Err(format!(
-                    "The selected model and context need at least {gib} GiB of video memory."
+                    "BouBou budgets {gib} GiB of video memory for this selection and context. Choose a smaller model or context."
                 ));
             }
         }
         Ok(())
     }
-}
 
-impl Peak {
-    pub(super) fn new(model: Model, bytes: u64) -> Self {
+    pub(super) fn new(model: &Model, bytes: u64) -> Self {
         let cuda = model.uses_vram();
         Self {
             ram: host_bytes(bytes, cuda),
             vram: cuda.then_some(bytes),
+            #[cfg(target_os = "linux")]
+            largest_reader: if model.pin().is_some() { bytes } else { 0 },
         }
     }
 }
@@ -119,9 +156,13 @@ impl std::iter::Sum for Peak {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
         let mut total = Self::default();
         for peak in iter {
-            total.ram += peak.ram;
+            total.ram = total.ram.saturating_add(peak.ram);
+            #[cfg(target_os = "linux")]
+            {
+                total.largest_reader = total.largest_reader.max(peak.largest_reader);
+            }
             if let Some(vram) = peak.vram {
-                *total.vram.get_or_insert(0) += vram;
+                total.vram = Some(total.vram.unwrap_or(0).saturating_add(vram));
             }
         }
         total
@@ -149,25 +190,40 @@ pub(super) fn reserve_all(
 
 #[cfg(unix)]
 pub(super) fn attach(command: &mut Command, record: &File) -> Result<()> {
-    let fd = super::unix::inherit(command, record.as_raw_fd(), None)?;
+    // The watcher keeps the lock on descriptor 5. Close it in the reader
+    // after the child identifies itself, before any pinned inputs are read.
+    let fd = super::unix::inherit(command, record.as_raw_fd(), Some(5))?;
     platform::identify(command, fd, PEAK_WIDTH as i64);
     Ok(())
 }
 
-/// A leased worker is the only writer of its reservation. Check and
-/// publish growth under the same lock as a competing cold launch.
-pub(super) fn grow(
+pub(super) enum Resize {
+    Live(u64),
+    AfterVoiceExit { slot: u64, next: u64 },
+}
+
+/// The lease is the only writer. Admit and publish under one lock so a
+/// competing cold launch cannot claim the same capacity.
+pub(super) fn resize(
     record: &File,
-    model: Model,
-    peak: u64,
+    model: &Model,
+    change: Resize,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<u64> {
     let previous = read_peak(record)?;
-    // Only this worker receives the credit until it confirms a smaller cache.
+    let (peak, charge) = match change {
+        // Do not release a live decoder's cache until it confirms the shrink.
+        Resize::Live(peak) => (peak, previous.max(peak)),
+        // The old voice has exited. Only the session floor and the new voice matter.
+        Resize::AfterVoiceExit { slot, next } => {
+            let peak = slot.max(next);
+            (peak, peak)
+        }
+    };
     let current = Credit::Resize(Peak::new(model, previous));
     let _guard = admit(&mut [], Peak::new(model, peak), Some(current), active)?;
-    if peak > previous {
-        write_peak(record, peak)?;
+    if charge != previous {
+        write_peak(record, charge)?;
     }
     Ok(previous)
 }
@@ -248,6 +304,8 @@ fn admit(
     credit: Option<Credit>,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<(File, Vec<File>)> {
+    #[cfg(target_os = "linux")]
+    ensure!(peak.fits_process_limit(), Unavailable::Capacity);
     claim(&folder()?, commands, peak, credit, active, |_| {
         Some((platform::memory()?, platform::available()?))
     })

@@ -12,13 +12,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Keep private handles above the watcher and channel descriptors (3 and 4).
+/// Only read-only model files reach an isolated reader.
+pub(super) const FILES: &str = "BOUBOU_MODEL_FDS";
+
+/// The shell uses 3 for the watcher, 4 for the channel and 5 for the charge.
+/// Keep private duplicates above all three fixed descriptors.
 pub(super) fn inherit(
     command: &mut Command,
     source: RawFd,
     target: Option<RawFd>,
 ) -> io::Result<RawFd> {
-    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 5) };
+    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 6) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -38,7 +42,49 @@ pub(super) fn inherit(
             Ok(())
         });
     }
+    if target.is_none()
+        && let Some((_, Some(list))) = command.get_envs().find(|(k, _)| *k == FILES)
+    {
+        let mut all = list.to_owned();
+        if !all.is_empty() {
+            all.push(",");
+        }
+        all.push(fd.to_string());
+        command.env(FILES, all);
+    }
     Ok(target.unwrap_or(fd))
+}
+
+/// Keep files and sockets that reached the host without close-on-exec, from its
+/// launcher or a library, out of the worker. Handles for the worker are private
+/// in the host, and the launch script replaces descriptors 0 to 5.
+fn withhold_leaks(command: &mut Command) -> io::Result<()> {
+    let mut leaks: Vec<RawFd> = Vec::new();
+    let dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(fd) = name.to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        // SAFETY: this only reads the flags of a descriptor, open or not.
+        if fd > 5 && unsafe { libc::fcntl(fd, libc::F_GETFD) } == 0 {
+            leaks.push(fd);
+        }
+    }
+    // SAFETY: fcntl is async-signal-safe and changes only the child's table.
+    unsafe {
+        command.pre_exec(move || {
+            for &fd in &leaks {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+    Ok(())
 }
 
 pub struct Server {
@@ -65,10 +111,12 @@ exec 3<&0
 trap '' TERM
 (
     while IFS= read -r line; do :; done
-    kill -KILL "-$$"
+    kill -KILL "$$" "-$$"
 ) <&3 4<&- >/dev/null 2>&1 &
 trap - TERM
 exec 3<&-
+# The host and watcher retain the charge. The reader never needs to write it.
+if [ "$2" = "--bb1" ]; then exec 5>&-; fi
 exec "$@" </dev/null
 "#,
                 "boubou-worker",
@@ -82,6 +130,9 @@ exec "$@" </dev/null
         inherit(&mut command, child.as_raw_fd(), Some(4))?;
         host.set_read_timeout(Some(Duration::from_millis(40)))?;
         host.set_write_timeout(Some(Duration::from_millis(40)))?;
+        if command.get_envs().any(|(key, _)| key == FILES) {
+            withhold_leaks(&mut command)?;
+        }
         let child = command
             .process_group(0)
             .stdin(Stdio::piped())
@@ -148,7 +199,11 @@ exec "$@" </dev/null
                     break;
                 }
             }
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+            // Confinement does not stop a worker from joining another group.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+                libc::kill(group, libc::SIGKILL);
+            }
             self.stopped = true;
         }
         let deadline = Instant::now() + Duration::from_secs(3);

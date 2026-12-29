@@ -77,8 +77,8 @@ struct Player {
 }
 
 impl Player {
-    fn new(models: Selection) -> Self {
-        let (session, jobs) = controlled(models);
+    fn new(models: &Selection) -> Self {
+        let (session, jobs) = controlled(models.clone());
         Self {
             session,
             jobs,

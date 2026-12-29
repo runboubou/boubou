@@ -1,4 +1,7 @@
 //! One inference process, one private channel. Files are inherited read-only.
+#[path = "isolate.rs"]
+mod isolate;
+
 use crate::frames::{CANCEL, END, FAILED, IDLE, INVALID_INPUT, PROGRESS, header, parse};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -8,7 +11,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -159,6 +162,9 @@ pub fn serve(
         use std::os::windows::io::AsHandle;
         File::from(std::io::stdin().as_handle().try_clone_to_owned()?)
     };
+    if pinned() {
+        channel.write_all(b"bb1\n")?;
+    }
     channel.write_all(ready)?;
     loop {
         let mut request = [0; 8];
@@ -198,7 +204,34 @@ pub fn serve(
     }
 }
 
+// The prefix precedes all legacy arguments, so older readers refuse it
+// before opening any supplied model.
+pub fn pinned() -> bool {
+    std::env::args().nth(1).as_deref() == Some("--bb1")
+}
+
+pub fn arguments() -> impl ExactSizeIterator<Item = String> {
+    std::env::args().skip(if pinned() { 2 } else { 1 })
+}
+
+pub fn available_threads() -> usize {
+    static THREADS: LazyLock<usize> =
+        LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
+    *THREADS
+}
+
 pub fn main(serve: fn() -> Result<()>) -> ExitCode {
+    #[cfg(unix)]
+    if pinned() && isolate::check_handles().is_err() {
+        return ExitCode::FAILURE;
+    }
+    if pinned() {
+        // Read CPU quotas while Linux still exposes the worker's cgroup files.
+        available_threads();
+        if isolate::restrict().is_err() {
+            return ExitCode::FAILURE;
+        }
+    }
     if serve().is_ok() {
         ExitCode::SUCCESS
     } else {

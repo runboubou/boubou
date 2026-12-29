@@ -1,4 +1,4 @@
-use super::{Asset, LanguageModel, Unsupported, resolve};
+use super::{Asset, Bound, LanguageModel, Unsupported, resolve};
 
 /// The prompt and reply share one budget. An uncapped reply may use
 /// what remains after counting the actual input.
@@ -94,6 +94,12 @@ pub(super) fn generators() -> Result<&'static [LanguageModel], &'static str> {
     Ok(GENERATORS)
 }
 
+impl Bound<LanguageModel> {
+    pub fn id(&self) -> &str {
+        self.pin().map_or(self.model, |pin| &pin.id)
+    }
+}
+
 impl LanguageModel {
     pub fn default_sampling(&self) -> (f64, f64) {
         (0., 1.)
@@ -122,14 +128,11 @@ impl LanguageModel {
     }
 }
 
-pub fn generation(
-    model: &str,
-    backend: Option<&str>,
-) -> Result<&'static LanguageModel, Unsupported> {
+pub fn generation(model: &str, backend: Option<&str>) -> Result<Bound<LanguageModel>, Unsupported> {
     let choose =
         |table: &'static [LanguageModel]| resolve(table, model, backend, |b| (b.model, b.backend));
     match generators() {
-        Ok(table) => choose(table),
+        Ok(table) => choose(table).map(Bound::builtin),
         // Invalid model and backend IDs still fail on an unsupported host.
         Err(reason) => choose(GENERATORS).and(Err(Unsupported::Hardware(reason))),
     }

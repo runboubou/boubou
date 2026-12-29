@@ -1,7 +1,4 @@
-use super::{
-    LanguageModel, Model, Recognizer, Speech, TokenBudget, Unsupported, generation, recognition,
-    speech,
-};
+use super::{Bound, LanguageModel, Model, Recognizer, Speech, TokenBudget, Unsupported};
 use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,20 +17,40 @@ impl std::fmt::Display for SelectionError {
 impl std::error::Error for SelectionError {}
 
 /// Only resolved stages cross into operations. Omitted stages stay off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
-    pub stt: Option<&'static Recognizer>,
-    pub llm: Option<&'static LanguageModel>,
-    pub tts: Option<&'static Speech>,
-    pub vad: Option<&'static super::Detector>,
-    pub turn: Option<&'static super::Detector>,
+    pub stt: Option<Bound<Recognizer>>,
+    pub llm: Option<Bound<LanguageModel>>,
+    pub tts: Option<Bound<Speech>>,
+    pub vad: Option<Bound<super::Detector>>,
+    pub turn: Option<Bound<super::Detector>>,
     // Only the opening request. Later edits belong to the session.
     pub(crate) budget: TokenBudget,
+}
+
+impl From<Bound<LanguageModel>> for Selection {
+    fn from(llm: Bound<LanguageModel>) -> Self {
+        Self {
+            budget: llm.defaults,
+            llm: Some(llm),
+            stt: None,
+            tts: None,
+            vad: None,
+            turn: None,
+        }
+    }
 }
 
 impl Selection {
     pub fn resolve<S: AsRef<str>>(
         fields: impl IntoIterator<Item = (S, S)>,
+    ) -> Result<Self, SelectionError> {
+        Self::resolve_with(fields, Model::resolve)
+    }
+
+    pub(crate) fn resolve_with<S: AsRef<str>>(
+        fields: impl IntoIterator<Item = (S, S)>,
+        resolve: impl Fn(&str, &str, Option<&str>) -> Result<Model, Unsupported>,
     ) -> Result<Self, SelectionError> {
         const STAGES: usize = 5;
         const VOICE: usize = 2 * STAGES;
@@ -91,42 +108,44 @@ impl Selection {
                 Unsupported::Voice => invalid("voice"),
             }
         };
-        let stt = fields(0)?
-            .map(|(m, b)| recognition(m, b))
-            .transpose()
-            .map_err(unsupported(0))?;
-        let llm = fields(1)?
-            .map(|(m, b)| generation(m, b))
-            .transpose()
-            .map_err(unsupported(1))?;
-        let voice = asked[VOICE].as_ref().map(AsRef::as_ref);
-        let tts = fields(2)?
-            .map(|(m, b)| speech(m, b)?.with_voice(voice))
-            .transpose()
-            .map_err(unsupported(2))?;
-        if voice.is_some() && tts.is_none() {
-            return Err(invalid("voice"));
-        }
-        let detector = |i, turn| {
+        let stage = |i, operation| {
             fields(i)?
-                .map(|(model, backend)| {
-                    if stt.is_none() {
-                        return Err(invalid(NAMES[i]));
-                    }
-                    let binding = super::detection(model, backend).map_err(unsupported(i))?;
-                    if binding.turn_completion != turn {
-                        return Err(unsupported(i)(Unsupported::Model));
-                    }
-                    Ok(binding)
-                })
+                .map(|(id, backend)| resolve(operation, id, backend).map_err(unsupported(i)))
                 .transpose()
+        };
+        let stt = match stage(0, "transcription")? {
+            Some(Model::Recognition(b)) => Some(b),
+            None => None,
+            _ => return Err(unsupported(0)(Unsupported::Model)),
+        };
+        let llm = match stage(1, "generation")? {
+            Some(Model::Generation(b)) => Some(b),
+            None => None,
+            _ => return Err(unsupported(1)(Unsupported::Model)),
+        };
+        let voice = asked[VOICE].as_ref().map(AsRef::as_ref);
+        let tts = match stage(2, "speech")? {
+            Some(Model::Speech(b)) => Some(b.with_voice(voice).map_err(unsupported(2))?),
+            None if voice.is_some() => return Err(invalid("voice")),
+            None => None,
+            _ => return Err(unsupported(2)(Unsupported::Model)),
+        };
+        let detector = |i, turn| {
+            if stt.is_none() && fields(i)?.is_some() {
+                return Err(invalid(NAMES[i]));
+            }
+            match stage(i, "detection")? {
+                Some(Model::Detector(b)) if b.turn_completion == turn => Ok(Some(b)),
+                None => Ok(None),
+                _ => Err(unsupported(i)(Unsupported::Model)),
+            }
         };
         let vad = detector(3, false)?;
         let turn = detector(4, true)?;
         if stt.is_none() && llm.is_none() && tts.is_none() {
             return Err(invalid("selection"));
         }
-        let budget = llm.map(|b| b.defaults).unwrap_or_default();
+        let budget = llm.as_ref().map(|b| b.defaults).unwrap_or_default();
         Ok(Self {
             stt,
             llm,
@@ -137,18 +156,18 @@ impl Selection {
         })
     }
 
-    pub fn context_tokens(self) -> u32 {
+    pub fn context_tokens(&self) -> u32 {
         self.budget.total
     }
 
-    pub fn fields(self) -> Value {
+    pub fn fields(&self) -> Value {
         let mut value = json!({});
         for (name, choice) in [
-            ("stt", self.stt.map(|b| (b.model, b.backend))),
-            ("llm", self.llm.map(|b| (b.model, b.backend))),
-            ("tts", self.tts.map(|b| (b.model, b.backend))),
-            ("vad", self.vad.map(|b| (b.model, b.backend))),
-            ("turn", self.turn.map(|b| (b.model, b.backend))),
+            ("stt", self.stt.as_ref().map(|b| (b.id(), b.backend))),
+            ("llm", self.llm.as_ref().map(|b| (b.id(), b.backend))),
+            ("tts", self.tts.as_ref().map(|b| (b.id(), b.backend))),
+            ("vad", self.vad.as_ref().map(|b| (b.id(), b.backend))),
+            ("turn", self.turn.as_ref().map(|b| (b.id(), b.backend))),
         ] {
             if let Some((model, backend)) = choice {
                 value[name] = model.into();
@@ -159,13 +178,17 @@ impl Selection {
     }
 
     /// The worker bindings needed by this session, excluding embedded stages.
-    pub fn models(self) -> impl Iterator<Item = Model> {
+    pub fn models(&self) -> impl Iterator<Item = Model> {
         [
-            self.stt.map(Model::Recognition),
-            self.llm.map(Model::Generation),
-            self.tts.map(|b| Model::Speech(b.worker_binding())),
-            self.vad.filter(|b| !b.embedded()).map(Model::Detector),
-            self.turn.map(Model::Detector),
+            self.stt.clone().map(Model::Recognition),
+            self.llm.clone().map(Model::Generation),
+            self.tts.as_ref().map(|b| Model::Speech(b.worker_binding())),
+            self.vad
+                .as_ref()
+                .filter(|b| !b.embedded())
+                .cloned()
+                .map(Model::Detector),
+            self.turn.clone().map(Model::Detector),
         ]
         .into_iter()
         .flatten()

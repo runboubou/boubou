@@ -60,8 +60,8 @@ fn the_gateway_answers_the_shared_requests() {
                         Model::Recognition(_) => files.transcription,
                         _ => false,
                     })
-                    .map(Model::id)
-                    .filter(|id| seen.insert(*id));
+                    .filter(|m| seen.insert(m.id().to_owned()))
+                    .map(|m| m.id().to_owned());
                 assert!(
                     models
                         .iter()

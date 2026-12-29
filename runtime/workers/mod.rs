@@ -21,7 +21,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 #[cfg(all(test, unix))]
 pub(crate) use budget::DeviceMemory;
-use budget::Peak;
+use budget::{Peak, Resize};
 pub(crate) use job::Job;
 use launch::{Launch, ready};
 pub(crate) use pool::{Lease, Pool};
@@ -87,45 +87,47 @@ impl Executor {
 
     pub(crate) fn check_session_capacity(
         &self,
-        choices: Selection,
+        choices: &Selection,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         check()?;
         ensure!(choices.check_capacity().is_ok(), Unavailable::Capacity);
-        let needed = choices
-            .models()
-            .map(|m| Peak::new(m, m.peak_for(choices.context_tokens())))
-            .sum();
-        budget::check(needed, self.pool.reclaimable()?, check)
+        budget::check(choices.peak(), self.pool.reclaimable()?, check)
     }
 
     /// A live caller has to remain interruptible even when a file request
     /// hangs. Keep a separate, fully charged slot for each selected model.
     pub(crate) fn session(
         &self,
-        choices: Selection,
+        choices: &Selection,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let peak = choices.required_memory();
         self.check_session_capacity(choices, check)?;
-        let cost = |model: Model| Peak::new(model, model.peak_for(choices.context_tokens()));
+        let cost = |model: &Model| Peak::new(model, model.peak_for(choices.context_tokens()));
         let _preparing = Preparing;
         // Pin every executable and its libraries before preparing any assets.
         let mut commands = choices
             .models()
-            .map(|m| Ok((m, Launch::verify(m, check).context(m)?)))
+            .map(|m| {
+                let launch = Launch::verify(&m, check).with_context(|| m.clone())?;
+                Ok((m, launch))
+            })
             .collect::<Result<Vec<_>>>()?;
         if self.mode == Mode::Online {
             self.files.check_space(choices)?;
         }
+        // An unstaged pin must fail before a built-in download starts.
+        commands.sort_by_key(|(model, _)| model.pin().is_none());
         for (model, launch) in &mut commands {
-            self.attach_files(*model, launch, check).context(*model)?;
+            self.attach_files(model, launch, check)
+                .with_context(|| model.clone())?;
         }
         check()?;
         let records = self.with_capacity(|| {
             let mut claims: Vec<_> = commands
                 .iter_mut()
-                .map(|(m, c)| (&mut c.command, cost(*m)))
+                .map(|(m, c)| (&mut c.command, cost(m)))
                 .collect();
             budget::reserve_all(&mut claims, check)
         })?;
@@ -136,24 +138,25 @@ impl Executor {
         for ((model, command), record) in commands.into_iter().zip(records) {
             check()?;
             if matches!(model, Model::Speech(_)) {
-                pool.voice = Some((model, record.try_clone()?));
+                pool.voice = Some((model.clone(), record.try_clone()?));
             }
-            workers.push((model, command.start(record).context(model)?));
+            let worker = command.start(record).with_context(|| model.clone())?;
+            workers.push((model, worker));
         }
         for (model, worker) in workers {
             pool.acquire_ready(
-                model,
+                &model,
                 model.host_peak(0),
                 || Ok(()),
                 |_| Ok(worker),
-                |s| ready(s, model, check),
+                |s| ready(s, &model, check),
             )
             .context(model)?
             .release();
         }
         self.with_capacity(|| {
             budget::check(
-                choices.models().map(|m| Peak::new(m, 0)).sum(),
+                choices.models().map(|m| Peak::new(&m, 0)).sum(),
                 Peak::default(),
                 check,
             )
@@ -161,7 +164,7 @@ impl Executor {
         check()?;
         // An earlier worker can exit while a later stage is still loading.
         for model in choices.models() {
-            pool.loaded(model).then_some(()).context(model)?;
+            pool.loaded(&model).then_some(()).context(model)?;
         }
         Ok(Self {
             pool: Arc::new(pool),
@@ -173,7 +176,7 @@ impl Executor {
 
     fn acquire(
         &self,
-        model: Model,
+        model: &Model,
         peak: u64,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Lease<'_>> {
@@ -184,7 +187,7 @@ impl Executor {
             model,
             // The pool owns one slot per binding. Dynamic context growth
             // is charged to the worker across all sessions and processes.
-            model.host_peak(0),
+            self.pool.slot_bytes(model),
             || {
                 let mut launch = Launch::verify(model, check)?;
                 if self.mode == Mode::Online && self.standalone.is_none() {
@@ -195,10 +198,14 @@ impl Executor {
                 Ok(launch)
             },
             |mut launch| {
-                let record = if let Some(record) = slot {
-                    // The previous process has exited. Keep its claim locked
-                    // while starting the new reader.
-                    self.with_capacity(|| budget::grow(record, model, peak, check))?;
+                let record = if let Some((initial, record)) = slot {
+                    self.with_capacity(|| {
+                        let change = Resize::AfterVoiceExit {
+                            slot: initial.peak(),
+                            next: peak,
+                        };
+                        budget::resize(record, model, change, check)
+                    })?;
                     #[cfg(unix)]
                     budget::attach(&mut launch.command, record)?;
                     record.try_clone()?
@@ -216,7 +223,7 @@ impl Executor {
         )
     }
 
-    pub(crate) fn lease(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Lease<'_>> {
+    pub(crate) fn lease(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<Lease<'_>> {
         let lease = self.acquire(model, model.peak(), check)?;
         if let Err(error) = self
             .with_capacity(|| budget::check(Peak::new(model, 0), Peak::default(), check))
@@ -230,7 +237,7 @@ impl Executor {
 
     pub(crate) fn language_request(
         &self,
-        model: Model,
+        model: &Model,
         context: u32,
         request: &[u8],
         check: &dyn Fn() -> Result<()>,
@@ -238,7 +245,8 @@ impl Executor {
         let peak = model.peak_for(context);
         let lease = self.acquire(model, peak, check)?;
         let record = lease.worker().reservation();
-        let previous = match self.with_capacity(|| budget::grow(record, model, peak, check)) {
+        let resize = || budget::resize(record, model, Resize::Live(peak), check);
+        let previous = match self.with_capacity(resize) {
             // A cold direct request reserved the full proposed size before
             // launch. Its decoder still has only the default if counting fails.
             Ok(_) if lease.fresh => model.peak(),

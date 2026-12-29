@@ -21,7 +21,7 @@ pub use settings::{Description, Update};
 use crate::{
     Runtime,
     generation::{Finish, Prompt},
-    models::catalog::Selection,
+    models::catalog::{Bound, Detector, Selection},
 };
 use anyhow::{Result, ensure};
 use audio::{Boundary, Buffer};
@@ -48,8 +48,8 @@ pub struct Session(RefCell<State>);
 impl Runtime {
     pub fn open(&self, selection: Selection, check: &dyn Fn() -> Result<()>) -> Result<Session> {
         ensure!(selection.models().next().is_some(), "Select a model");
-        let executor = self.session_workers(selection, check)?;
-        let jobs = Jobs::start(executor, selection)?;
+        let executor = self.session_workers(&selection, check)?;
+        let jobs = Jobs::start(executor, selection.clone())?;
         Ok(Session::new(selection, jobs))
     }
 }
@@ -145,7 +145,7 @@ struct State {
     settings: Arc<Settings>,
     history: History,
     audio: Buffer,
-    checking: Option<(Ticket, &'static crate::models::catalog::Detector)>,
+    checking: Option<(Ticket, Bound<Detector>)>,
     speech: Option<String>,
     recognition: Option<Recognition>,
     failed_input: Option<&'static str>,
@@ -160,7 +160,7 @@ struct State {
 impl Session {
     /// Check the selection and settings before acquiring or fetching models.
     pub fn validate(mut models: Selection, update: &Update) -> Result<Selection, InvalidSetting> {
-        let settings = Settings::new(models).change(update, models, None)?;
+        let settings = Settings::new(&models).change(update, &models, None)?;
         models.budget = settings.budget;
         models.tts = settings.voice;
         Ok(models)
@@ -168,13 +168,15 @@ impl Session {
 
     fn new(mut models: Selection, jobs: Jobs) -> Self {
         if models.stt.is_some() {
-            models.vad.get_or_insert(&crate::models::catalog::EARSHOT);
+            models
+                .vad
+                .get_or_insert(Bound::builtin(&crate::models::catalog::EARSHOT));
         }
         let mut state = State {
             id: id("session"),
             position: id("p"),
+            settings: Settings::new(&models).into(),
             models,
-            settings: Settings::new(models).into(),
             history: History::default(),
             jobs,
             audio: Buffer::default(),
@@ -294,7 +296,7 @@ impl State {
         Description {
             id: self.id.clone(),
             position: self.position.clone(),
-            models: self.models,
+            models: self.models.clone(),
             settings: self.settings.clone(),
         }
     }
@@ -463,7 +465,7 @@ impl State {
     fn receive(&mut self, (id, part): jobs::Update) -> Result<()> {
         if let Some((_, binding)) = self.checking.take_if(|(ticket, _)| ticket.owns(&id)) {
             if let ResultPart::Scores(state, scores) = part {
-                let boundary = self.audio.scored(binding, state, scores);
+                let boundary = self.audio.scored(&binding, state, scores);
                 return self.listen(boundary);
             }
             self.input(Input::Failed("input_audio_transcription_failed"))?;

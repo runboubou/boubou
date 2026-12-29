@@ -43,7 +43,7 @@ fn settings_and_named_choices_are_validated_as_one_change() {
     let (_, Work::Speak(binding, _, _)) = d.job() else {
         panic!()
     };
-    assert_eq!((binding.backend, binding.voice), ("xn", "marius"));
+    assert_eq!((binding.backend, binding.voice()), ("xn", "marius"));
 }
 
 #[test]

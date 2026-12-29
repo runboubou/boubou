@@ -2,18 +2,21 @@
 mod chat;
 mod speech;
 
+use crate::{models, pin};
 use anyhow::{Context, Result, bail, ensure};
 use boubou_runtime::{
     InferenceError, Runtime, Unavailable, audio, check_cancel, generation,
     models::{
         MAX_INPUT_CHARS,
-        catalog::{Model, Selection},
+        catalog::{Model, Selection, Unsupported},
+        pin::alias,
     },
     vad::Detection,
 };
 use serde_json::json;
 use std::{
-    ffi::OsString,
+    borrow::Cow,
+    ffi::{OsStr, OsString},
     fmt,
     fs::File,
     io::{self, BufRead, IsTerminal, Read, Write},
@@ -28,14 +31,14 @@ use std::{
 
 #[derive(clap::Args)]
 pub struct Run {
-    /// Model ID from boubou list.
+    /// Model ID, short alias, @pin.json, bd1. ID, or Hugging Face source.
     model: String,
     /// Text or an audio path. Use - for stdin. Omit for piped input or interactive chat.
     input: Option<OsString>,
     /// Require this model's exact backend.
     #[arg(long, value_name = "ID")]
     backend: Option<String>,
-    /// Choose a built-in speech voice.
+    /// Choose a speech voice (or Label=SOURCE with a base model).
     #[arg(long, value_name = "NAME")]
     voice: Option<String>,
     /// Use cached files only. Never download.
@@ -47,7 +50,17 @@ pub struct Run {
 }
 
 #[derive(Debug)]
-pub struct Usage(&'static str);
+pub struct Usage(Cow<'static, str>);
+
+impl Usage {
+    pub const fn new(message: &'static str) -> Self {
+        Self(Cow::Borrowed(message))
+    }
+
+    pub fn dynamic(message: String) -> Self {
+        Self(Cow::Owned(message))
+    }
+}
 
 impl fmt::Display for Usage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -71,16 +84,20 @@ pub fn stderr(message: impl Into<Vec<u8>>) -> Result<()> {
     }
 }
 
+pub(crate) fn interruptible() -> Result<impl Fn() -> Result<()>> {
+    let stopped = crate::interrupted()?;
+    let flag = stopped.clone();
+    let report = writer(io::stderr(), move || check_cancel(&flag))?;
+    let _ = STDERR.set(Box::new(report));
+    Ok(move || check_cancel(&stopped))
+}
+
 impl Run {
     pub fn execute(self, cache: &Path) -> Result<()> {
-        let stopped = crate::interrupted()?;
-        let flag = stopped.clone();
-        let report = writer(io::stderr(), move || check_cancel(&flag))?;
-        let _ = STDERR.set(Box::new(report));
-        let check = || check_cancel(&stopped);
+        let check = interruptible()?;
         let runtime = Runtime::new(cache, self.offline);
-        let mut out = writer(io::stdout(), check)?;
-        let result = self.infer(&runtime, &mut out, &check);
+        let mut out = writer(io::stdout(), &check)?;
+        let result = self.infer(&runtime, cache, &mut out, &check);
         check()?;
         if let Err(error) = result {
             if matches!(error.downcast_ref(), Some(Unavailable::Capacity)) {
@@ -88,7 +105,7 @@ impl Run {
             }
             return match error.downcast_ref() {
                 Some(InferenceError::InvalidInput) => {
-                    Err(Usage("The model cannot read this input.").into())
+                    Err(Usage::new("The model cannot read this input.").into())
                 }
                 Some(InferenceError::MissingFiles) => {
                     Err(error).context("Run online to fetch the selected files")
@@ -102,101 +119,191 @@ impl Run {
     fn infer(
         self,
         runtime: &Runtime,
+        cache: &Path,
         out: &mut Emit<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        let mut operation = None;
-        let mut selected = None;
-        for model in Model::supported().filter(|m| m.id() == self.model) {
-            ensure!(
-                operation.is_none_or(|op| op == model.operation()),
-                Usage("This model ID names more than one task.")
-            );
-            operation = Some(model.operation());
-            if self
-                .backend
-                .as_deref()
-                .is_none_or(|id| id == model.backend())
-            {
-                selected.get_or_insert(model);
-            }
+        let source = alias(&self.model);
+        let backend = self.backend.as_deref();
+        let mut voice = self.voice.as_deref();
+        let external = source == "phonon:31m-en" && voice.is_some_and(|v| v.contains('='));
+        if source == "phonon:31m-en" && voice.is_some_and(pin::is_hub_source) {
+            bail!(Usage::new(
+                "Give the speaker a name with --voice NAME=hf.co/owner/repo/voices/ID.safetensors."
+            ));
         }
-        ensure!(
-            operation.is_none() || selected.is_some(),
-            Usage("Unsupported backend for this model.")
-        );
-        let speech_options = self.voice.is_some() || self.output.is_some();
-        const SPEECH_ONLY: Usage = Usage("Only speech models accept --voice or -o.");
-        match selected {
-            Some(Model::Reference(_)) => bail!(Usage(
+        let trial = if pin::is_hub_source(source) || external {
+            ensure!(
+                !self.offline,
+                Usage::new("Offline mode requires a built-in model, @file or pinned ID.")
+            );
+            let prompt = self.input.as_deref() != Some(OsStr::new("-"));
+            let manifest = pin::resolve_hub("run", source, self.voice.as_slice(), prompt, check)?;
+            // Hub resolution binds the requested voice as the default. A label
+            // or source expression is not the worker's speaker identifier.
+            voice = None;
+            Some(manifest)
+        } else {
+            None
+        };
+        let record = match &trial {
+            Some(manifest) => Some(manifest.record()?),
+            None => pin::local_record(runtime, cache, source, check)?,
+        };
+        let mut model = if let Some(record) = &record {
+            record.model(backend, None).map_err(|error| {
+                if backend.is_some() && record.model(None, None).is_ok() {
+                    Usage::new("Unsupported backend for this model.").into()
+                } else {
+                    error
+                }
+            })?
+        } else {
+            models::builtin(source, backend).map_err(|reason| match reason {
+                Unsupported::Hardware(_) if voice.is_some() || self.output.is_some() => {
+                    SPEECH_ONLY.into()
+                }
+                Unsupported::Hardware(reason) => anyhow::anyhow!(reason),
+                Unsupported::Backend => Usage::new("Unsupported backend for this model.").into(),
+                _ => Usage::new("Unknown model. See boubou list.").into(),
+            })?
+        };
+        if let (Model::Speech(binding), Some(label)) = (&mut model, voice) {
+            *binding = binding
+                .with_voice(Some(label))
+                .map_err(|_| Usage::new("Unsupported voice for this model and backend."))?;
+        }
+
+        // An online Runtime only loads prepared pins. An offline one verifies local files
+        // at launch, including the desktop app's. Validate each operation's input and
+        // destination first, including the first interactive chat turn.
+        let mut started = false;
+        let mut prepare = || -> Result<()> {
+            if let Some(manifest) = &trial {
+                stderr(pin::summary(manifest))?;
+            }
+            model.check_capacity().map_err(anyhow::Error::msg)?;
+            if record.is_some() && !self.offline {
+                runtime.prepare(&model, check)?;
+            }
+            started = true;
+            Ok(())
+        };
+        match &model {
+            Model::Reference(_) => bail!(Usage::new(
                 "This model needs a reference recording. Use the /v1/audio/speech API."
             )),
-            Some(Model::Speech(s)) => {
-                let voice = s
-                    .with_voice(self.voice.as_deref())
-                    .map_err(|_| Usage("Unsupported voice for this model and backend."))?;
+            Model::Speech(binding) => {
                 ensure!(
                     self.output.as_deref() != Some(Path::new("-")) || !io::stdout().is_terminal(),
-                    Usage("Redirect stdout to use -o -.")
+                    Usage::new("Redirect stdout to use -o -.")
                 );
                 let text = text(self.input, MAX_INPUT_CHARS * 4, check)?;
-                speech::speak(runtime, voice, &text, self.output.as_deref(), out, check)
+                ensure!(
+                    text.chars().count() <= MAX_INPUT_CHARS,
+                    Usage::new("Speech input exceeds 4096 characters.")
+                );
+                speech::speak(self.output.as_deref(), out, check, || {
+                    prepare()?;
+                    runtime.speak(binding, &text, check)
+                })?;
             }
-            Some(_) if speech_options => bail!(SPEECH_ONLY),
-            Some(Model::Recognition(model)) => {
+            _ if voice.is_some() || self.output.is_some() => bail!(SPEECH_ONLY),
+            Model::Recognition(binding) => {
                 let bytes = recording(self.input, check)?;
                 let pcm = audio::decode(&bytes).map_err(|_| {
-                    Usage("Use a valid WAV, FLAC, MP3 or Ogg recording up to 600 seconds.")
+                    Usage::new("Use a valid WAV, FLAC, MP3 or Ogg recording up to 600 seconds.")
                 })?;
-                let transcript = runtime.recognize(model, &pcm, None, check)?;
+                prepare()?;
+                let transcript = runtime.recognize(binding, &pcm, None, check)?;
                 check()?;
-                out(format!("{transcript}\n").into_bytes())
+                out(format!("{transcript}\n").into_bytes())?;
             }
-            Some(Model::Detector(binding)) => {
+            Model::Detector(binding) => {
                 let bytes = recording(self.input, check)?;
-                let model = binding.model;
+                if record.is_some() {
+                    validate_wav(&bytes)?;
+                }
+                prepare()?;
+                let id = binding.id();
                 let result = match runtime.detect(binding, &bytes, check) {
-                    Ok(Detection::Speech(segments)) => json!({"model":model, "segments":segments}),
+                    Ok(Detection::Speech(segments)) => json!({"model":id, "segments":segments}),
                     Ok(Detection::Turn(probability)) => {
-                        json!({"model":model, "probability":probability})
+                        json!({"model":id,"probability":probability})
                     }
                     Err(e) if matches!(e.downcast_ref(), Some(InferenceError::InvalidInput)) => {
-                        bail!(Usage("Use a mono 16 kHz PCM16 WAV up to 600 seconds."))
+                        bail!(INVALID_WAV)
                     }
                     Err(e) => return Err(e),
                 };
                 check()?;
-                out(format!("{result}\n").into_bytes())
+                out(format!("{result}\n").into_bytes())?;
             }
-            // Discovery omits unavailable generators. Resolution still distinguishes
-            // a missing device or driver from an invalid model or backend.
-            Some(Model::Generation(_)) | None => {
-                let fields = [("llm", self.model.as_str())]
-                    .into_iter()
-                    .chain(self.backend.as_deref().map(|id| ("llm_backend", id)));
-                let selection = Selection::resolve(fields).map_err(|e| match e.hardware {
-                    Some(_) if speech_options => SPEECH_ONLY.into(),
-                    Some(reason) => anyhow::anyhow!(reason),
-                    None if e.field == "llm_backend" => {
-                        Usage("Unsupported backend for this model.").into()
-                    }
-                    None => Usage("Unknown model. See boubou list.").into(),
-                })?;
-                chat::chat(runtime, selection, self.input, out, check)
+            Model::Generation(llm) => {
+                chat::chat(
+                    Selection::from(llm.clone()),
+                    self.input,
+                    out,
+                    check,
+                    |selection| {
+                        prepare()?;
+                        runtime.open(selection, check)
+                    },
+                )?;
             }
         }
+        if started && let Some(manifest) = trial {
+            stderr(pin::reproduction(&manifest, model.id(), cache))?;
+        }
+        Ok(())
     }
+}
+
+const SPEECH_ONLY: Usage = Usage::new("Only speech models accept --voice or -o.");
+const INVALID_WAV: Usage = Usage::new("Use a mono 16 kHz PCM16 WAV up to 600 seconds.");
+
+fn validate_wav(bytes: &[u8]) -> Result<()> {
+    let reader = hound::WavReader::new(bytes).map_err(|_| INVALID_WAV)?;
+    let spec = reader.spec();
+    let samples = u64::from(reader.duration());
+    ensure!(
+        spec.channels == 1
+            && spec.sample_rate == 16_000
+            && spec.bits_per_sample == 16
+            && spec.sample_format == hound::SampleFormat::Int
+            && samples <= boubou_runtime::vad::MAX_SECONDS * 16_000
+            && samples * 2 <= reader.into_inner().len() as u64,
+        INVALID_WAV
+    );
+    Ok(())
+}
+
+pub(crate) fn new_output(destination: &Path, message: &'static str) -> Result<PathBuf> {
+    ensure!(
+        !destination.as_os_str().is_empty()
+            && !destination
+                .to_string_lossy()
+                .ends_with(std::path::is_separator),
+        Usage::new(message)
+    );
+    let path = std::path::absolute(destination)?;
+    match path.symlink_metadata() {
+        Ok(_) => bail!("Output already exists. Choose a new path."),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error).context("Cannot check the output path"),
+    }
+    Ok(path)
 }
 
 fn recording(input: Option<OsString>, check: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
     ensure!(
         !input.as_ref().is_some_and(|s| s.is_empty()),
-        Usage("Provide an audio file.")
+        Usage::new("Provide an audio file.")
     );
     let bytes = read(input, audio::MAX_INPUT_BYTES, false, check)?;
     ensure!(
         bytes.len() <= audio::MAX_INPUT_BYTES,
-        Usage("Audio input exceeds 25 MiB.")
+        Usage::new("Audio input exceeds 25 MiB.")
     );
     Ok(bytes)
 }
@@ -206,15 +313,21 @@ fn text(input: Option<OsString>, limit: usize, check: &dyn Fn() -> Result<()>) -
         Some(value) if value != "-" => value.into_encoded_bytes(),
         other => read(other, limit, false, check)?,
     };
-    ensure!(bytes.len() <= limit, Usage("Text exceeds the input limit."));
-    let text = String::from_utf8(bytes).map_err(|_| Usage("Use UTF-8 text."))?;
-    ensure!(!text.trim().is_empty(), Usage("Provide nonblank text."));
+    ensure!(
+        bytes.len() <= limit,
+        Usage::new("Text exceeds the input limit.")
+    );
+    let text = String::from_utf8(bytes).map_err(|_| Usage::new("Use UTF-8 text."))?;
+    ensure!(
+        !text.trim().is_empty(),
+        Usage::new("Provide nonblank text.")
+    );
     Ok(text)
 }
 
 // A reader can stop consuming without closing the pipe. Wait for every
 // write and flush, but keep the owner free to drop the session on Ctrl-C.
-fn writer(
+pub(crate) fn writer(
     mut out: impl Write + Send + 'static,
     check: impl Fn() -> Result<()>,
 ) -> Result<impl Fn(Vec<u8>) -> Result<()>> {
@@ -233,7 +346,7 @@ fn writer(
 
 // A terminal, an open pipe and even a named file can block indefinitely.
 // Let the main thread release the session on Ctrl-C without another keystroke.
-fn read(
+pub(crate) fn read(
     input: Option<OsString>,
     limit: usize,
     line: bool,
@@ -241,7 +354,7 @@ fn read(
 ) -> Result<Vec<u8>> {
     ensure!(
         line || input.is_some() || !io::stdin().is_terminal(),
-        Usage("Provide input or use - for stdin.")
+        Usage::new("Provide input or use - for stdin.")
     );
     let (tx, rx) = mpsc::channel();
     thread::Builder::new().spawn(move || {

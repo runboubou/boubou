@@ -327,7 +327,7 @@ pub fn run(
                 && opening.is_none()
                 && let Some(game) = &selected
                 && game.eligible()
-                && let Some(models) = game.selection()
+                && let Some(models) = game.selection().cloned()
                 && let Some(operation) = game.operation()
             {
                 stop.store(false, Ordering::Release);
@@ -399,8 +399,8 @@ fn preparation_failure(error: &anyhow::Error) -> Waiting {
     }
 }
 
-fn available_locally(runtime: &Runtime, models: Selection) -> bool {
-    models.models().all(|m| runtime.can_reuse(m))
+fn available_locally(runtime: &Runtime, models: &Selection) -> bool {
+    models.models().all(|m| runtime.can_reuse(&m))
 }
 
 /// A size match permits a check, never a files_ready response. Return misses
@@ -422,11 +422,11 @@ fn prepare_files(
         runtime.prepare_for(&models, operation, &check)?;
         return Ok(Waiting::FilesReady);
     }
-    if !runtime.is_desktop() || !available_locally(runtime, models) {
+    if !runtime.is_desktop() || !available_locally(runtime, &models) {
         return Ok(Waiting::Busy);
     }
     for model in models.models() {
-        match operation.run(|| runtime.prepare(model, &check)) {
+        match operation.run(|| runtime.prepare(&model, &check)) {
             Err(e)
                 if matches!(e.downcast_ref(), Some(InferenceError::MissingFiles))
                     || matches!(e.downcast_ref(), Some(Unavailable::Busy)) =>
@@ -447,7 +447,7 @@ fn open(
     prepared: bool,
     stop: &AtomicBool,
 ) -> Result<Option<Session>> {
-    if !prepared && !available_locally(runtime, models) {
+    if !prepared && !available_locally(runtime, &models) {
         return Ok(None);
     }
     match runtime.open(models, &|| check_cancel(stop)) {

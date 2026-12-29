@@ -203,7 +203,7 @@ fn setup_requires_a_fresh_echo_and_retries_cannot_replace_the_selection() {
     game.wait().unwrap();
     assert!(game.reserved().is_some());
     assert!(!game.eligible());
-    assert_eq!(game.selection().unwrap().llm.unwrap().model, LLM);
+    assert_eq!(game.selection().unwrap().llm.as_ref().unwrap().id(), LLM);
     for (waiting, status) in [
         (Waiting::Busy, "busy"),
         (Waiting::MissingFiles, "missing_files"),

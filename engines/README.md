@@ -72,9 +72,11 @@ Run `./workers/tree/boubou.exe pull <model>` for [each requested model](../serve
 
 ## Add a model
 
-Name model-specific files after the model, shared implementations after the architecture, and helpers after what they do.
+Start with [a Hub trial](../cli/README.md#try-a-hugging-face-model). A compatible export or speaker needs no catalog change. Use the [reader contracts](../runtime/models/README.md) to distinguish an unrecognized filename, a different model layout and an unsupported device. A new decoder, frontend or execution path needs its own implementation and comparison with native inference.
 
-1. **Declare the binding.** Add the export in hardware preference order under [recognition](../runtime/models/catalog/recognition.rs),
+For a curated default or a new reader, follow these steps. Name model-specific files after the model, shared implementations after the architecture, and helpers after what they do.
+
+1. **Declare a built-in binding.** Add a tested default in hardware preference order under [recognition](../runtime/models/catalog/recognition.rs),
    [detection](../runtime/models/catalog/detection.rs), [generation](../runtime/models/catalog/generation.rs),
    [preset voices](../runtime/models/catalog/voices.rs) or [reference speech](../runtime/models/catalog/speech.rs). Pin each file
    to an immutable revision, size and SHA-256. Files can come from different revisions. Snapshots in one cache reuse a file with the same size and digest.
@@ -86,6 +88,12 @@ Name model-specific files after the model, shared implementations after the arch
    Compare standalone and session selections. Add fixtures beside the [asset checks](../runtime/models/catalog/tests/mod.rs).
 
 ## Verify
+
+- Check pinned worker isolation outside an existing sandbox. Use an Apple silicon Mac or an x86-64 Linux host with Landlock ABI 3 and seccomp. [Native CLI acceptance](../.github/workflows/qwen-macos.yml) runs this check on fresh hosts. The shared worker test uses the Whisper binary without any model files.
+
+  ```sh
+  bash .github/scripts/check_worker_isolation.sh
+  ```
 
 - `python3 -B tests/smoke/smoke.py target/release/boubou` checks authentication, discovery, reference validation, Realtime selection and Earshot offline. Only the test client uses Python. The service starts with an empty `PATH` and a disposable cache.
 - [The file API check](../tests/smoke/smoke_speech_transcription_api.py) runs Pocket and Whisper together. It verifies backends, downloads, offline restart, streamed audio and transcription. Supply a private, empty cache and a synthetic recording of “Hello. Dinner is ready.”

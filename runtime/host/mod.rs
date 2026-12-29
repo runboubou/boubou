@@ -52,7 +52,7 @@ impl Runtime {
     /// File-only preparation needs only the static selection check.
     pub fn check_session_capacity(
         &self,
-        choices: Selection,
+        choices: &Selection,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         self.executor.check_session_capacity(choices, check)
@@ -68,12 +68,12 @@ impl Runtime {
     }
 
     /// Check the exact selection, including any voice-specific files.
-    pub fn installed(&self, model: Model) -> bool {
+    pub fn installed(&self, model: &Model) -> bool {
         self.executor.installed(model, false)
     }
 
     /// Discovery reports a binding as installed or loaded for any of its voices.
-    pub fn state(&self, model: Model) -> (bool, bool) {
+    pub fn state(&self, model: &Model) -> (bool, bool) {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return (true, true);
         }
@@ -88,7 +88,7 @@ impl Runtime {
 
     pub(crate) fn session_workers(
         &self,
-        choices: Selection,
+        choices: &Selection,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Arc<Executor>> {
         let workers = Arc::new(self.executor.session(choices, check)?);

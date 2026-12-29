@@ -29,7 +29,13 @@ pub(super) struct Generator<'a> {
 }
 
 impl Model {
-    pub(super) fn load(path: &Path, maximum: u32, billions: u32, cuda: bool) -> Result<Self> {
+    pub(super) fn load(
+        path: &Path,
+        maximum: u32,
+        billions: u32,
+        cuda: bool,
+        pinned: bool,
+    ) -> Result<Self> {
         let mut backend = LlamaBackend::init()?;
         backend.void_logs();
         // CUDA can reclaim the GGUF mapping after upload. CPU repacks
@@ -60,10 +66,13 @@ impl Model {
         );
         ensure!(
             weights.meta_val_str("general.architecture")? == "qwen35"
-                && weights.meta_val_str("general.size_label")? == format!("{billions}B")
-                // LLAMA_FTYPE_MOSTLY_Q4_K_M. Other exports have different memory costs.
-                && weights.meta_val_str("general.file_type")? == "15"
-                && weights.n_ctx_train() == maximum,
+                && weights.n_ctx_train() == maximum
+                // Fine-tunes can round the size label. Inspection covers their
+                // dimensions and quantization.
+                && (pinned
+                    || weights.meta_val_str("general.size_label")? == format!("{billions}B")
+                        // LLAMA_FTYPE_MOSTLY_Q4_K_M. Other exports have different memory costs.
+                        && weights.meta_val_str("general.file_type")? == "15"),
             "Incompatible Qwen model"
         );
         let mut template = Environment::new();
@@ -73,8 +82,7 @@ impl Model {
             weights,
             template,
             backend,
-            cpu_threads: (!accelerated)
-                .then(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as i32)),
+            cpu_threads: (!accelerated).then(|| crate::worker::available_threads().min(8) as i32),
         })
     }
 
@@ -548,6 +556,7 @@ mod tests {
             262_144,
             4,
             std::env::var_os("BOUBOU_TEST_CUDA").is_some(),
+            false,
         )?;
         let mut generator = model.generator(8192)?;
         let mut next = request();

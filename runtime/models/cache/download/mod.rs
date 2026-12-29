@@ -30,7 +30,10 @@ use std::{
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Download<'a> {
+    /// Shown to people.
     pub name: &'a str,
+    /// Stored under this name.
+    pub file: &'a str,
     pub url: &'a str,
     pub size: u64,
     pub sha256: &'a str,
@@ -67,13 +70,17 @@ pub(crate) fn preparation_lock(root: &Path) -> Result<File> {
     })
 }
 
+pub(super) fn retain(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<File> {
+    super::integrity::safe_destination(root, Path::new("install.lock"))?;
+    lock(&root.join("install.lock"), false, check)
+}
+
 pub(super) fn preparation(
     root: &Path,
     digest: &str,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<(File, File)> {
-    super::integrity::safe_destination(root, Path::new("install.lock"))?;
-    let guard = lock(&root.join("install.lock"), false, check)?;
+    let guard = retain(root, check)?;
     let name = Path::new("locks").join(digest);
     super::integrity::safe_destination(root, &name)?;
     let writer = lock(&root.join(name), true, check)?;
@@ -186,7 +193,11 @@ pub(super) fn verified(
     if metadata.len() != spec.size {
         return Ok(None);
     }
-    status(&format!("Verifying {}", spec.name));
+    if spec.file == spec.sha256 {
+        status("Verifying pinned file");
+    } else {
+        status(&format!("Verifying {}", spec.name));
+    }
     phase(Phase::Verifying);
     if hash(&file, check)? != spec.sha256 {
         return Ok(None);
@@ -206,12 +217,12 @@ pub(super) fn fetch_observed(
     cached: Option<File>,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<File> {
-    let destination = dir.join(spec.name);
+    let destination = dir.join(spec.file);
     let check = || observe(None);
     if let Some(file) = verified(&destination, spec, &check)? {
         return Ok(file);
     }
-    let partial = dir.join(format!("{}.part", spec.name));
+    let partial = dir.join(format!("{}.part", spec.file));
     // The desktop owns a removable copy. Never share a writable inode.
     if let Some(mut source) = cached {
         observe(None)?;
@@ -251,6 +262,21 @@ fn download_client() -> Result<&'static Client> {
         return Ok(client);
     }
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            let trusted = url.scheme() == "https"
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.host_str().is_some_and(|h| {
+                    h == "huggingface.co" || h.ends_with(".huggingface.co") || h.ends_with(".hf.co")
+                });
+            if trusted && attempt.previous().len() < 8 {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .connect_timeout(Duration::from_secs(30))
         // A connection that sends nothing for this long is lost. Not for a whole file: the wait for
         // the headers and for each read starts anew.
@@ -265,7 +291,7 @@ fn download_client() -> Result<&'static Client> {
 
 /// Runs `request` on its own thread. An error of `check` leaves it behind, since a blocking request
 /// to a silent server cannot be stopped.
-fn abandonable<T: Send + 'static>(
+pub(crate) fn abandonable<T: Send + 'static>(
     request: impl FnOnce() -> Result<T> + Send + 'static,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<T> {
@@ -295,15 +321,27 @@ impl std::fmt::Display for VerificationFailed {
 impl std::error::Error for VerificationFailed {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoSpace(u64);
+pub enum NoSpace {
+    Disk(u64),
+    Records { desktop: bool },
+}
 
 impl std::fmt::Display for NoSpace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Free up {} MB, then try again.",
-            self.0.div_ceil(1_000_000)
-        )
+        match self {
+            Self::Disk(bytes) => write!(
+                f,
+                "Free up {} MB, then try again.",
+                bytes.div_ceil(1_000_000)
+            ),
+            Self::Records { desktop } => {
+                let target = if *desktop { " --desktop" } else { "" };
+                write!(
+                    f,
+                    "Model record storage is full. Run `boubou list --pins{target}`, then `boubou forget ID{target}` for an unused record."
+                )
+            }
+        }
     }
 }
 
@@ -312,13 +350,13 @@ impl std::error::Error for NoSpace {}
 #[cfg(feature = "test-support")]
 impl NoSpace {
     pub fn fixture(missing: u64) -> Self {
-        Self(missing)
+        Self::Disk(missing)
     }
 }
 
 pub(super) fn check_space(dir: &Path, needed: u64) -> Result<()> {
     let missing = needed.saturating_sub(fs2::available_space(dir)?);
-    ensure!(missing == 0, NoSpace(missing));
+    ensure!(missing == 0, NoSpace::Disk(missing));
     Ok(())
 }
 
@@ -372,7 +410,7 @@ fn download(
     limit: u64,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<()> {
-    let partial = dir.join(format!("{}.part", spec.name));
+    let partial = dir.join(format!("{}.part", spec.file));
     fs::create_dir_all(dir)?;
     let kept = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
     // A corrupt full partial takes disk space but contributes no reusable bytes.
@@ -657,6 +695,17 @@ mod tests {
         thread,
     };
 
+    #[test]
+    fn cancellation_interrupts_a_silent_request() {
+        let (_send, answer) = mpsc::channel::<()>();
+        let error = abandonable(
+            move || Ok(answer.recv_timeout(Duration::from_secs(2))?),
+            &|| Err(crate::Cancelled.into()),
+        )
+        .unwrap_err();
+        assert!(error.is::<crate::Cancelled>());
+    }
+
     struct TestDir(PathBuf);
 
     impl TestDir {
@@ -686,6 +735,7 @@ mod tests {
     fn spec<'a>(url: &'a str, hash: &'a str) -> Download<'a> {
         Download {
             name: "weights",
+            file: "weights",
             url,
             size: 6,
             sha256: hash,
@@ -836,6 +886,7 @@ mod tests {
     fn ranged(dir: &TestDir, url: &str, offset: u64, hash: &str) -> Result<Vec<u8>> {
         let spec = Download {
             name: "weights",
+            file: "weights",
             url,
             size: 100,
             sha256: hash,
@@ -900,6 +951,7 @@ mod tests {
         let hash = sha256(&body[..]).unwrap();
         let spec = Download {
             name: "weights",
+            file: "weights",
             url: &url,
             size: 8,
             sha256: &hash,
@@ -1037,6 +1089,7 @@ mod tests {
         for name in ["first", "second"] {
             let spec = Download {
                 name,
+                file: name,
                 ..spec(&url, &hash)
             };
             assert_eq!(contents(fetch(&spec, &dir.0, false).unwrap()), b"abcdef");

@@ -1,46 +1,25 @@
 use super::*;
-use boubou_runtime::{models::catalog::Speech, tts::Reading};
+use boubou_runtime::tts::Reading;
 use std::io::{BufWriter, Cursor, Seek};
 
-pub(super) fn speak(
-    runtime: &Runtime,
-    voice: &'static Speech,
-    text: &str,
+/// Open the private output before preparing or starting the selected reader.
+pub(super) fn speak<'a>(
     output: Option<&Path>,
     out: &mut Emit<'_>,
     check: &dyn Fn() -> Result<()>,
+    start: impl FnOnce() -> Result<Reading<'a>>,
 ) -> Result<()> {
-    ensure!(
-        text.chars().count() <= MAX_INPUT_CHARS,
-        Usage("Speech input exceeds 4096 characters.")
-    );
     if output == Some(Path::new("-")) {
         let mut wav = Vec::new();
-        encode(
-            runtime.speak(voice, text, check)?,
-            Cursor::new(&mut wav),
-            check,
-        )?;
+        encode(start()?, Cursor::new(&mut wav), check)?;
         check()?;
         return out(wav);
     }
 
-    let destination = output.unwrap_or(Path::new("boubou.wav"));
-    ensure!(
-        !destination.as_os_str().is_empty()
-            && !destination
-                .to_string_lossy()
-                .ends_with(std::path::is_separator),
-        Usage("Choose a file for the WAV output.")
-    );
-    let path = std::path::absolute(destination)?;
-    if output.is_some() {
-        match path.symlink_metadata() {
-            Ok(_) => bail!("Output already exists. Choose a new path."),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error).context("Cannot check the output path"),
-        }
-    }
+    let path = match output {
+        Some(path) => super::new_output(path, "Choose a file for the WAV output.")?,
+        None => std::path::absolute("boubou.wav")?,
+    };
     let dir = path.parent().context("Missing output directory")?;
     #[cfg(unix)]
     let file = {
@@ -61,7 +40,7 @@ pub(super) fn speak(
     // or removing the path, even when opening the worker fails.
     let (file, temp) = file.into_parts();
     let writer = BufWriter::new(file);
-    encode(runtime.speak(voice, text, check)?, writer, check)?;
+    encode(start()?, writer, check)?;
     let path = publish(temp, path, output.is_none(), check)?;
     let mut bytes = path.into_os_string().into_encoded_bytes();
     bytes.push(b'\n');
@@ -139,14 +118,23 @@ mod tests {
         fs::create_dir(&dir)?;
         std::env::set_current_dir(&dir)?;
         let voice = catalog::speech(POCKET_SPEECH_PROFILE, None).unwrap();
-        let runtime = Runtime::with_workers(&home, vec![(Model::Speech(voice), loaded_reader()?)]);
+        let runtime = Runtime::with_workers(
+            &home,
+            vec![(Model::Speech(voice.clone()), loaded_reader()?)],
+        );
+        let speak = |text: &str,
+                     output: Option<&Path>,
+                     emit: &mut Emit<'_>,
+                     check: &dyn Fn() -> Result<()>| {
+            super::speak(output, emit, check, || runtime.speak(&voice, text, check))
+        };
         fs::write("boubou.wav", "keep")?;
         let mut out = Vec::new();
         let mut emit = |bytes| {
             out.extend(bytes);
             Ok(())
         };
-        speak(&runtime, voice, "split", None, &mut emit, &|| Ok(()))?;
+        speak("split", None, &mut emit, &|| Ok(()))?;
         let path = std::env::current_dir()?.join("boubou-2.wav");
         assert_eq!(out, [path.as_os_str().as_encoded_bytes(), b"\n"].concat());
         assert_eq!(fs::read("boubou.wav")?, b"keep");
@@ -160,8 +148,6 @@ mod tests {
 
         let mut wav = Vec::new();
         speak(
-            &runtime,
-            voice,
             "split",
             Some(Path::new("-")),
             &mut |bytes| {
@@ -181,19 +167,12 @@ mod tests {
 
         let other = Path::new("race.wav");
         let mut unexpected = |_| panic!("published interrupted output");
-        let result = speak(
-            &runtime,
-            voice,
-            "split",
-            Some(other),
-            &mut unexpected,
-            &|| {
-                if !other.exists() {
-                    fs::write(other, "another writer")?;
-                }
-                Ok(())
-            },
-        );
+        let result = speak("split", Some(other), &mut unexpected, &|| {
+            if !other.exists() {
+                fs::write(other, "another writer")?;
+            }
+            Ok(())
+        });
         assert!(result.is_err());
         assert_eq!(fs::read(other)?, b"another writer");
         // The fixture sends a frame, then waits for cancellation or reports failure.
@@ -202,10 +181,9 @@ mod tests {
             ensure!(std::time::Instant::now() < until, boubou_runtime::Cancelled);
             Ok(())
         };
-        let error = speak(&runtime, voice, "cooperate", None, &mut unexpected, &stop).unwrap_err();
+        let error = speak("cooperate", None, &mut unexpected, &stop).unwrap_err();
         assert!(error.is::<boubou_runtime::Cancelled>());
-        let error =
-            speak(&runtime, voice, "failed", None, &mut unexpected, &|| Ok(())).unwrap_err();
+        let error = speak("failed", None, &mut unexpected, &|| Ok(())).unwrap_err();
         assert!(matches!(error.downcast_ref(), Some(InferenceError::Failed)));
         assert_eq!(fs::read_dir(".")?.count(), 3);
         Ok(())

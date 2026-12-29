@@ -187,7 +187,7 @@ fn counting_refuses_a_prompt_that_cannot_be_sent_for_generation() -> Result<()> 
     assert_eq!(
         runtime
             .executor
-            .count(binding, &prompt, &|| panic!("started a worker"))?,
+            .count(&binding, &prompt, &|| panic!("started a worker"))?,
         None
     );
     Ok(())
@@ -305,7 +305,7 @@ fn malformed_histories_never_reach_a_worker() {
     ] {
         let prompt = chat(messages);
         let generation = runtime
-            .generate(model, &prompt, |_| panic!(), &check)
+            .generate(&model, &prompt, |_| panic!(), &check)
             .unwrap_err();
         assert_eq!(generation.to_string(), reason, "{:?}", prompt.messages);
     }

@@ -1,7 +1,10 @@
-//! Parakeet TDT 0.6B v3 int8 from istupakov/parakeet-tdt-0.6b-v3-onnx:
+//! Parakeet TDT 0.6B int8 in the istupakov/parakeet-tdt-0.6b-v3-onnx layout:
 //! NeMo log-mel features, a FastConformer encoder and an LSTM prediction
 //! network fused with the TDT joint, decoded greedily as in onnx-asr.
-use crate::graph::{Io, graph};
+use crate::{
+    graph::{Io, graph},
+    inspect::{self, DURATIONS},
+};
 use anyhow::{Context, Result, bail, ensure};
 use ort::{
     session::{RunOptions, Session},
@@ -13,11 +16,6 @@ use ort::{
 };
 use std::{ops::Range, sync::mpsc, thread, time::Duration};
 
-/// SentencePiece pieces with `<blk>` last.
-const VOCAB: usize = 8193;
-const BLANK: usize = VOCAB - 1;
-/// Logits for durations of 0 to 4 encoder frames follow the token logits.
-const DURATIONS: usize = 5;
 /// Tokens emitted on one frame before the search must advance.
 const MAX_SYMBOLS: usize = 10;
 const HIDDEN: i64 = 1024;
@@ -60,11 +58,7 @@ const DECODER: [&[Io]; 2] = [
         ("input_states_2", Float32, &[2, -1, 640]),
     ],
     &[
-        (
-            "outputs",
-            Float32,
-            &[-1, -1, -1, (VOCAB + DURATIONS) as i64],
-        ),
+        ("outputs", Float32, &[-1, -1, -1, -1]),
         ("output_states_1", Float32, &[2, -1, 640]),
         ("output_states_2", Float32, &[2, -1, 640]),
     ],
@@ -87,7 +81,25 @@ impl Recognizer {
         let preprocessor = graph("preprocessor", &asset()?, PREPROCESSOR)?;
         let encoder = graph("encoder", &asset()?, ENCODER)?;
         let decoder = graph("decoder", &asset()?, DECODER)?;
-        let vocab = vocabulary(str::from_utf8(&asset()?)?)?;
+        let joint = decoder
+            .outputs()
+            .iter()
+            .find(|o| o.name() == "outputs")
+            .and_then(|o| o.dtype().tensor_shape())
+            .and_then(|s| s.last())
+            .copied();
+        // SentencePiece marks word starts with ▁. Control pieces such as
+        // `<unk>` or `<|en|>` produce no text.
+        let vocab = inspect::vocabulary(joint, &asset()?)?
+            .into_iter()
+            .map(|p| {
+                if p.starts_with('<') && p.ends_with('>') {
+                    String::new()
+                } else {
+                    p.replace('\u{2581}', " ")
+                }
+            })
+            .collect();
         Ok(Self {
             preprocessor,
             encoder,
@@ -196,7 +208,8 @@ impl Recognizer {
         };
         let mut state = (zeros()?, zeros()?);
         let decoder = &mut self.decoder;
-        greedy(frames, cancelled, |frame, last| {
+        let blank = self.vocab.len() - 1;
+        greedy(frames, blank, cancelled, |frame, last| {
             let mut out = decoder.run(ort::inputs![
                 "encoder_outputs" => TensorRef::from_array_view(([1, hidden, 1], &encoded[frame * hidden..][..hidden]))?,
                 "targets" => TensorRef::from_array_view(([1usize, 1], &[last as i32][..]))?,
@@ -206,13 +219,13 @@ impl Recognizer {
             ])?;
             let (_, logits) = out["outputs"].try_extract_tensor::<f32>()?;
             ensure!(
-                logits.len() == VOCAB + DURATIONS,
+                logits.len() == blank + 1 + DURATIONS && !logits.iter().any(|x| x.is_nan()),
                 "Unexpected Parakeet joint output"
             );
-            let token = argmax(&logits[..VOCAB]);
-            let duration = argmax(&logits[VOCAB..]);
+            let token = argmax(&logits[..=blank]);
+            let duration = argmax(&logits[blank + 1..]);
             // Only an emitted token advances the prediction network.
-            if token != BLANK {
+            if token != blank {
                 state = (
                     out.remove("output_states_1")
                         .context("Missing Parakeet state")?,
@@ -225,54 +238,28 @@ impl Recognizer {
     }
 }
 
-/// `piece id` lines in id order. SentencePiece marks word starts with ▁.
-/// Control pieces such as `<unk>` or `<|en|>` produce no text.
-fn vocabulary(text: &str) -> Result<Vec<String>> {
-    let mut pieces = Vec::with_capacity(VOCAB);
-    for (i, line) in text.lines().enumerate() {
-        let (piece, id) = line
-            .rsplit_once(' ')
-            .context("Invalid Parakeet vocabulary")?;
-        ensure!(id.parse::<usize>()? == i, "Invalid Parakeet vocabulary");
-        pieces.push(piece);
-    }
-    ensure!(
-        pieces.len() == VOCAB && pieces[BLANK] == "<blk>",
-        "Incompatible Parakeet vocabulary"
-    );
-    Ok(pieces
-        .into_iter()
-        .map(|p| {
-            if p.starts_with('<') && p.ends_with('>') {
-                String::new()
-            } else {
-                p.replace('\u{2581}', " ")
-            }
-        })
-        .collect())
-}
-
 /// Greedy TDT search. `joint(frame, last)` returns the best token and
 /// duration given the last emitted token. A blank, or a frame that already
 /// emitted MAX_SYMBOLS tokens, advances at least one frame.
 fn greedy(
     frames: usize,
+    blank: usize,
     cancelled: impl Fn() -> bool,
     mut joint: impl FnMut(usize, usize) -> Result<(usize, usize)>,
 ) -> Result<Vec<Token>> {
     let mut tokens: Vec<Token> = Vec::new();
     let (mut frame, mut emitted) = (0, 0);
     while frame < frames && !cancelled() {
-        let last = tokens.last().map_or(BLANK, |t| t.1);
+        let last = tokens.last().map_or(blank, |t| t.1);
         let (token, duration) = joint(frame, last)?;
-        if token != BLANK {
+        if token != blank {
             tokens.push((frame, token, duration));
             emitted += 1;
         }
         if duration > 0 {
             frame += duration;
             emitted = 0;
-        } else if token == BLANK || emitted == MAX_SYMBOLS {
+        } else if token == blank || emitted == MAX_SYMBOLS {
             frame += 1;
             emitted = 0;
         }
@@ -313,6 +300,8 @@ fn argmax(values: &[f32]) -> usize {
 mod tests {
     use super::*;
 
+    const BLANK: usize = 1024;
+
     #[test]
     fn tdt_search_follows_durations_and_bounds_tokens_per_frame() -> Result<()> {
         let mut calls = Vec::new();
@@ -325,7 +314,7 @@ mod tests {
                 _ => (BLANK, 3),
             })
         };
-        let tokens = greedy(6, || false, joint)?;
+        let tokens = greedy(6, BLANK, || false, joint)?;
         let mut expected = vec![(0, 5, 2)];
         expected.extend([(3, 9, 0); MAX_SYMBOLS]);
         assert_eq!(tokens, expected);
@@ -343,7 +332,7 @@ mod tests {
             assert!(!stopped.replace(true));
             Ok((5, 0))
         };
-        greedy(1, || stopped.get(), joint)?;
+        greedy(1, BLANK, || stopped.get(), joint)?;
         Ok(())
     }
 

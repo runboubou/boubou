@@ -75,7 +75,7 @@ impl Request<'_, '_> {
     pub(super) fn transcription(
         &self,
         mut client: impl Stream,
-        binding: &'static Recognizer,
+        binding: &catalog::Bound<Recognizer>,
         form: &form::Form<'_>,
     ) -> Result<()> {
         let language = form.fields.get("language").copied().unwrap_or_default();
@@ -164,7 +164,7 @@ impl Request<'_, '_> {
                 Voice::BuiltIn(binding, language) => (
                     runtime.speak_language(binding, text, language, &begin)?,
                     binding.backend,
-                    Some(binding.voice),
+                    Some(binding.voice()),
                 ),
                 Voice::Reference(sample) => {
                     let backend = sample.backend();

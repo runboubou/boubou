@@ -21,7 +21,7 @@ pub struct Segment {
 
 use crate::{
     InferenceError,
-    models::catalog::{Detector as Binding, Model},
+    models::catalog::{Bound, Detector as Binding, Model},
     workers::Job,
 };
 
@@ -36,7 +36,7 @@ impl crate::Runtime {
     /// Each file starts with fresh recurrent state.
     pub fn detect(
         &self,
-        binding: &'static Binding,
+        binding: &Bound<Binding>,
         wav: &[u8],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Detection> {
@@ -83,7 +83,7 @@ impl crate::workers::Executor {
     /// verified state for the next call, never in the pooled process.
     pub(crate) fn detect(
         &self,
-        binding: &'static Binding,
+        binding: &Bound<Binding>,
         input: &mut Vec<u8>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<f32>> {
@@ -97,7 +97,11 @@ impl crate::workers::Executor {
         } else {
             ((input.len() - prefix) / 2).div_ceil(binding.window_samples)
         };
-        let mut job = Job::begin(self.lease(Model::Detector(binding), check)?, input, check)?;
+        let mut job = Job::begin(
+            self.lease(&Model::Detector(binding.clone()), check)?,
+            input,
+            check,
+        )?;
         input.resize(prefix + 4 * count, 0);
         ensure!(
             job.next(input, false, check)? == Some(input.len()),

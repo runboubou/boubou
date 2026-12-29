@@ -2,7 +2,7 @@
 use crate::protocol::llama as protocol;
 use crate::{
     Runtime,
-    models::catalog::{LanguageModel, Model},
+    models::catalog::{Bound, LanguageModel, Model},
     workers::{Executor, Job},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -258,7 +258,7 @@ impl Decoded {
 impl Runtime {
     pub fn generate(
         &self,
-        binding: &'static LanguageModel,
+        binding: &Bound<LanguageModel>,
         prompt: &Prompt,
         emit: impl FnMut(&str) -> Result<()>,
         check: &dyn Fn() -> Result<()>,
@@ -333,7 +333,7 @@ impl Prompt {
 impl Executor {
     fn language_job(
         &self,
-        binding: &'static LanguageModel,
+        binding: &Bound<LanguageModel>,
         prompt: &Prompt,
         count: bool,
         check: &dyn Fn() -> Result<()>,
@@ -351,7 +351,7 @@ impl Executor {
             return Ok(None);
         };
         self.language_request(
-            Model::Generation(binding),
+            &Model::Generation(binding.clone()),
             prompt.context_tokens,
             &request,
             check,
@@ -361,7 +361,7 @@ impl Executor {
 
     pub(crate) fn count(
         &self,
-        binding: &'static LanguageModel,
+        binding: &Bound<LanguageModel>,
         prompt: &Prompt,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<usize>> {
@@ -388,7 +388,7 @@ impl Executor {
 
     pub(crate) fn generate(
         &self,
-        binding: &'static LanguageModel,
+        binding: &Bound<LanguageModel>,
         prompt: &Prompt,
         mut emit: impl FnMut(&str) -> Result<()>,
         check: &dyn Fn() -> Result<()>,

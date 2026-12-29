@@ -371,7 +371,7 @@ impl DesktopGroup {
         b.deferred = None;
         Some((
             b.host.clone(),
-            b.setup.as_ref().ok()?.models,
+            b.setup.as_ref().ok()?.models.clone(),
             b.operation.clone()?,
         ))
     }

@@ -137,7 +137,7 @@ impl Driver {
     }
 
     fn new(selection: Selection) -> Self {
-        let (session, controller) = test_support::controlled(selection);
+        let (session, controller) = test_support::controlled(selection.clone());
         let driver = Self {
             session,
             controller,

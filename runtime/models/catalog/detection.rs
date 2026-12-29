@@ -1,16 +1,22 @@
-use super::{Asset, Unsupported, resolve};
+use super::{Asset, Bound, Unsupported, resolve};
 pub use crate::models::DETECTOR;
 use crate::protocol::onnx;
 pub const DETECTOR_BACKEND: &str = "earshot";
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Detector {
-    pub model: &'static str,
+    pub(super) model: &'static str,
     pub backend: &'static str,
     pub turn_completion: bool,
     /// One activity frame or the final context used to score a turn, at 16 kHz.
     pub(crate) window_samples: usize,
     pub(super) weights: Option<Asset>,
+}
+
+impl Bound<Detector> {
+    pub fn id(&self) -> &str {
+        self.pin().map_or(self.model, |pin| &pin.id)
+    }
 }
 
 impl Detector {
@@ -53,8 +59,8 @@ pub(super) const DETECTORS: &[Detector] = &[
     },
 ];
 
-pub fn detection(model: &str, backend: Option<&str>) -> Result<&'static Detector, Unsupported> {
-    resolve(DETECTORS, model, backend, |b| (b.model, b.backend))
+pub fn detection(model: &str, backend: Option<&str>) -> Result<Bound<Detector>, Unsupported> {
+    resolve(DETECTORS, model, backend, |b| (b.model, b.backend)).map(Bound::builtin)
 }
 
 impl Detector {

@@ -16,6 +16,7 @@ cuda = ["dep:windows", "dep:libloading"]
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 earshot = "1.2"
 hound.workspace = true
 dirs.workspace = true
@@ -23,6 +24,7 @@ fs2.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.11"
 sha2.workspace = true
 unicode-segmentation = "1"
 
@@ -65,6 +67,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 shlex.workspace = true
+tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = { version = "0.9", optional = true }

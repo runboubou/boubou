@@ -1,0 +1,341 @@
+use super::*;
+use serde_json::{Value, json};
+
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn listing(paths: &[&str]) -> Value {
+    let files: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            json!({
+                "rfilename": path, "blobId": REV, "size": 123,
+                "lfs": {"size":123, "sha256":"a".repeat(64)}
+            })
+        })
+        .collect();
+    json!({"id":"org/Export","sha":REV,"private":false,"gated":false,"siblings":files})
+}
+
+fn no_choice(options: &[Choice]) -> Result<usize> {
+    panic!("Unexpected choices: {options:?}")
+}
+
+#[test]
+fn rejects_unsafe_or_malformed_sources_before_a_request() {
+    for input in [
+        "https://hf.co.example/org/Export",
+        "https://user@huggingface.co/org/Export",
+        "http://huggingface.co/org/Export",
+        "hf.co/org/Export@main",
+        "hf.co/org/Export@abc123",
+        "hf.co/org/Export:latest",
+        "hf.co/org/Export/../a",
+        "hf.co/org/Export/a%2fb",
+        "hf.co/org/Export/a?download=true",
+        "hf.co/org/Export/#readme",
+        "https://huggingface.co/org/Export/blob/main",
+        "https://huggingface.co/org/Export/tree/main//",
+    ] {
+        let error =
+            resolve_with(input, &[], &mut no_choice, &|_, _| panic!("{input}")).unwrap_err();
+        assert!(error.is::<Invalid>(), "{input}: {error}");
+    }
+}
+
+#[test]
+fn ambiguous_whisper_choices_pin_one_commit_even_if_main_moves() -> Result<()> {
+    let mut listing = listing(&[
+        "ggml-tiny-q8_0.bin",
+        "ggml-tiny.en-q8_0.bin",
+        "ggml-base-q8_0.bin",
+    ]);
+    let original = |_: &str, _| Ok(serde_json::to_vec(&listing)?);
+    let exact = format!("hf.co/org/Export@{REV}/ggml-tiny-q8_0.bin");
+    let trial = resolve_with(
+        "hf.co/org/Export:Q8_0",
+        &[],
+        &mut |choices| {
+            assert_eq!(choices.len(), 2);
+            assert_eq!(choices[1].source, exact);
+            Ok(1)
+        },
+        &original,
+    )?;
+    let url = "https://huggingface.co/org/Export/blob/main/ggml-tiny-q8_0.bin";
+    assert_eq!(trial, resolve_with(url, &[], &mut no_choice, &original)?);
+    let download =
+        "https://huggingface.co/org/Export/resolve/main/ggml-tiny-q8_0.bin?download=true";
+    assert_eq!(
+        trial,
+        resolve_with(download, &[], &mut no_choice, &original)?
+    );
+    assert!(Source::parse(&format!("{download}&token=invalid")).is_err());
+    let frozen = serde_json::to_vec(&listing)?;
+    listing["sha"] = json!("b".repeat(40));
+    listing["siblings"][0]["lfs"]["sha256"] = json!("c".repeat(64));
+    let moved = |url: &str, _| {
+        if url == format!("api/models/org/Export/revision/{REV}?blobs=true") {
+            Ok(frozen.clone())
+        } else {
+            Ok(serde_json::to_vec(&listing)?)
+        }
+    };
+    assert_ne!(trial, resolve_with(url, &[], &mut no_choice, &moved)?);
+    for frozen in [
+        exact.clone(),
+        url.replace("main", REV),
+        download.replace("main", REV),
+    ] {
+        assert_eq!(
+            trial,
+            resolve_with(&frozen, &[], &mut no_choice, &moved)?,
+            "{frozen}"
+        );
+    }
+    assert!(
+        resolve_with(&exact, &[], &mut no_choice, &|_, _| Ok(serde_json::to_vec(
+            &listing
+        )?))
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn gguf_default_requires_the_same_export_and_a_standard_quantization() -> Result<()> {
+    let mut listing = listing(&[
+        "My Tune/model-Q8_0.gguf",
+        "My Tune/model-UD-Q4_K_M.gguf",
+        "My Tune/mmproj-Q4_K_M.gguf",
+        "My Tune/model-Q4_K_M-00001-of-00002.gguf",
+        "My Tune/model-Q4_K_M.gguf",
+        "My Tune/model-27B.Q4_K_M.gguf",
+        "My Tune 2/model-Q8_0.gguf",
+    ]);
+    listing["gguf"] = json!({"architecture":"qwen35","total":1881825088});
+    let get = |_: &str, _| Ok(serde_json::to_vec(&listing)?);
+    let select = |s: &str| resolve_with(s, &[], &mut no_choice, &get);
+    let model = select("https://huggingface.co/org/Export/tree/main/My%20Tune")?;
+    assert_eq!(model.files[0].path, "My Tune/model-Q4_K_M.gguf");
+    assert_eq!(model, select("hf.co/org/Export/My Tune/")?);
+    assert_eq!(select("hf.co/org/Export:Q4_K_M")?, model);
+    let unsupported = select("hf.co/org/Export/My Tune/model-UD-Q4_K_M.gguf").unwrap_err();
+    assert!(unsupported.is::<Invalid>());
+    assert!(select("https://huggingface.co/org/Export/blob/main/My%20Tune").is_err());
+    let other = resolve_with(
+        "hf.co/org/Export",
+        &[],
+        &mut |choices| {
+            assert_eq!(choices.len(), 3);
+            assert!(choices.iter().all(|c| {
+                c.source
+                    .starts_with(&format!("hf.co/org/Export@{REV}/My Tune"))
+            }));
+            Ok(0)
+        },
+        &get,
+    )?;
+    assert_eq!(other.files[0].path, "My Tune 2/model-Q8_0.gguf");
+    listing["siblings"][5]["rfilename"] = json!("My Tune/model-0.8B.Q4_K_M.gguf");
+    let get = |_: &str, _| Ok(serde_json::to_vec(&listing)?);
+    let selected = resolve_with(
+        "hf.co/org/Export:Q4_K_M",
+        &[],
+        &mut |choices| {
+            assert_eq!(choices.len(), 2);
+            Ok(0)
+        },
+        &get,
+    )?;
+    assert_eq!(selected.variant, "0.8b");
+    for size in ["4b", "9b"] {
+        let listing = self::listing(&[
+            &format!("Qwen3.5-{size}-Q8_0.gguf"),
+            &format!("Qwen3.5-{size}-Q4_K_M.gguf"),
+        ]);
+        let get = |_: &str, _| Ok(serde_json::to_vec(&listing)?);
+        assert_eq!(
+            resolve_with("hf.co/org/Export", &[], &mut no_choice, &get)?.variant,
+            size
+        );
+        assert!(resolve_with("hf.co/org/Export:Q8_0", &[], &mut no_choice, &get).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn tdt_binds_siblings_and_verifies_git_bytes_before_hashing_the_pin() -> Result<()> {
+    let mut metadata = listing(&[
+        "de/nemo128.onnx",
+        "de/encoder-model.int8.onnx",
+        "de/decoder_joint-model.int8.onnx",
+        "en/vocab.txt",
+    ]);
+    let source = "hf.co/org/Export/de/encoder-model.int8.onnx";
+    assert!(
+        resolve_with(source, &[], &mut no_choice, &|_, _| Ok(serde_json::to_vec(
+            &metadata
+        )?))
+        .is_err()
+    );
+    metadata["siblings"][3] = json!({"rfilename":"de/vocab.txt","size":10,"blobId":"6d11709f721a890b00847327a4d4de74c46b6bc8"});
+    let model = |data: &[u8]| {
+        resolve_with(source, &[], &mut no_choice, &|url, limit| {
+            if url.starts_with("api/") {
+                return Ok(serde_json::to_vec(&metadata)?);
+            }
+            assert_eq!(url, format!("org/Export/raw/{REV}/de/vocab.txt"));
+            assert_eq!(limit, 10);
+            Ok(data.to_vec())
+        })
+    };
+    assert!(model(b"Vocabulary").is_err());
+    let files = model(b"vocabulary")?.files;
+    assert_eq!(
+        files.iter().map(|p| p.role.as_str()).collect::<Vec<_>>(),
+        ["features", "encoder", "decoder", "vocab"]
+    );
+    assert_eq!(
+        files[3].sha256,
+        "0c7e0de28a70f3c4f8d98ff2d64cbfbbe4c49c80a79096f5edc783417d8edc27"
+    );
+    Ok(())
+}
+
+#[test]
+fn kokoro_binds_english_speakers_from_the_graphs_own_bundle() -> Result<()> {
+    let mut metadata = listing(&[
+        "a/onnx/model_int8.onnx",
+        "a/tokenizer.json",
+        "a/voices/af_sol.bin",
+        "a/voices/bm_bob.bin",
+        "a/voices/zf_001.bin",
+        "b/onnx/model.onnx",
+        "b/tokenizer.json",
+        "b/voices/zf_002.bin",
+    ]);
+    let get = |_: &str, _| Ok(serde_json::to_vec(&metadata)?);
+    let source = "hf.co/org/Export";
+    let trial = resolve_with(
+        source,
+        &[],
+        &mut |choices| {
+            assert_eq!(choices.len(), 2);
+            assert_eq!(choices[1].voices, ["bm_bob"]);
+            Ok(1)
+        },
+        &get,
+    )?;
+    assert_eq!(trial.voices, ["bm_bob"]);
+    metadata["siblings"][7]["rfilename"] = json!("b/voices/af_sol.bin");
+    let get = |_: &str, _| Ok(serde_json::to_vec(&metadata)?);
+    let voices = ["My Voice=af_sol".to_owned(), "bm_bob".to_owned()];
+    let chosen = resolve_with(source, &voices, &mut no_choice, &get)?;
+    assert_eq!(chosen.voices, ["My Voice", "bm_bob"]);
+    assert_eq!(chosen.files[2].path, "a/voices/af_sol.bin");
+    resolve_with(
+        source,
+        &voices[..1],
+        &mut |options| {
+            assert_eq!(options.len(), 2);
+            assert!(options.iter().all(|c| c.voices == ["My Voice=af_sol"]));
+            Ok(0)
+        },
+        &get,
+    )?;
+    for voices in [&["af_name=zf_001"][..], &["A=bm_bob", "B=bm_bob"]] {
+        let voices: Vec<_> = voices.iter().map(|s| s.to_string()).collect();
+        let error = resolve_with(source, &voices, &mut no_choice, &get).unwrap_err();
+        assert!(error.is::<Invalid>(), "{voices:?}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn phonon_freezes_the_index_and_matches_ids_independently_of_labels() -> Result<()> {
+    let index = br#"{"filename":"voices/a.safetensors","voice_id":"a","language":"en"}
+{"filename":"voices/b.safetensors","voice_id":"b","language":"en"}
+{"filename":"voices/c.safetensors","voice_id":"c","language":"de"}"#;
+    let mut metadata = listing(&[
+        "voices/a.safetensors",
+        "voices/b.safetensors",
+        "voices/c.safetensors",
+        "voices.jsonl",
+    ]);
+    metadata["siblings"][3] = json!({"rfilename":"voices.jsonl","size":index.len(),"blobId":"afd832d23829b66727708b622c91bc46c00abf75"});
+    let source = "phonon:31m-en";
+    let voices = [
+        "First Name=hf.co/org/Export/voices/b.safetensors".into(),
+        format!("Ada=hf.co/org/Export@{REV}/voices/a.safetensors"),
+    ];
+    let requests = std::cell::Cell::new(0);
+    let selected = resolve_with(source, &voices, &mut no_choice, &|url, _| {
+        requests.set(requests.get() + 1);
+        if url.starts_with("api/") {
+            assert_eq!(
+                url,
+                format!("api/models/org/Export/revision/{REV}?blobs=true")
+            );
+            return Ok(serde_json::to_vec(&metadata)?);
+        }
+        assert_eq!(url, format!("org/Export/raw/{REV}/voices.jsonl"));
+        Ok(index.to_vec())
+    })?;
+    assert_eq!(requests.get(), 2);
+    assert_eq!(selected.voices, ["First Name", "Ada"]);
+    let last = &selected.files[3..];
+    assert_eq!(last[0].role, "index");
+    assert_eq!(last[1].path, "voices/b.safetensors");
+    assert!(last.iter().all(|f| f.source == 1));
+    let refused = |voices: &[&str], index: &[u8]| {
+        let voices: Vec<_> = voices
+            .iter()
+            .map(|s| s.replace('=', "=hf.co/org/Export/voices/") + ".safetensors")
+            .collect();
+        resolve_with(source, &voices, &mut no_choice, &|url, _| {
+            if url.starts_with("api/") {
+                Ok(serde_json::to_vec(&metadata)?)
+            } else {
+                Ok(index.to_vec())
+            }
+        })
+        .unwrap_err()
+    };
+    for voices in [&["A=c"][..], &["A=missing"], &["A=a", "B=a"]] {
+        let error = refused(voices, index);
+        assert!(error.is::<Invalid>(), "{voices:?}: {error}");
+    }
+    assert!(!refused(&["A=a"], b"corrupt").is::<Invalid>());
+    assert!(
+        resolve_with(
+            source,
+            &[voices[0].clone(), voices[0].clone()],
+            &mut no_choice,
+            &|_, _| panic!()
+        )
+        .unwrap_err()
+        .is::<Invalid>()
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_gated_repositories_and_inconsistent_large_file_metadata() {
+    let path = "silero_vad.onnx";
+    for changes in [
+        json!({"gated":"manual"}),
+        json!({"private":true}),
+        json!({"id":"other/Export"}),
+        json!({"siblings": listing(&[path,path])["siblings"]}),
+        json!({"siblings":[{"rfilename":path, "size":123, "blobId":REV, "lfs":{"sha256":"b".repeat(64), "size":124}}]}),
+    ] {
+        let mut metadata = listing(&[path]);
+        metadata
+            .as_object_mut()
+            .unwrap()
+            .extend(changes.as_object().unwrap().clone());
+        let get = |_: &str, _| Ok(serde_json::to_vec(&metadata)?);
+        let error = resolve_with("hf.co/org/Export", &[], &mut no_choice, &get).unwrap_err();
+        assert!(!error.is::<Invalid>(), "{error}");
+    }
+}

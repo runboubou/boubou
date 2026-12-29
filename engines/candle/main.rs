@@ -36,7 +36,7 @@ fn device() -> Result<Device> {
 
 fn main() -> std::process::ExitCode {
     worker::main(|| {
-        let mut args = std::env::args().skip(1);
+        let mut args = worker::arguments();
         let family = args.next().context("Missing reader")?;
         let mut files = Vec::new();
         while args.len() != 0 {

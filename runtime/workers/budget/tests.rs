@@ -2,7 +2,7 @@ use super::*;
 use crate::{models::catalog::POCKET, test_support::passed_alone};
 use std::{path::PathBuf, thread};
 
-const SPEECH: Model = Model::Speech(&POCKET);
+const SPEECH: Model = Model::Speech(POCKET);
 
 struct Scratch(PathBuf);
 
@@ -18,7 +18,7 @@ impl Scratch {
         let mut commands: Vec<_> = amounts.iter().map(|_| Command::new("worker")).collect();
         let mut claims: Vec<_> = commands
             .iter_mut()
-            .zip(amounts.iter().map(|n| Peak::new(SPEECH, *n)))
+            .zip(amounts.iter().map(|n| Peak::new(&SPEECH, *n)))
             .collect();
         let peak = claims.iter().map(|(_, p)| *p).sum();
         // The fixture specifies the worker budget after foreground headroom.
@@ -115,21 +115,21 @@ fn session_eligibility_includes_only_the_cold_launch_allowance() {
         Selection::resolve([("stt", "whisper-large-v3-turbo"), ("tts", "omnivoice:0.6b")]).unwrap();
     assert_eq!(models.required_memory(), 14 << 30);
     let minimum = if cfg!(windows) { 16 } else { 14 } << 30;
-    assert!(models.check_host_memory(Some(minimum - 1)).is_err());
-    assert!(models.check_host_memory(Some(minimum)).is_ok());
+    assert!(models.peak().check_host_memory(Some(minimum - 1)).is_err());
+    assert!(models.peak().check_host_memory(Some(minimum)).is_ok());
 }
 
 #[test]
 fn windows_leaves_room_for_the_foreground_without_recharging_a_warm_session() {
     assert_eq!(windows_reserve(1, 0, None), 2 << 30);
     assert_eq!(windows_reserve(1, 1, None), 4 << 30);
-    let old = Peak::new(SPEECH, 1);
+    let old = Peak::new(&SPEECH, 1);
     assert_eq!(windows_reserve(2, 1, Some(Credit::Resize(old))), 2 << 30);
     assert_eq!(windows_reserve(1, 1, Some(Credit::Resize(old))), 0);
     assert_eq!(windows_reserve(4, 1, Some(Credit::Idle(old))), 2 << 30);
     assert_eq!(windows_reserve(4, 2, Some(Credit::Idle(old))), 4 << 30);
     assert_eq!(windows_reserve(0, 1, None), 0);
-    let idle = Peak::new(SPEECH, 8 << 30);
+    let idle = Peak::new(&SPEECH, 8 << 30);
     let mut ram = Reserved::default();
     ram.add(idle.ram, idle.ram);
     let reserve = windows_reserve(idle.ram, ram.used, Some(Credit::Idle(idle)));
@@ -160,8 +160,8 @@ fn check_every_record_and_current_headroom_even_when_starting_alone() -> Result<
 fn replacing_an_idle_worker_can_release_more_than_the_new_job_needs() -> Result<()> {
     let budget = Scratch::new("replace");
     let _held = budget.hold(&[8], 10)?;
-    let idle = Peak::new(SPEECH, 8);
-    let replacement = Peak::new(SPEECH, 4);
+    let idle = Peak::new(&SPEECH, 8);
+    let replacement = Peak::new(&SPEECH, 4);
     claim(
         &budget.0,
         &mut [],
@@ -176,23 +176,40 @@ fn replacing_an_idle_worker_can_release_more_than_the_new_job_needs() -> Result<
 }
 
 #[test]
+fn a_replaced_voice_returns_only_the_extra_charge() -> Result<()> {
+    if passed_alone() {
+        return Ok(());
+    }
+    let mut worker = Command::new("worker");
+    let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], &|| Ok(()))?
+        .pop()
+        .unwrap();
+    for (next, expected) in [(80, 80), (60, 60), (20, 40), (40, 40)] {
+        let change = Resize::AfterVoiceExit { slot: 40, next };
+        resize(&record, &SPEECH, change, &|| Ok(()))?;
+        assert_eq!(read_peak(&record)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn an_expansion_is_charged_before_use_and_shrink_waits_for_idle() -> Result<()> {
     if passed_alone() {
         return Ok(());
     }
     let mut worker = Command::new("worker");
-    let record = reserve_all(&mut [(&mut worker, Peak::new(SPEECH, 40))], &|| Ok(()))?
+    let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], &|| Ok(()))?
         .pop()
         .unwrap();
-    assert_eq!(grow(&record, SPEECH, 80, &|| Ok(()))?, 40);
+    assert_eq!(resize(&record, &SPEECH, Resize::Live(80), &|| Ok(()))?, 40);
     assert_eq!(read_peak(&record)?, 80);
     assert!(matches!(
-        grow(&record, SPEECH, u64::MAX, &|| Ok(()))
+        resize(&record, &SPEECH, Resize::Live(u64::MAX), &|| Ok(()))
             .unwrap_err()
             .downcast_ref(),
         Some(Unavailable::Capacity)
     ));
-    assert_eq!(grow(&record, SPEECH, 40, &|| Ok(()))?, 80);
+    assert_eq!(resize(&record, &SPEECH, Resize::Live(40), &|| Ok(()))?, 80);
     assert_eq!(read_peak(&record)?, 80);
     let admission = lock(&folder()?, &|| Ok(()))?;
     shrink(&record, 40)?;
@@ -215,7 +232,7 @@ fn warm_residency_is_not_counted_twice_and_the_last_exit_frees_the_claim() -> Re
     }
     let budget = Scratch::new("resident");
     let mut command = Command::new("/bin/sh");
-    let peak = Peak::new(SPEECH, 8);
+    let peak = Peak::new(&SPEECH, 8);
     claim(
         &budget.0,
         &mut [(&mut command, peak)],
@@ -294,7 +311,7 @@ fn a_cold_cuda_claim_pins_the_visible_gpu_before_loading() -> Result<()> {
     ensure!(free >= bytes, "GPU is busy");
     let budget = Scratch::new("cuda");
     let model = crate::models::catalog::generation("Qwen3.5-4B-Q4_K_M", None).unwrap();
-    let peak = Peak::new(Model::Generation(model), bytes);
+    let peak = Peak::new(&Model::Generation(model), bytes);
     let reserve = |command: &mut Command| {
         claim(
             &budget.0,
@@ -324,4 +341,17 @@ fn a_cold_cuda_claim_pins_the_visible_gpu_before_loading() -> Result<()> {
     drop((first, held));
     reserve(&mut next)?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_limit_applies_to_one_reader_at_a_time() {
+    let stage = |ram| Peak {
+        ram,
+        largest_reader: ram,
+        vram: None,
+    };
+    let together: Peak = [stage(2), stage(3)].into_iter().sum();
+    assert_eq!(together.ram, 5);
+    assert_eq!(together.largest_reader, 3);
 }

@@ -17,7 +17,7 @@ pub(super) fn capabilities(desk: &Desk) -> Value {
             Model::Recognition(_) => transcription = true,
             Model::Generation(_) => generation = true,
             Model::Reference(_) => reference = true,
-            Model::Detector(b) if b.embedded() => detector = Some(b.model),
+            Model::Detector(b) if b.embedded() => detector = Some(b.id().to_owned()),
             Model::Detector(b) => turn |= b.turn_completion,
         }
     }
@@ -63,12 +63,12 @@ pub(super) fn capabilities(desk: &Desk) -> Value {
 pub(super) fn models(desk: &Desk) -> Value {
     let mut data = Vec::new();
     let mut indices = HashMap::new();
-    let mut offer = |id: &'static str,
+    let mut offer = |id: &str,
                      op: &str,
                      backend: &str,
                      mut binding: Value,
                      (installed, loaded): (bool, bool)| {
-        let index = indices.entry(id).or_insert_with(|| {
+        let index = indices.entry(id.to_owned()).or_insert_with(|| {
             data.push(json!({
                 "id": id, "object": "model", "owned_by": "boubou", "created": 0,
                 "capabilities": [], "installed": {}, "loaded": {}, "operations": {}
@@ -103,9 +103,9 @@ pub(super) fn models(desk: &Desk) -> Value {
         } {
             continue;
         }
-        let binding = match model {
+        let binding = match &model {
             Model::Speech(b) => json!({
-                "default_voice": b.voice, "voices": b.voices().collect::<Vec<_>>(),
+                "default_voice": b.voice(), "voices": b.voices().collect::<Vec<_>>(),
                 "language_codes": b.supported_languages().collect::<Vec<_>>(),
                 "formats": ["pcm", "wav"], "sample_rate_hz": 24000, "channels": 1,
                 "incremental": b.incremental(), "max_input_chars": MAX_INPUT_CHARS,
@@ -146,15 +146,15 @@ pub(super) fn models(desk: &Desk) -> Value {
             model.operation(),
             model.backend(),
             binding,
-            desk.runtime.state(model),
+            desk.runtime.state(&model),
         );
     }
     json!({"object": "list", "data": data})
 }
 
-pub(super) fn voices(runtime: &Runtime, binding: &'static catalog::Speech) -> Value {
+pub(super) fn voices(runtime: &Runtime, binding: &catalog::Bound<catalog::Speech>) -> Value {
     let voices = binding.variants().map(|voice| {
-        let id = voice.voice;
+        let id = voice.voice();
         let mut name = id.to_owned();
         if let Some(first) = name.get_mut(..1) {
             first.make_ascii_uppercase();
@@ -167,7 +167,7 @@ pub(super) fn voices(runtime: &Runtime, binding: &'static catalog::Speech) -> Va
             json!({"code": code, "title": title})
         });
         json!({"id": id, "name": name, "languages": languages.collect::<Vec<_>>(),
-               "installed": runtime.installed(Model::Speech(voice))})
+               "installed": runtime.installed(&Model::Speech(voice.clone()))})
     });
     json!({"voices": voices.collect::<Vec<_>>()})
 }

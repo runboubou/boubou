@@ -204,7 +204,7 @@ impl State {
                         && edit.resets_input(&self.settings)
                         && self.waiting.len() == 1
                         && matches!(self.waiting.front(), Some(Input::Listening))
-                        && !self.audio.may_end(self.models)
+                        && !self.audio.may_end(&self.models)
                         && !self.blocked(&input) =>
                 {
                     return self.dispatch(input, 0);
@@ -214,7 +214,7 @@ impl State {
                     return self.dispatch(input, 0);
                 }
                 _ if input.invalid_audio() => {
-                    if self.checking.is_some() && self.audio.may_end(self.models) {
+                    if self.checking.is_some() && self.audio.may_end(&self.models) {
                         self.input(Input::Failed("input_audio_transcription_failed"))?;
                         position = self.waiting.len();
                     } else {
@@ -237,7 +237,7 @@ impl State {
                             return true;
                         };
                         self.audio
-                            .append(std::mem::take(pcm), &self.settings, self.models);
+                            .append(std::mem::take(pcm), &self.settings, &self.models);
                         false
                     });
                     position = self.waiting.len();
@@ -421,7 +421,7 @@ impl State {
             self.refuse(None, "invalid_request", "stt");
             return Ok(());
         }
-        let boundary = self.audio.append(pcm, &self.settings, self.models);
+        let boundary = self.audio.append(pcm, &self.settings, &self.models);
         if boundary.is_none()
             && let Some(next) = self
                 .waiting
@@ -448,15 +448,15 @@ impl State {
 
     pub(super) fn listen(&mut self, mut boundary: Option<Boundary>) -> Result<()> {
         while self.checking.is_none() {
-            let Some(event) = boundary
-                .take()
-                .or_else(|| self.audio.next(self.models, self.settings.detect.as_ref()?))
-            else {
+            let Some(event) = boundary.take().or_else(|| {
+                self.audio
+                    .next(&self.models, self.settings.detect.as_ref()?)
+            }) else {
                 break;
             };
             match event {
                 Boundary::Check(binding, input) => {
-                    let ticket = self.jobs.submit(Work::Detect(binding, input))?;
+                    let ticket = self.jobs.submit(Work::Detect(binding.clone(), input))?;
                     self.checking = Some((ticket, binding));
                 }
                 Boundary::Start(at_ms) => {

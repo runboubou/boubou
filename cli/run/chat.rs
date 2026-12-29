@@ -2,26 +2,26 @@ use super::*;
 use boubou_runtime::realtime::{Command, Output, Response, Session, Status};
 
 pub(super) fn chat(
-    runtime: &Runtime,
     selection: Selection,
     input: Option<OsString>,
     out: &mut Emit<'_>,
     check: &dyn Fn() -> Result<()>,
+    open: impl FnOnce(Selection) -> Result<Session>,
 ) -> Result<()> {
     let interactive = input.is_none() && io::stdin().is_terminal();
     let mut reply = if interactive {
         selection.check_capacity().map_err(anyhow::Error::msg)?;
-        let Some(reply) = prompt(selection, check)? else {
+        let Some(reply) = prompt(&selection, check)? else {
             return Ok(());
         };
         reply
     } else {
         let text = text(input, generation::MAX_PROMPT, check)?;
         let reply = turn(&text, false)?;
-        ensure!(reply.fits_user_turn(selection)?, Usage(TOO_LONG));
+        ensure!(reply.fits_user_turn(&selection)?, Usage::new(TOO_LONG));
         reply
     };
-    let session = runtime.open(selection, check)?;
+    let session = open(selection.clone())?;
     loop {
         let notice = answer(&session, reply, interactive, out, check).inspect_err(|error| {
             if error.is::<boubou_runtime::Cancelled>() {
@@ -34,7 +34,7 @@ pub(super) fn chat(
         if !interactive {
             return Ok(());
         }
-        let Some(next) = prompt(selection, check)? else {
+        let Some(next) = prompt(&selection, check)? else {
             return Ok(());
         };
         reply = next;
@@ -48,10 +48,10 @@ fn turn(question: &str, interactive: bool) -> Result<Response> {
     if !interactive {
         fields["max_output_tokens"] = "inf".into();
     }
-    Response::try_from(fields).map_err(|_| Usage("Provide nonblank text.").into())
+    Response::try_from(fields).map_err(|_| Usage::new("Provide nonblank text.").into())
 }
 
-fn prompt(selection: Selection, check: &dyn Fn() -> Result<()>) -> Result<Option<Response>> {
+fn prompt(selection: &Selection, check: &dyn Fn() -> Result<()>) -> Result<Option<Response>> {
     loop {
         stderr(">>> ")?;
         let bytes = read(None, generation::MAX_PROMPT, true, check)?;
@@ -66,7 +66,7 @@ fn prompt(selection: Selection, check: &dyn Fn() -> Result<()>) -> Result<Option
             stderr("Chat input exceeds 2 MiB.\n")?;
             continue;
         }
-        let line = str::from_utf8(line).map_err(|_| Usage("Use UTF-8 text."))?;
+        let line = str::from_utf8(line).map_err(|_| Usage::new("Use UTF-8 text."))?;
         if !line.trim().is_empty() {
             let reply = turn(line, true)?;
             if reply.fits_user_turn(selection)? {
@@ -101,7 +101,7 @@ fn answer(
                 ..
             } => {
                 let reason = "Input exceeds the model's context.";
-                ensure!(interactive, Usage(reason));
+                ensure!(interactive, Usage::new(reason));
                 return Ok(Some(reason));
             }
             Output::Refused { code, .. } => bail!("Chat request refused ({code})."),
@@ -135,9 +135,48 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn pinned_chat_opens_the_selected_export_with_its_default_budget() -> Result<()> {
+        use boubou_runtime::models::pin::{Manifest, Origin, Part};
+        let record = Manifest {
+            reader: "qwen35".into(),
+            variant: "2b".into(),
+            sources: vec![Origin {
+                repo: "org/tune".into(),
+                revision: "a".repeat(40),
+            }],
+            files: vec![Part {
+                role: "weights".into(),
+                source: 0,
+                path: "tune-Q8_0.gguf".into(),
+                size: 1234,
+                sha256: "1".repeat(64),
+            }],
+            voices: vec![],
+        }
+        .record()?;
+        let Model::Generation(llm) = record.model(None, None)? else {
+            panic!("Expected generation")
+        };
+        let budget = llm.defaults;
+        let result = chat(
+            Selection::from(llm),
+            Some("hello".into()),
+            &mut |_| panic!(),
+            &|| Ok(()),
+            |selected| {
+                assert_eq!(selected.fields()["llm"], record.id);
+                assert_eq!(selected.context_tokens(), budget.total);
+                Err(boubou_runtime::Cancelled.into())
+            },
+        );
+        assert!(result.unwrap_err().is::<boubou_runtime::Cancelled>());
+        Ok(())
+    }
+
+    #[test]
     fn chat_recovers_interactively_and_uses_the_remaining_budget_for_one_shot() -> Result<()> {
         let selection = Selection::resolve([("llm", "Qwen3.5-2B-Q4_K_M")])?;
-        let (session, worker) = controlled(selection);
+        let (session, worker) = controlled(selection.clone());
         session.send(Some("unrelated".into()), Command::Clear)?;
         let mut out = Vec::new();
         for (question, interactive) in [
@@ -163,7 +202,7 @@ mod tests {
                         }
                         Work::Generate(prompt) => {
                             let expected = if interactive {
-                                selection.llm.unwrap().defaults.output.unwrap()
+                                selection.llm.as_ref().unwrap().defaults.output.unwrap()
                             } else {
                                 selection.context_tokens() - 10
                             };

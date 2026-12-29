@@ -30,13 +30,14 @@ BouBou downloads and runs speech and language models on your computer. Apps can 
 ## Try a model in the terminal
 
 ```sh
-boubou run Qwen3.5-2B-Q4_K_M "What is 2 + 2?"
+boubou run qwen3.5:2b "What is 2 + 2?"
+boubou run hf.co/unsloth/Qwen3.5-2B-GGUF "Explain gravity"
 boubou run whisper-tiny sample.wav
 boubou run kitten-tts:nano-0.8-int8 "Hello"
 boubou run silero-vad:5 speech-16k.wav
 ```
 
-Use a CLI build with `run` and the [matching workers](engines/README.md#build-the-workers). The command downloads missing files and runs the model directly. Speech saves a WAV and prints its path. Use `--offline` to stay local. See the [CLI guide](cli/README.md) for interactive chat, audio formats and piping.
+Use a CLI build with `run` and the [matching workers](engines/README.md#build-the-workers). The command downloads missing files and runs the model directly. Speech saves a WAV and prints its path. Use `--offline` to stay local. On Apple silicon and supported x86-64 Linux hosts, [try a compatible Hugging Face export and save the exact version](cli/README.md#try-a-hugging-face-model).
 
 ## Connect your app
 
