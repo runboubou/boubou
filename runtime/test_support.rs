@@ -236,8 +236,10 @@ pub fn serve_sequence(responses: &[&'static str]) -> (String, thread::JoinHandle
     let responses = responses.to_vec();
     let worker = thread::spawn(move || {
         let mut request = String::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         for response in responses {
+            // Bound each wait separately. Earlier responses and retry backoff
+            // must not consume the next request's entire timeout on a slow host.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut socket = loop {
                 match listener.accept() {
                     Ok((socket, _)) => break socket,
