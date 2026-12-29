@@ -72,6 +72,8 @@ Run `./workers/tree/boubou.exe pull <model>` for [each requested model](../serve
 
 ## Add a model
 
+Name model-specific files after the model, shared implementations after the architecture, and helpers after what they do.
+
 1. **Declare the binding.** Add a compatible export to the hardware order in the [speech](../runtime/models/catalog.rs)
    or [recognition and generation](../runtime/models/catalog/native.rs) catalog. Use its typed asset fields. Pin each file
    to an immutable revision, size and SHA-256. Files can come from different revisions. Snapshots in one cache reuse a file with the same size and digest.
