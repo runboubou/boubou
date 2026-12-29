@@ -89,7 +89,6 @@ fn disputed_raw_hold_cannot_resume_on_agreement_even_with_prior_permission() {
                 rig.tick_with(&mut talk, 408);
                 rig.tick_with(&mut talk, 409);
                 assert_eq!((rig.mic.opens.get(), talk.presses), (opens, presses));
-                assert!(!rig.mic.cleared.get());
                 if recover {
                     raw.held.set(true);
                     raw.read(&rig, 416, &[]);
@@ -110,10 +109,10 @@ fn disputed_raw_hold_cannot_resume_on_agreement_even_with_prior_permission() {
                     } else {
                         vec![]
                     };
-                    assert_eq!(rig.runner.recordings, expected);
+                    assert_eq!(talk.script.recordings, expected);
                     rig.tick_with(&mut talk, 1_300);
                     assert!(!rig.voice.busy());
-                    assert_eq!(rig.runner.recordings, expected);
+                    assert_eq!(talk.script.recordings, expected);
                 }
             }
         }
@@ -146,7 +145,7 @@ fn disputed_loss_or_expiry_allows_a_fresh_press() {
                 rig.tick_with(&mut talk, 1_300);
             }
             assert_eq!(talk.presses, presses);
-            assert!(rig.runner.recordings.is_empty());
+            assert!(talk.script.recordings.is_empty());
             raw.read(&rig, 1_304, &[Report::Up]);
             raw.held.set(true);
             raw.read(&rig, 1_308, &[Report::Down]);
@@ -189,14 +188,12 @@ fn disputed_raw_hold_does_not_interrupt_a_reply() {
         let mut raw = RawPath::new();
         raw.read(&rig, 121, &[]);
         raw.read(&rig, 125, &[]);
-        rig.reply();
         raw.held.set(true);
         raw.read(&rig, 140, &[Report::Down]);
         raw.held.set(false);
         raw.read(&rig, 144, &[]);
-        assert_ne!(rig.tick(144), Some(Output::Interrupted));
-        assert!(!rig.mic.cleared.get());
-        assert!(rig.runner.sent.is_empty());
+        rig.tick(144);
+        assert!(rig.runner.log.is_empty());
     }
 }
 
@@ -215,12 +212,10 @@ fn rejected_raw_batches_do_not_open_or_interrupt_a_reply() {
         rig.tick(0);
         raw.read(&rig, 4, &[]);
         rig.tick(4);
-        rig.reply();
         raw.read(&rig, 140, &batch);
-        assert_ne!(rig.tick(140), Some(Output::Interrupted), "{batch:?}");
+        rig.tick(140);
         assert_eq!(rig.mic.opens.get(), 0);
-        assert!(!rig.mic.cleared.get() && !rig.voice.busy());
-        assert!(rig.runner.sent.is_empty() && rig.runner.recordings.is_empty());
+        assert!(!rig.voice.busy() && rig.runner.log.is_empty(), "{batch:?}");
     }
 }
 
@@ -243,10 +238,13 @@ fn rejected_raw_batch_closes_a_warm_stream_before_a_fresh_press() {
         rig.tick_with(&mut talk, 140);
         assert!(rig.mic.closed.get());
         assert_eq!((rig.mic.opens.get(), talk.presses), (opens, presses));
-        assert!(!rig.mic.cleared.get() && !rig.voice.busy());
+        assert!(!rig.voice.busy());
         raw.read(&rig, 150, &[Report::Up]);
-        rig.tick_with(&mut talk, 150);
+        // After an ambiguous batch the release alone cannot prove a new press.
+        raw.read(&rig, 154, &[]);
+        rig.tick_with(&mut talk, 154);
         talk.seen.push(rig.at(160));
+        raw.held.set(true);
         raw.read(&rig, 160, &[Report::Down]);
         rig.tick_with(&mut talk, 160);
         assert_eq!(

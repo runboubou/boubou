@@ -221,15 +221,6 @@ impl LanguageModel {
         (0., 1.)
     }
 
-    /// Qwen can take a language instruction independently of speech.
-    /// Only use names known to the runtime in a rendered system message.
-    pub(crate) fn reply_language(&self, code: &str) -> Option<(&'static str, &'static str)> {
-        crate::profiles::LANGUAGES
-            .iter()
-            .copied()
-            .find(|(id, _)| id.eq_ignore_ascii_case(code.trim()))
-    }
-
     // The default cache is included in the launch peak. llama.cpp rounds
     // physical capacity to 256 slots, never the caller's logical budget.
     pub(crate) fn peak_for(&self, tokens: u32) -> u64 {

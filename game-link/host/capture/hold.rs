@@ -120,8 +120,20 @@ impl<'a> Recording<'a> {
 pub(in crate::host) enum Outcome<'a> {
     Pending,
     Recording(Recording<'a>),
-    Empty(Press),
+    Empty(Press, EndReason),
     Discarded(Press, Option<CaptureError>),
+}
+
+impl Outcome<'_> {
+    pub(in crate::host) fn reached_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::Recording(Recording {
+                reason: EndReason::Limit,
+                ..
+            }) | Self::Empty(_, EndReason::Limit)
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -472,7 +484,7 @@ impl Hold {
         }
         if storage.samples.iter().all(|&sample| sample == 0) {
             storage.clear();
-            return Outcome::Empty(active.press);
+            return Outcome::Empty(active.press, reason);
         }
         Outcome::Recording(Recording {
             press: active.press,

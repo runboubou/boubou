@@ -193,39 +193,120 @@ fn counting_refuses_a_prompt_that_cannot_be_sent_for_generation() -> Result<()> 
     Ok(())
 }
 
+fn chat(messages: Vec<Value>) -> Prompt {
+    Prompt {
+        messages,
+        tools: vec![],
+        tool_choice: "auto".into(),
+        context_tokens: 8192,
+        max_tokens: 128,
+        temperature: 0.,
+        top_p: 1.,
+    }
+}
+
+fn text(role: &str) -> Value {
+    json!({"role":role,"content":"text"})
+}
+
+fn calls(ids: &[&str]) -> Value {
+    let calls: Vec<_> = ids
+        .iter()
+        .map(|id| json!({"id":id,"function":{"name":"read","arguments":"{}"}}))
+        .collect();
+    json!({"role":"assistant","tool_calls":calls})
+}
+
+fn output(id: &str) -> Value {
+    json!({"role":"tool","tool_call_id":id,"content":"value"})
+}
+
 #[test]
-fn malformed_direct_histories_never_start_inference() {
-    let model = crate::models::catalog::generation("Qwen3.5-4B-Q4_K_M", None).unwrap();
-    let runtime = Runtime::new(&std::env::temp_dir().join("unused-boubou-cache"), true);
-    let call = json!({"role":"assistant","tool_calls":[{"id":"abc","function":{"name":"read","arguments":"{}"}}]});
-    let output = json!({"role":"tool","tool_call_id":"abc","content":"value"});
+fn complete_exchanges_accept_any_output_order_and_reused_ids() -> Result<()> {
     for messages in [
-        vec![json!({"role":"caller","content":"hello"})],
-        vec![output.clone()],
+        vec![],
+        vec![calls(&["a"]), output("a")],
         vec![
-            json!({"role":"assistant","tool_calls":[{"id":"x","function":{"name":"read","arguments":r#"{"id":1,"id":2}"#}}]}),
-        ],
-        vec![call.clone(), call.clone()],
-        vec![call.clone(), output.clone(), output],
-        vec![
-            json!({"role":"assistant","tool_calls":[{"id":"abc","function":{"name":"read","arguments":"{"}}]}),
+            text("system"),
+            text("system"),
+            text("user"),
+            calls(&["a", "b"]),
+            output("b"),
+            output("a"),
+            calls(&["b", "a"]),
+            output("b"),
+            output("a"),
+            text("assistant"),
+            text("user"),
         ],
     ] {
-        let prompt = Prompt {
-            messages,
-            tools: vec![],
-            tool_choice: "auto".into(),
-            context_tokens: 8192,
-            max_tokens: 128,
-            temperature: 0.,
-            top_p: 1.,
-        };
-        assert!(
-            runtime
-                .generate(model, &prompt, |_| panic!(), &|| panic!(
-                    "admitted malformed input"
-                ))
-                .is_err()
-        );
+        validate_messages(&messages)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_histories_never_reach_a_worker() {
+    let model = crate::models::catalog::generation("Qwen3.5-4B-Q4_K_M", None).unwrap();
+    let runtime = Runtime::new(&std::env::temp_dir().join("unused-boubou-cache"), true);
+    let check = || panic!("admitted malformed input");
+    let with_arguments = |arguments: &str| {
+        let mut call = calls(&["a"]);
+        call["tool_calls"][0]["function"]["arguments"] = arguments.into();
+        vec![call, output("a")]
+    };
+    for (messages, reason) in [
+        (vec![text("caller")], "Invalid role"),
+        (vec![text("user"), text("system")], "Misplaced instructions"),
+        (
+            vec![calls(&["a"]), text("system"), output("a")],
+            "Misplaced instructions",
+        ),
+        (vec![output("a")], "Unmatched function output"),
+        (
+            vec![output("a"), calls(&["a"])],
+            "Unmatched function output",
+        ),
+        (
+            vec![calls(&["a"]), output("a"), output("a")],
+            "Unmatched function output",
+        ),
+        (
+            vec![calls(&["a", "b"]), output("a"), output("a")],
+            "Unmatched function output",
+        ),
+        (
+            vec![calls(&["a"]), output("a"), text("user"), output("a")],
+            "Unmatched function output",
+        ),
+        (vec![calls(&["a"])], "Missing function output"),
+        (
+            vec![calls(&["a", "b"]), output("b")],
+            "Missing function output",
+        ),
+        (
+            vec![calls(&["a"]), calls(&["b"]), output("a"), output("b")],
+            "Missing function output",
+        ),
+        (
+            vec![calls(&["a", "b"]), output("a"), text("user"), output("b")],
+            "Missing function output",
+        ),
+        (
+            vec![calls(&["a", "a"]), output("a"), output("a")],
+            "Invalid call ID",
+        ),
+        (vec![calls(&[""]), output("")], "Invalid call ID"),
+        (with_arguments("{"), "Invalid function arguments"),
+        (
+            with_arguments(r#"{"id":1,"id":2}"#),
+            "Invalid function arguments",
+        ),
+    ] {
+        let prompt = chat(messages);
+        let generation = runtime
+            .generate(model, &prompt, |_| panic!(), &check)
+            .unwrap_err();
+        assert_eq!(generation.to_string(), reason, "{:?}", prompt.messages);
     }
 }

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "boubou serve",
-    "version": "2",
+    "version": "3",
     "summary": "Local OpenAI-style voice API of `boubou serve`.",
     "description": "Each request selects its own models. Use GET /models to find this host's supported bindings, then specify the model and optionally its exact backend. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights."
   },
@@ -558,8 +558,8 @@
     "/realtime": {
       "get": {
         "operationId": "connectRealtime",
-        "summary": "Start a Realtime conversation over WebSocket",
-        "description": "Use a WebSocket upgrade on loopback or WSS over the LAN. Name at least one of stt, llm and tts. A full voice conversation needs all three. With stt, choose vad for speech spans and turn for completion checks. Earshot is the default vad. Omit turn to end on silence alone. Manual input bypasses both detectors. Send each field once. The server authenticates and validates the selection before upgrading. Check session.created for the selected models and backends. Reconnect to change them.",
+        "summary": "Open a Realtime session over WebSocket",
+        "description": "Use a WebSocket upgrade on loopback or WSS over the LAN. Name any nonempty combination of stt, llm and tts. Only the named stages are prepared. With stt, choose vad for speech spans and turn for completion checks. Earshot is the default vad. Omit turn to end on silence alone. Manual input bypasses both detectors. Use input_audio.transcribe for a single clip without changing the conversation or the streaming buffer. Use response.create to generate a reply or deliver a supplied line. Send each field once. The server authenticates and validates the selection before upgrading. Check session.created for the selected models and backends. Reconnect to change them. Read completed function_call proposals only in response.output of response.done. If speech fails, status_details.error.param can be tts and the verified batch can still arrive. The app decides whether to act.",
         "externalDocs": {
           "url": "https://github.com/runboubou/boubou/blob/main/engines/README.md#realtime"
         },
@@ -755,7 +755,7 @@
         ],
         "responses": {
           "101": {
-            "description": "Switching Protocols. The server loads models after upgrading and sends session.created when all are ready. Wait for this event before sending audio. Startup accepts at most 64 early data messages and 64 KiB combined. Overflow closes the socket with code 1009. A load failure sends a typed error event and closes with code 1011 without creating a session.",
+            "description": "Switching Protocols. The server loads models after upgrading and sends session.created when all are ready. Wait for this event before sending audio. Startup accepts at most 64 early data messages and 64 KiB combined. Overflow closes the socket with code 1009. After session.created, max_message_bytes and max_queued_bytes from GET /capabilities apply instead. A load failure sends a typed error event and closes with code 1011 without creating a session.",
             "headers": {
               "Upgrade": {
                 "schema": {
@@ -799,7 +799,7 @@
             "$ref": "#/components/responses/WrongMethod"
           },
           "503": {
-            "description": "The service is stopping or the requested model set exceeds physical capacity.",
+            "description": "The service is stopping, the hardware cannot run a requested model or the selected stages exceed physical capacity.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -969,7 +969,7 @@
             "const": "boubou.capabilities"
           },
           "api_version": {
-            "const": 2
+            "const": 3
           },
           "service": {
             "const": "boubou"
@@ -1105,8 +1105,12 @@
                 "description": "Minimum duration in milliseconds for a manual audio commit."
               },
               "max_message_bytes": {
-                "const": 65536,
-                "description": "Bytes of the largest incoming Realtime event. A larger event closes the session with code 1009."
+                "const": 2097152,
+                "description": "Bytes of the largest incoming Realtime event after session.created. A larger event closes the session with code 1009."
+              },
+              "max_queued_bytes": {
+                "const": 4194304,
+                "description": "Total bytes of incoming Realtime events that can wait on one connection after session.created, including work queued in the session."
               }
             }
           }

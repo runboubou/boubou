@@ -47,6 +47,8 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
         assert_eq!(details["detection"].is_object(), detection);
         assert_eq!(details["realtime"].is_object(), realtime);
         if realtime {
+            assert_eq!(details["realtime"]["max_message_bytes"], 2 << 20);
+            assert_eq!(details["realtime"]["max_queued_bytes"], 4 << 20);
             assert_eq!(
                 details["realtime"]["selection"],
                 serde_json::json!(["stt", "llm", "tts", "vad", "turn"])
@@ -93,7 +95,7 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
                 }
             }
         }
-        assert_eq!(details["api_version"], 2);
+        assert_eq!(details["api_version"], 3);
         assert!(details.get("voice_registration").is_none());
         assert!(ask("GET /").starts_with("HTTP/1.1 404 "));
         let detect = ask("POST /v1/audio/detections");

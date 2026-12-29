@@ -383,7 +383,9 @@ impl<'a> Job<'a> {
             if let Some((old, new)) = resize
                 && old < new
             {
-                budget::shrink(lease.worker().reservation(), old, check)?;
+                // No bytes have reached the worker. Use the admission lock's
+                // own timeout so this cancellation cannot abort its rollback.
+                budget::shrink(lease.worker().reservation(), old)?;
             }
             lease.release_unused();
             return Err(error);
@@ -497,15 +499,14 @@ impl<'a> Job<'a> {
                         return Err(InferenceError::InvalidInput.into());
                     }
                     ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
-                    if let Some((old, new)) = self.resize {
-                        // A cancelled count may have discarded the only
-                        // evidence of which size the decoder kept.
-                        if let Some((error, _)) = cancelled.take() {
-                            return Err(error);
-                        }
-                        if new < old {
-                            budget::shrink(lease.worker().reservation(), new, check)?;
-                        }
+                    // A cancelled count may have discarded the only evidence
+                    // of which size the decoder kept. Leave the larger one
+                    // charged until a later job settles it.
+                    if let Some((old, new)) = self.resize
+                        && new < old
+                        && cancelled.is_none()
+                    {
+                        budget::shrink(lease.worker().reservation(), new)?;
                     }
                     lease.release();
                     return Ok(None);
@@ -604,6 +605,63 @@ mod tests {
         });
         assert!(result.unwrap_err().is::<crate::Cancelled>());
         assert_eq!(&frame, b"ab");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_resize_keeps_the_worker_charged_for_the_larger_cache() -> Result<()> {
+        use crate::test_support;
+        if test_support::responding_to_speech()? || test_support::passed_alone() {
+            return Ok(());
+        }
+        let model = Model::Speech(&crate::models::catalog::POCKET);
+        let mut command = Server::command(std::env::current_exe()?);
+        command
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("BOUBOU_TEST_READER", "1");
+        let record = budget::reserve_all(&mut [(&mut command, Peak::new(model, 40))], &|| Ok(()))?
+            .pop()
+            .unwrap();
+        let reader = record.try_clone()?;
+        let pool = Pool::new(1);
+        pool.acquire(model, 1, || {
+            let worker = Server::native(command, record)?;
+            ready_reader(&worker, &|| Ok(()))?;
+            Ok(worker)
+        })?
+        .release();
+        let lease = pool.acquire(model, 1, || panic!("lost the warm worker"))?;
+        let old = budget::grow(lease.worker().reservation(), model, 80, &|| Ok(()))?;
+        let start = Job::start(
+            lease,
+            b"clean",
+            &|| Err(crate::Cancelled.into()),
+            Some((old, 80)),
+        );
+        assert!(start.is_err());
+        assert_eq!(budget::read_peak(&reader)?, 40);
+        for (size, cancelled, charged) in [
+            (80, true, 80),
+            (40, false, 40),
+            (80, false, 80),
+            (40, true, 80),
+            (40, false, 40),
+        ] {
+            let lease = pool.acquire(model, 1, || panic!("lost the warm worker"))?;
+            let old = budget::grow(lease.worker().reservation(), model, size, &|| Ok(()))?;
+            let input: &[u8] = if cancelled { b"cooperate" } else { b"clean" };
+            let mut job = Job::start(lease, input, &|| Ok(()), Some((old, size)))?;
+            let mut frame = [0; 2];
+            if cancelled {
+                job.cancel(&mut frame);
+            } else {
+                assert_eq!(job.next(&mut frame, false, &|| Ok(()))?, Some(2));
+                assert_eq!(job.next(&mut frame, true, &|| Ok(()))?, None);
+            }
+            assert!(pool.loaded(model), "{size} {cancelled}");
+            assert_eq!(budget::read_peak(&reader)?, charged);
+        }
         Ok(())
     }
 }

@@ -674,6 +674,7 @@ mod tests {
     fn a_keyboard_change_loses_the_hold_whether_sent_or_posted() {
         let _raw = raw();
         let (link, mut keys) = link();
+        let lost = Arc::clone(&link.lost);
         let thread = spawn(link, || Some(RIGHT_CTRL)).unwrap();
         assert!(until(|| registered().is_some()));
         let (window, _) = registered().unwrap();
@@ -681,6 +682,10 @@ mod tests {
         for posted in [false, true] {
             // Let the gate see the key up.
             thread::sleep(Duration::from_millis(200));
+            assert!(
+                !lost.load(Ordering::Acquire),
+                "registration revoked the grant"
+            );
             let right = Pressed::new(RIGHT_CTRL);
             let mut seen = None;
             assert!(until(|| {
@@ -698,6 +703,7 @@ mod tests {
                 }
             }
             let seen = edges(&mut keys, Duration::from_secs(2));
+            assert!(lost.swap(false, Ordering::Acquire));
             assert!(
                 matches!(seen[..], [Edge::Lost]),
                 "posted {posted}: {seen:?}"

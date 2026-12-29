@@ -275,11 +275,17 @@ impl Gate {
 pub(in crate::host) struct Link {
     keys: Sender<Key>,
     gone: Arc<AtomicBool>,
+    // A released clip can wait for room even after the microphone closes.
+    // Keep real loss observable independently of the consumer's edge queue.
+    pub(super) lost: Arc<AtomicBool>,
 }
 
 impl Link {
     /// Hands one message to the console. False once the console is gone.
     pub(in crate::host) fn send(&self, key: Key) -> bool {
+        if matches!(key, Key::Away) {
+            self.lost.store(true, Ordering::Release);
+        }
         self.keys.send(key).is_ok()
     }
 }
@@ -304,7 +310,14 @@ pub(in crate::host) fn link() -> (Link, Keys) {
         next_earliest: None,
         earliest: None,
     };
-    (Link { keys: tx, gone }, keys)
+    (
+        Link {
+            keys: tx,
+            gone,
+            lost: Arc::default(),
+        },
+        keys,
+    )
 }
 
 /// The key thread's loop: reads, steps the gate and sleeps for its period, until
@@ -318,6 +331,13 @@ pub(in crate::host) fn watch(
     let mut previous = None;
     while !link.gone.load(Ordering::Relaxed) {
         let Some(sample) = read() else { return };
+        // Raw registration announces existing devices. Count loss only
+        // after this key has been eligible, including a scan still in progress.
+        if !matches!(gate, Gate::Initial | Gate::Blocked { owes: false })
+            && (sample.up == Up::Loss || sample.pending == Some(true))
+        {
+            link.lost.store(true, Ordering::Release);
+        }
         if !gate.step(sample, previous, &mut |key| link.send(key)) {
             return;
         }
@@ -517,9 +537,9 @@ impl Keys {
     }
 
     /// Consume current-press marks without crossing the next edge.
-    pub(in crate::host) fn ready(&mut self, strict: bool) -> bool {
+    pub(in crate::host) fn ready(&mut self) -> bool {
         if self.pending.is_some() {
-            return !strict && !self.checking_release;
+            return false;
         }
         loop {
             match self.read.take().map_or_else(|| self.keys.try_recv(), Ok) {
@@ -527,11 +547,11 @@ impl Keys {
                 Ok(Key::CheckingRelease(at)) => self.mark(at, true),
                 Ok(boundary) => {
                     self.read = Some(boundary);
-                    return !strict && !self.checking_release;
+                    return false;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.disconnected = true;
-                    return !strict && !self.checking_release;
+                    return false;
                 }
                 Err(TryRecvError::Empty) => break,
             }

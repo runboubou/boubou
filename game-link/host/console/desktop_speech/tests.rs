@@ -1,13 +1,13 @@
-use super::super::super::playback::PlaybackError;
-use super::super::super::turn::{FakeSink, Requirement, Runner, Script};
+use super::super::super::capture::hold::PressPermit;
+use super::super::super::turn::{Holds, Script};
 use super::super::clock::{Anchor, DEVICE_SLACK};
 use super::super::key::front::Image;
 use super::super::key::raw::{self, Reader, Report};
 use super::super::key::{Gate, POLL, Sample, Up, watch};
 use super::super::packets::Capture;
 use super::*;
-use crate::gaps::Stats;
 use crate::link::app::Button;
+use anyhow::ensure;
 use cpal::{InputStreamTimestamp, StreamInstant};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -68,27 +68,44 @@ struct Linked {
     /// It has been told of a press, and not yet that the press is over.
     open: bool,
     reports: Option<VecDeque<Instant>>,
+    /// The session takes nothing any more.
+    broken: bool,
+    script: Script,
+}
+
+impl Holds for Linked {
+    fn session(&self) -> u64 {
+        self.script.session()
+    }
+
+    fn permit(&mut self) -> &mut Option<PressPermit> {
+        self.script.permit()
+    }
+
+    fn commit(&mut self, pcm: Vec<i16>) -> Result<()> {
+        ensure!(!self.broken, "The session stopped.");
+        self.script.commit(pcm)
+    }
 }
 
 impl Talk for Linked {
     fn required_through(
         &mut self,
         _: Option<Instant>,
-        _: Instant,
+        press: Instant,
         _: Option<Instant>,
-    ) -> Option<Requirement> {
+    ) -> Option<Instant> {
         match &mut self.reports {
-            Some(reports) => reports.pop_front().map(Requirement::Observed),
-            None => Some(Requirement::Local),
+            Some(reports) => reports.pop_front(),
+            None => Some(press),
         }
     }
 
-    fn press(&mut self, _: &mut impl Runner, _: &mut impl Sink) -> Result<bool> {
+    fn press(&mut self) -> Result<bool> {
         self.open = true;
-        Ok(false)
+        ensure!(!self.broken, "The session stopped.");
+        self.script.press()
     }
-
-    fn take_sent(&mut self, _: Instant) {}
 
     fn release(&mut self) {
         self.open = false;
@@ -154,61 +171,15 @@ impl Keyboard {
     }
 }
 
-fn microphone<S>(stream: S, capture: Arc<Capture>, base: Instant) -> Microphone<S> {
+fn microphone<S>(stream: S, capture: Arc<Capture>, base: Instant) -> Opening<S> {
     let anchor = Anchor::sample(|| (base, StreamInstant::ZERO, base), 1, DEVICE_SLACK);
-    Microphone {
+    Opening::Ready(Microphone {
         stream,
         capture,
         anchor: anchor.unwrap(),
         rate: RATE,
         source: 5,
-    }
-}
-
-struct Speaker {
-    inner: FakeSink,
-    clock: Rc<Cell<Instant>>,
-    clear_at: Option<Instant>,
-}
-
-impl std::ops::Deref for Speaker {
-    type Target = FakeSink;
-    fn deref(&self) -> &FakeSink {
-        &self.inner
-    }
-}
-
-impl std::ops::DerefMut for Speaker {
-    fn deref_mut(&mut self) -> &mut FakeSink {
-        &mut self.inner
-    }
-}
-
-impl Sink for Speaker {
-    fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
-        self.inner.enqueue(pcm)
-    }
-    fn finish(&mut self) -> Result<(), PlaybackError> {
-        self.inner.finish()
-    }
-    fn take_stats(&mut self) -> Option<Stats> {
-        self.inner.take_stats()
-    }
-    fn clear(&mut self) -> Result<(), PlaybackError> {
-        if let Some(at) = self.clear_at.take() {
-            self.clock.set(at);
-        }
-        self.inner.clear()
-    }
-    fn take_dropped(&mut self) -> Option<usize> {
-        self.inner.take_dropped()
-    }
-    fn pending_samples(&self) -> Result<usize, PlaybackError> {
-        self.inner.pending_samples()
-    }
-    fn check(&self) -> Result<(), PlaybackError> {
-        self.inner.check()
-    }
+    })
 }
 
 /// The piece, with the key thread and the microphone played by the test. Stream time starts at
@@ -226,8 +197,6 @@ struct Rig {
     missing: Rc<Cell<bool>>,
     speech: Speech<()>,
     game: Linked,
-    runner: Script,
-    sink: Speaker,
 }
 
 /// `opening` runs while the microphone opens.
@@ -303,7 +272,7 @@ fn rig_at(
     );
     Rig {
         base,
-        clock: Rc::clone(&clock),
+        clock,
         menu,
         keyboard,
         opens,
@@ -312,12 +281,6 @@ fn rig_at(
         missing,
         speech,
         game: Linked::default(),
-        runner: Script::default(),
-        sink: Speaker {
-            inner: FakeSink::default(),
-            clock,
-            clear_at: None,
-        },
     }
 }
 
@@ -346,9 +309,7 @@ impl Rig {
         self.keyboard.borrow_mut().read_until(at);
         let now = self.base + ms(at);
         self.clock.set(now);
-        self.speech
-            .tick(&mut self.game, &mut self.runner, &mut self.sink, now)
-            .unwrap();
+        self.speech.tick(&mut self.game, now).unwrap();
     }
 
     /// Delivers the audio captured from `from` to `to` in 10-millisecond packets.
@@ -368,11 +329,11 @@ impl Rig {
     }
 
     fn sent(&self) -> usize {
-        self.runner.recordings.len()
+        self.game.script.recordings.len()
     }
 }
 
-fn unopened() -> Result<Microphone<()>, MicError> {
+fn unopened() -> Result<Opening<()>, MicError> {
     panic!("opened the microphone")
 }
 

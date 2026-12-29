@@ -29,9 +29,9 @@ class Service:
         self.say("response.output_audio_transcript.delta", delta=text)
         self.say("response.output_audio.delta", item_id="item", delta=base64.b64encode(SOUND).decode())
 
-    def end(self, status):
+    def end(self, status, *output):
         self.counting = False
-        self.say("response.done", response={"status": status})
+        self.say("response.done", response={"status": status, "output": output})
 
     def send(self, message):
         event = json.loads(message)
@@ -43,7 +43,22 @@ class Service:
                 self.asked = event["item"]["content"][0]["text"]
                 self.say("conversation.item.created")
             case "response.create":
+                request = event["response"]
+                if request.get("user_text") == smoke.OVERSIZED and not self.faults.get("oversize"):
+                    self.say("error", error={"event_id": event["event_id"], "code": "input_too_long"})
+                    return
+                if "user_text" in request:
+                    self.asked = request["user_text"]
+                    self.say("conversation.item.created")
                 self.say("response.created")
+                if request.get("tools"):
+                    call = {"type": "function_call", "name": "look", "call_id": "room",
+                            "status": self.faults.get("call_status", "completed"),
+                            "arguments": json.dumps({"room": "kitchen"})}
+                    if self.faults.get("early"):
+                        self.say("response.output_item.added", item=call)
+                    self.end(self.faults.get("lookup", "completed"), call)
+                    return
                 self.counting = "?" not in self.asked
                 if not self.counting and self.faults.get("lost") != self.asked:
                     self.sound(self.faults.get("answer", "Two."))
@@ -91,9 +106,15 @@ class StoppedReply(unittest.TestCase):
         service, heard, answer = self.run_check()
         self.assertEqual(answer, "Two.")
         sent = [event["type"] for event in service.sent]
-        ask = ["conversation.item.create", "response.create"]
+        ask = "response.create"
         stop = ["response.cancel", "conversation.item.truncate"]
-        self.assertEqual(sent, ["session.update", *ask, *stop, *ask, *ask, *stop, *ask])
+        self.assertEqual(sent, ["session.update", ask, *stop, ask, ask, *stop,
+                                "conversation.item.create", ask, ask, ask, ask])
+        exchange, = service.sent[-1]["response"]["context"]
+        self.assertEqual(exchange["type"], "function_exchange")
+        call, result = exchange["items"]
+        self.assertEqual(call["call_id"], result["call_id"])
+        self.assertEqual(result["type"], "function_call_output")
         played, nothing = self.positions(service)
         self.assertGreaterEqual(played, 100)
         self.assertEqual(played, len(heard) * 1000 // smoke.SECOND)
@@ -114,6 +135,16 @@ class StoppedReply(unittest.TestCase):
     def test_a_wrong_number_does_not_fail(self):
         self.assertEqual(self.run_check(answer="Thirty.")[2], "Thirty.")
 
+    def test_speech_failure_can_carry_a_completed_proposal(self):
+        service = Service()
+        call = {"type": "function_call", "status": "completed", "name": "look",
+                "call_id": "room", "arguments": "{}"}
+        service.say("response.done", response={"status": "failed", "output": [call],
+                                               "status_details": {"error": {"param": "tts"}}})
+        reply = smoke.Reply()
+        smoke.Talk(service, time.monotonic() + 10).take(reply)
+        self.assertEqual((reply.status, reply.calls), ("failed", [call]))
+
     def test_fails(self):
         for faults, reason in (
                 ({"error": True}, "an error came"),
@@ -121,6 +152,11 @@ class StoppedReply(unittest.TestCase):
                 ({"length": 5, "late_end": 0.05}, "over before it was stopped"),
                 ({"lost": QUESTION}, "no end of the reply in time"),
                 ({"lost": "What is the capital of France?"}, "no end of the reply in time"),
+                ({"oversize": True}, "oversized request was admitted"),
+                ({"early": True}, "call came before the end"),
+                ({"lookup": "cancelled"}, "cancelled reply has calls"),
+                ({"lookup": "failed"}, "failed reply has calls"),
+                ({"call_status": "in_progress"}, "unfinished call"),
                 ({"answer": ""}, "no spoken answer"),
                 ({"status": "failed"}, "no spoken answer")):
             with self.subTest(**faults), self.assertRaisesRegex(smoke.SmokeError, reason):

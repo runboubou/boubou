@@ -1,39 +1,39 @@
-//! Held speech for one runner session of the desktop app (#181 §3.6): the talk key
+//! Held speech for one session of the desktop app (#181 §3.6): the talk key
 //! thread, its permission and the microphone. Dropping it takes all three down. Until then it
 //! tells the menu why a game that would get voice has none.
 
-use super::super::turn::{Holds, Output, Sink, Talk};
+use super::super::turn::Talk;
 use super::desktop_state::Switch;
 use super::desktop_trouble::VoiceOff;
-use super::held::Voice;
 use super::key::front::{Approvals, Grant};
 use super::key::{self, Link};
 use super::lazy::Lazy;
-use super::mic::{MicError, Microphone};
+use super::mic::{MicError, Microphone, Opening};
 use crate::host::log::{Event, note};
 use crate::link::app::App;
 use anyhow::Result;
 use std::io;
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How long the talk key counts while the microphone opens, when nothing reads the game's
-/// status. A game that hears nothing for this long starts over, and that ends the hold
-/// anyway.
+/// Maximum grace for starting the native opener. Subsequent polls replace
+/// this with the game's ordinary deadline, including while the driver waits.
 const OPENING: Duration = Duration::from_secs(5);
 
 /// How long each offer looks for the game's program in front. Offers follow each other
 /// within moments while a game is linked.
 const LOOKING: Duration = Duration::from_secs(1);
 
-type Open<S> = Box<dyn FnMut() -> Result<Option<Microphone<S>>, MicError>>;
+type Open<S> = Box<dyn FnMut() -> Result<Option<Opening<S>>, MicError>>;
 type Check = Box<dyn FnMut() -> Option<Result<(), MicError>>>;
 
 pub(super) struct Speech<S = cpal::Stream> {
     /// Whether the talk key counts. The key thread asks it at every read.
     grant: Arc<Grant>,
+    lost: Arc<AtomicBool>,
     /// `None` after a `discard` that found the key thread ended, and while this is dropped.
     voice: Option<Lazy<Open<S>, Check, S>>,
     /// The key thread, or why there is none.
@@ -70,12 +70,13 @@ impl<S> Speech<S> {
         approvals: Arc<Approvals>,
         denied: bool,
         spawn: impl FnOnce(Link, Arc<Grant>) -> io::Result<JoinHandle<()>>,
-        mut open: impl FnMut() -> Result<Microphone<S>, MicError> + 'static,
+        mut open: impl FnMut() -> Result<Opening<S>, MicError> + 'static,
         check: impl FnMut() -> Option<Result<(), MicError>> + 'static,
         clock: impl Fn() -> Instant + 'static,
     ) -> Self {
         let grant = Arc::new(Grant::new(approvals));
         let (link, keys) = key::link();
+        let lost = Arc::clone(&link.lost);
         let thread = if denied {
             Err(VoiceOff::Denied)
         } else {
@@ -90,6 +91,7 @@ impl<S> Speech<S> {
         });
         Self {
             grant,
+            lost,
             voice: Some(Lazy::new(keys, open, Box::new(check))),
             thread,
             known: false,
@@ -119,20 +121,19 @@ impl<S> Speech<S> {
             note(Event::VoiceOff(why));
         }
     }
-}
 
-impl<S> Voice for Speech<S> {
-    fn busy(&self) -> bool {
-        self.voice.busy()
+    pub(super) fn busy(&self) -> bool {
+        self.voice.as_ref().is_some_and(Lazy::busy)
     }
 
-    fn tick(
-        &mut self,
-        talk: &mut impl Talk,
-        runner: &mut impl Holds,
-        sink: &mut impl Sink,
-        now: Instant,
-    ) -> Result<Option<Output>> {
+    pub(super) fn take_loss(&self) -> bool {
+        // Discarding a single hold can itself make the key thread report
+        // Away. Only an active native grant can lose focus.
+        self.lost.swap(false, Ordering::Acquire) && self.grant.until().is_some()
+            || self.grant.withdrawn()
+    }
+
+    pub(super) fn tick(&mut self, talk: &mut impl Talk, now: Instant) -> Result<()> {
         // Asked only now that the link has read the latest status. An answer from before a
         // slow open would have run out, and that would end the hold.
         let talk_until = talk.talk_until().filter(|_| !self.grant.withdrawn());
@@ -140,21 +141,31 @@ impl<S> Voice for Speech<S> {
             // The key may be up already, and its release would still send the hold.
             self.discard(now);
             talk.release();
-            return Ok(None);
+            return Ok(());
         };
         self.grant.set(Some(talk_until));
-        let output = self.voice.tick(talk, runner, sink, now)?;
+        let ticked = self
+            .voice
+            .as_mut()
+            .map_or(Ok(()), |voice| voice.tick(talk, now));
+        if ticked.is_err() {
+            // No later edge would end this press.
+            self.discard(now);
+            talk.release();
+        }
         self.tell();
-        Ok(output)
+        ticked
     }
 
-    fn discard(&mut self, now: Instant) {
+    pub(super) fn discard(&mut self, now: Instant) {
         self.grant.set(None);
-        self.voice.discard(now);
+        if let Some(voice) = &mut self.voice {
+            voice.discard(now);
+        }
         // Without the key thread, nothing can use an open microphone. One that failed
         // keeps its own reason.
         if self.thread.as_ref().is_ok_and(JoinHandle::is_finished) {
-            self.voice.take_if(|voice| voice.off().is_none());
+            self.voice.take_if(|voice| !voice.stopped());
         }
         self.tell();
     }
@@ -163,16 +174,16 @@ impl<S> Voice for Speech<S> {
         self.off().is_some()
     }
 
-    fn mic(&self, now: Instant) -> Option<bool> {
-        self.voice.mic(now)
+    pub(super) fn mic(&self, now: Instant) -> Option<bool> {
+        self.voice.as_ref().and_then(|voice| voice.mic(now))
     }
 
     #[cfg(windows)]
-    fn grant_until(&self) -> Option<Instant> {
+    pub(super) fn grant_until(&self) -> Option<Instant> {
         self.grant.until()
     }
 
-    fn offers(&mut self, app: App) -> bool {
+    pub(super) fn offers(&mut self, app: App) -> bool {
         self.known = self.grant.knows(app);
         self.tell();
         self.grant.look(Some((app, Instant::now() + LOOKING)));
@@ -181,7 +192,7 @@ impl<S> Voice for Speech<S> {
     }
 
     /// It stays on until the microphone is closed.
-    fn switch(&self, app: App) -> Option<Switch> {
+    pub(super) fn switch(&self, app: App) -> Option<Switch> {
         let App::Shared(app_id) = app else {
             return None;
         };
@@ -193,7 +204,7 @@ impl<S> Voice for Speech<S> {
         })
     }
 
-    fn offers_first(&mut self, app: App) -> bool {
+    pub(super) fn offers_first(&mut self, app: App) -> bool {
         self.grant.forget();
         self.offers(app)
     }

@@ -331,7 +331,10 @@ fn late_invalidation_leaves_automatically_completed_press_awaiting_release() {
             assert_eq!(capture.begin(PRESS, base, at(start), ceiling), Ok(true));
             capture.push(PRESS, &[sample; 2], &callback(start, 0), deadline);
             if sample == 0 {
-                assert_eq!(capture.poll(deadline), Outcome::Empty(PRESS));
+                assert_eq!(
+                    capture.poll(deadline),
+                    Outcome::Empty(PRESS, EndReason::Limit)
+                );
             } else {
                 assert!(matches!(
                     capture.poll(deadline),
@@ -494,7 +497,10 @@ fn fresh_press_supersedes_an_unpolled_discard() {
     );
     assert_eq!(capture.poll(base + ms(1)), Outcome::Pending);
     capture.release(next, base + ms(1), at(0));
-    assert_eq!(capture.poll(base + ms(1)), Outcome::Empty(next));
+    assert_eq!(
+        capture.poll(base + ms(1)),
+        Outcome::Empty(next, EndReason::Released)
+    );
 }
 
 #[test]
@@ -656,7 +662,10 @@ fn empty_taps_and_digital_silence_return_no_pcm_but_keep_interior_silence() {
         if !input.is_empty() {
             hold.push(PRESS, input, &callback(0, 0), base + ms(1));
         }
-        assert_eq!(hold.poll(base + ms(1)), Outcome::Empty(PRESS));
+        assert_eq!(
+            hold.poll(base + ms(1)),
+            Outcome::Empty(PRESS, EndReason::Released)
+        );
         assert_eq!(hold.poll(base + ms(1)), Outcome::Pending);
     }
 
@@ -797,7 +806,11 @@ fn a_restarted_hold_keeps_nothing_from_before() {
             }
             hold.push(PRESS, &rest, &gap, now + ms(160));
             // Only silence is left, and no sound of the filter's earlier input.
-            assert_eq!(hold.poll(now + ms(160)), Outcome::Empty(PRESS), "{rate}");
+            assert_eq!(
+                hold.poll(now + ms(160)),
+                Outcome::Empty(PRESS, EndReason::Released),
+                "{rate}"
+            );
         }
     }
 }

@@ -2,8 +2,7 @@ use super::{
     FakeSink, device,
     queue::{AHEAD, CHUNK, Queue},
 };
-use crate::gaps::HEARD;
-use serde_json::{Value, json};
+use crate::link::{DeliveryStatus, Playback};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -22,7 +21,7 @@ fn a_reply_waits_for_a_reserve_its_end_or_half_a_second_without_speech() {
     let mut talk = Queue::default();
     let mut sink = FakeSink::default();
     let speech = |talk: &mut Queue, sink: &mut FakeSink, count, ms| {
-        talk.push(vec![1; count], Some("a"));
+        talk.push("a", vec![1; count]);
         talk.refill(sink, at(ms)).unwrap();
         sink.pending
     };
@@ -50,18 +49,22 @@ fn a_reply_waits_for_a_reserve_its_end_or_half_a_second_without_speech() {
     assert_eq!(sink.pending, 100);
 }
 
-/// What tells the runner how much of an item was heard.
-fn cut_at(item: &str, ms: usize) -> Value {
-    json!({"type":"conversation.item.truncate","event_id":HEARD,"item_id":item,
-        "content_index":0,"audio_end_ms":ms})
+fn cut_at(item: &str, ms: u64) -> Playback {
+    Playback {
+        item: item.into(),
+        samples: ms * 24,
+        rate: 24_000,
+        status: DeliveryStatus::Interrupted,
+    }
 }
 
 #[test]
 fn a_stop_reports_the_played_prefix_and_every_unplayed_item() {
     let mut queue = Queue::default();
     let mut sink = FakeSink::default();
-    queue.push(vec![1; AHEAD + CHUNK], Some("a"));
-    queue.push(vec![2; CHUNK], Some("b"));
+    queue.push("a", vec![1; AHEAD + CHUNK]);
+    queue.finish();
+    queue.push("b", vec![2; CHUNK]);
     queue.finish();
     queue.refill(&mut sink, Instant::now()).unwrap();
     assert!(queue.full());
@@ -78,11 +81,19 @@ fn a_stop_reports_the_played_prefix_and_every_unplayed_item() {
 }
 
 #[test]
-fn a_text_only_reply_cannot_report_a_playback_position() {
+fn a_text_only_reply_reports_why_it_was_silent() {
     let mut queue = Queue::default();
     let mut sink = device::only(None);
-    queue.push(vec![1; 4800], Some("a"));
+    queue.push("a", vec![1; 4800]);
+    queue.finish();
     queue.refill(&mut sink, Instant::now()).unwrap();
+    assert_eq!(
+        queue.take_due(),
+        [Playback {
+            status: DeliveryStatus::TextOnly,
+            ..cut_at("a", 0)
+        }]
+    );
     assert!(queue.clear(&mut sink).unwrap().is_empty());
 }
 
@@ -98,7 +109,7 @@ fn first_audio_is_timed_once_from_the_latest_release() {
         let start = Instant::now();
         released(Some(start));
         for offset in [400, 800] {
-            queue.push(vec![1000; 4800], Some("a"));
+            queue.push("a", vec![1000; 4800]);
             queue.finish();
             for _ in 0..2 {
                 queue
@@ -114,34 +125,25 @@ fn first_audio_is_timed_once_from_the_latest_release() {
 #[test]
 #[ignore = "needs a sound output"]
 fn a_real_output_is_silent_after_a_press() {
-    use super::{Script, Talk};
-    use crate::host::playback::{
-        Speaker,
-        loopback::{Recorder, tone},
+    use crate::{
+        host::playback::loopback::{Recorder, tone},
+        link::{DesktopKeyFixture, Host},
     };
-    use crate::link::DesktopKeyFixture;
     let recorder = Recorder::open();
     for _ in 0..4 {
-        let mut fixture = DesktopKeyFixture::new();
-        let mut speaker = Speaker::open().unwrap();
-        let mut queue = Queue::default();
         let start = recorder.now();
-        queue.push(tone(10), Some("said"));
-        queue.refill(&mut speaker, Instant::now()).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        let stop = recorder.now();
-        let mut runner = Script::default();
-        fixture.game.press(&mut runner, &mut speaker).unwrap();
-        assert!(
-            runner
-                .sent
-                .iter()
-                .any(|event| event["type"] == "response.cancel")
-        );
-        let correction = queue.clear(&mut speaker).unwrap();
-        assert_eq!(correction.len(), 1);
-        std::thread::sleep(Duration::from_secs(1));
-        speaker.check().unwrap();
-        recorder.stopped(start, stop);
+        DesktopKeyFixture::speaking(tone(10), |game, live| {
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_millis(500) {
+                assert!(live.check().unwrap().is_empty());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let stop = recorder.now();
+            assert!(game.accept_press(live).unwrap());
+            assert!(!live.playing());
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(live.check().unwrap().is_empty());
+            recorder.stopped(start, stop);
+        });
     }
 }

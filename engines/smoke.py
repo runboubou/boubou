@@ -70,10 +70,11 @@ def probe(executable):
             for model in models["data"]:
                 voices(port, key, model)
             capabilities = json_response(port, "GET", "/v1/capabilities", 200, key)
-            require(capabilities["api_version"] == 2 and "voice_registration" not in capabilities,
+            require(capabilities["api_version"] == 3 and "voice_registration" not in capabilities,
                     "unexpected API revision")
             require(capabilities["speech"]["reference_input_formats"] == ["wav", "flac", "mp3", "ogg", "m4a"]
                     and capabilities["speech"]["formats"] == ["wav", "pcm"], "unexpected speech formats")
+            require(capabilities["realtime"]["max_message_bytes"] == 2 << 20, "unexpected Realtime message limit")
             json_response(port, "POST", "/v1/audio/voices", 405, key)
             json_response(port, "DELETE", "/v1/audio/voices/old", 404, key)
             headers = {"Connection": "Upgrade", "Upgrade": "websocket",

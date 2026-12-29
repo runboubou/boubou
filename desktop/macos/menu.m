@@ -2,7 +2,7 @@
 #import <ServiceManagement/ServiceManagement.h>
 #import <sys/sysctl.h>
 
-extern void bou_start(void);
+extern void bou_start(bool paused);
 extern void bou_action(unsigned char command);
 
 static NSURL *dataFolder(void) {
@@ -74,11 +74,11 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     }
     BOOL login = [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent
                   paramDescriptorForKeyword:keyAELaunchedAsLogInItem] != nil;
-    bou_start();
+    bool paused = [NSUserDefaults.standardUserDefaults boolForKey:@"Paused"];
+    bou_start(paused);
     _started = YES;
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"Paused"]) {
+    if (paused) {
         [self update:@"Paused" detail:@"" done:0 total:0];
-        bou_action('p');
     } else if (login) {
         [self update:@"Standby" detail:@"Open BouBou to check local files." done:0 total:0];
     } else {

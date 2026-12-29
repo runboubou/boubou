@@ -163,22 +163,40 @@ fn voice_turns_off_only_if_windows_keeps_refusing_the_key() {
         );
         soon(|| speech.offers(GAME));
         let mut game = Linked {
-            app: None,
             until: Some(Instant::now() + ms(60_000)),
-            open: false,
-            reports: None,
+            ..Linked::default()
         };
-        let (mut runner, mut sink) = (Script::default(), FakeSink::default());
         soon(|| {
-            let now = Instant::now();
-            let pass = speech.tick(&mut game, &mut runner, &mut sink, now);
-            pass.unwrap();
+            speech.tick(&mut game, Instant::now()).unwrap();
             opened.get() || speech.stopped()
         });
         assert_eq!(opened.get(), off.is_none());
         speech.discard(Instant::now());
         assert_eq!(says(menu), off);
         assert_eq!(speech.offers(GAME), off.is_none());
+    }
+}
+
+#[test]
+fn a_session_that_fails_during_a_press_ends_it_and_closes_the_microphone() {
+    // It fails as the press is accepted, or once the recording is complete.
+    for opened in [false, true] {
+        let mut rig = rig(&[(100, 400)], &ALWAYS, |_| Ok(()));
+        rig.status(0);
+        rig.tick(0);
+        let closed = Arc::strong_count(&rig.capture);
+        if opened {
+            rig.tick(110);
+            rig.record(110, 410);
+        }
+        rig.game.broken = true;
+        let at = if opened { 410 } else { 110 };
+        rig.keyboard.borrow_mut().read_until(at);
+        let now = rig.base + ms(at);
+        assert!(rig.speech.tick(&mut rig.game, now).is_err());
+        assert!(rig.over() && rig.sent() == 0);
+        assert_eq!(rig.opens.get(), usize::from(opened));
+        assert_eq!(Arc::strong_count(&rig.capture), closed);
     }
 }
 

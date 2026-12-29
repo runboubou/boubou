@@ -11,6 +11,7 @@ use std::{
 #[cfg(windows)]
 use {
     crate::gaps::{Stats, Tail},
+    crate::host::endpoint::{Endpoint, Watch},
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     std::sync::{
         Arc, Mutex, MutexGuard,
@@ -27,6 +28,9 @@ const MAX_QUEUED: usize = RATE as usize * 30;
 /// The device asks for audio every 10 ms. Its buffer is filled each time and holds little more
 /// than two of these periods, so after a longer wait it has run dry or stood still.
 const LATE: Duration = Duration::from_millis(20);
+/// On the Windows speaker and mic pair, the cut was still loud in capture
+/// 150 ms after the last output callback. Allow for the device and acoustic tail.
+const CAPTURE_TAIL: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 // Linux tests build the queue without the Windows stream that reports device errors.
@@ -65,6 +69,10 @@ struct Queue {
     dropped: usize,
     /// When the device last asked for audio.
     asked: Option<Instant>,
+    /// Most recent callback with actual sound. Silence can continue during an open item.
+    last_sound: Option<Instant>,
+    /// The last device buffer ended on a nonzero sample.
+    needs_fade: bool,
     /// It cannot know when WASAPI got audio too late: cpal 0.18.2 does not report that.
     meter: Meter,
 }
@@ -78,6 +86,8 @@ impl Queue {
             fading: 0,
             dropped: 0,
             asked: None,
+            last_sound: None,
+            needs_fade: false,
             meter: Meter::default(),
         })
     }
@@ -95,8 +105,23 @@ impl Queue {
 
     fn clear(&mut self) {
         self.dropped += self.samples.len() - self.fading;
+        // Do not start an unheard reply just to fade it out.
+        if !self.needs_fade {
+            self.samples.clear();
+        }
         self.fading = fade(&mut self.samples);
         self.meter.clear();
+    }
+
+    fn capture_after(&self) -> Option<Instant> {
+        // A pending fade can still reach the next callback. A later callback
+        // cuts the fade in supply.
+        let fade = if self.fading > 0 {
+            LATE
+        } else {
+            Duration::ZERO
+        };
+        Some(self.last_sound? + CAPTURE_TAIL + fade)
     }
 
     /// Drops what the device has not taken of a fade.
@@ -112,6 +137,9 @@ impl Queue {
             self.cut();
         }
         self.fill(pcm);
+        if pcm.iter().any(|&sample| sample != 0) {
+            self.last_sound = Some(now);
+        }
     }
 
     /// Fills a device buffer, padding with silence once speech runs out.
@@ -120,9 +148,10 @@ impl Queue {
         let fading = speech.min(self.fading);
         self.fading -= fading;
         self.meter.played(speech - fading, pcm.len() - speech);
-        for sample in pcm {
+        for sample in pcm.iter_mut() {
             *sample = self.samples.pop_front().unwrap_or(0);
         }
+        self.needs_fade = pcm.last().is_some_and(|&sample| sample != 0);
     }
 }
 
@@ -142,6 +171,7 @@ fn fatal(kind: cpal::ErrorKind) -> bool {
 pub(in crate::host) struct Speaker {
     tail: Tail,
     _stream: cpal::Stream,
+    _watch: Watch,
     queue: Arc<Mutex<Queue>>,
     lost: Arc<AtomicBool>,
 }
@@ -149,15 +179,18 @@ pub(in crate::host) struct Speaker {
 #[cfg(windows)]
 impl Speaker {
     pub(in crate::host) fn open() -> Result<Self, PlaybackError> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or(PlaybackError::OutputUnavailable)?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let watch =
+            Watch::output(Arc::clone(&lost)).map_err(|_| PlaybackError::OutputUnavailable)?;
+        let endpoint = Endpoint::resolve(cpal::default_host().default_output_device())
+            .map_err(|_| PlaybackError::OutputUnavailable)?;
         let queue = Arc::new(Mutex::new(
             Queue::new().map_err(|_| PlaybackError::Storage)?,
         ));
-        let lost = Arc::new(AtomicBool::new(false));
         let (source, failed) = (Arc::clone(&queue), Arc::clone(&lost));
-        let stream = device
+        let changed = Arc::clone(&lost);
+        let stream = endpoint
+            .device
             .build_output_stream(
                 cpal::StreamConfig {
                     channels: 1,
@@ -165,9 +198,10 @@ impl Speaker {
                     buffer_size: cpal::BufferSize::Default,
                 },
                 move |pcm: &mut [i16], _: &cpal::OutputCallbackInfo| match source.lock() {
-                    Ok(mut queue) => queue.supply(pcm, Instant::now()),
-                    // Never panic on the audio thread.
-                    Err(_) => pcm.fill(0),
+                    Ok(mut queue) if !changed.load(Ordering::Acquire) => {
+                        queue.supply(pcm, Instant::now())
+                    }
+                    _ => pcm.fill(0),
                 },
                 move |error: cpal::Error| {
                     if fatal(error.kind()) {
@@ -177,12 +211,16 @@ impl Speaker {
                 None,
             )
             .map_err(|_| PlaybackError::OutputUnavailable)?;
+        if lost.load(Ordering::Acquire) || !endpoint.current() {
+            return Err(PlaybackError::OutputLost);
+        }
         stream
             .play()
             .map_err(|_| PlaybackError::OutputUnavailable)?;
         Ok(Self {
             tail: Tail::default(),
             _stream: stream,
+            _watch: watch,
             queue,
             lost,
         })
@@ -218,6 +256,10 @@ impl Speaker {
     /// what WASAPI already had: a little more than 20 ms, which may still play.
     pub(in crate::host) fn take_dropped(&mut self) -> Option<usize> {
         Some(std::mem::take(&mut self.lock().ok()?.dropped))
+    }
+
+    pub(in crate::host) fn capture_after(&self) -> Option<Instant> {
+        self.lock().ok()?.capture_after()
     }
 
     /// Samples waiting for the device, excluding its current buffer.
@@ -290,6 +332,29 @@ mod tests {
     }
 
     #[test]
+    fn only_delivered_sound_delays_the_microphone() {
+        let mut queue = Queue::new().unwrap();
+        let at = Instant::now();
+        queue.push(&[0; 240]).unwrap();
+        queue.supply(&mut [0; 240], at);
+        queue.push(&[500; 240]).unwrap();
+        assert_eq!(queue.capture_after(), None);
+        queue.clear();
+        let mut device = [9; 240];
+        queue.supply(&mut device, at + Duration::from_millis(5));
+        assert_eq!(device, [0; 240]);
+        assert_eq!(queue.capture_after(), None);
+        queue.push(&[500; 240]).unwrap();
+        let sound = at + Duration::from_millis(10);
+        queue.supply(&mut [0; 240], sound);
+        assert_eq!(queue.capture_after(), Some(sound + CAPTURE_TAIL));
+        // The item remains open in a gap until a much later press interrupts it.
+        queue.supply(&mut [0; 240], sound + Duration::from_secs(1));
+        queue.clear();
+        assert_eq!(queue.capture_after(), Some(sound + CAPTURE_TAIL));
+    }
+
+    #[test]
     fn a_stop_counts_what_the_device_never_got_and_the_fade_once() {
         let mut queue = Queue::new().unwrap();
         let start = Instant::now();
@@ -297,6 +362,7 @@ mod tests {
         queue.supply(&mut [0; 480], start);
         queue.clear();
         assert_eq!(queue.dropped, 4_320);
+        assert_eq!(queue.capture_after(), Some(start + CAPTURE_TAIL + LATE));
         // A second stop comes before the fade has played, and then the fade is cut.
         queue.supply(&mut [0; 100], start + Duration::from_millis(10));
         queue.clear();

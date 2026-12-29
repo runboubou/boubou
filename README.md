@@ -36,7 +36,7 @@ On a Mac with Apple silicon or a Windows PC, open BouBou. From the CLI on those 
 | Transcribe a recording | `POST /v1/audio/transcriptions` | Text |
 | Read text in a built-in or [reference voice](engines/README.md#voice-cloning) | `POST /v1/audio/speech` | WAV or PCM audio |
 | Find speech in a recording | `POST /v1/audio/detections` | Speech intervals |
-| Talk in real time | `WebSocket /v1/realtime` | Live audio and events |
+| Ask a text question, use tools or talk by voice | [`WebSocket /v1/realtime`](engines/README.md#realtime) | Text, proposed calls or audio |
 
 <details>
 <summary>Try it on a Mac or Linux with curl</summary>
@@ -80,7 +80,7 @@ An audiobook player can save a **bookmark**, a game can drop a **map pin**, and 
 
 1. **Context.** Your app chooses what information to share and which tools to offer.
 2. **Conversation.** BouBou interprets speech locally. It can answer directly or propose a tool call.
-3. **Action.** Your app checks permissions, runs approved actions and returns the result. It decides what to remember.
+3. **Action.** Your app checks permissions and runs approved actions. It decides what to remember and what to share with the next request.
 
 ## Contributors
 

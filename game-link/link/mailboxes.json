@@ -3,5 +3,6 @@
    "apps": [{"id": "projectzomboid", "name": "Project Zomboid",
              "mac_bundle": "Project Zomboid",
              "mac_program": "Project Zomboid.app/Contents/MacOS/JavaAppLauncher",
+             "mac_cdhash_base64": "eKccj2yG1fTsvRlS3xekt0pGMSw=",
              "storage": "mod_storage", "log": "console.txt", "programs": ["ProjectZomboid64.exe"]}]}
 ]

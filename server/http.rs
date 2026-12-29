@@ -471,7 +471,12 @@ fn accept_from(stream: TcpStream, peer: IpAddr, local: SocketAddr, desk: &Arc<De
         let session = ServerConnection::new(identity)?;
         return answer(StreamOwned::new(session, stream), &socket, transport, desk);
     }
-    answer(stream, &socket, transport, desk)
+    answer(stream, &socket, transport, desk)?;
+    // Windows can reset an upload after a complete reply if the last socket
+    // handle closes without FIN. A WebSocket may already have sent it.
+    #[cfg(windows)]
+    let _ = socket.shutdown(Shutdown::Write);
+    Ok(())
 }
 
 /// Operations offered by every host.

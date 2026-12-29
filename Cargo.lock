@@ -454,7 +454,6 @@ name = "boubou-game-link"
 version = "0.1.0-beta.22"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "boubou-runtime",
  "cc",
  "cpal",

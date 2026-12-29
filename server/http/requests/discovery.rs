@@ -28,7 +28,7 @@ pub(super) fn capabilities(allowed: Apis) -> Value {
         (transcription && turn).then_some("turn"),
     ];
     json!({
-        "object": "boubou.capabilities", "api_version": 2,
+        "object": "boubou.capabilities", "api_version": 3,
         "service": "boubou", "selection": "request", "models": "/v1/models",
         "detection": detector.filter(|_| allowed.detection).map(|model| json!({
             "model": model, "format": "wav", "channels": 1,
@@ -48,7 +48,9 @@ pub(super) fn capabilities(allowed: Apis) -> Value {
             "turn_detection": ["manual", "server_vad"],
             "sample_rates_hz": [16000, 24000], "default_sample_rate_hz": 24000,
             "max_turn_seconds": audio::MAX_TURN_SAMPLES / 16000,
-            "min_commit_ms": audio::MIN_TURN_SAMPLES / 16, "max_message_bytes": MAX_MESSAGE
+            "min_commit_ms": audio::MIN_TURN_SAMPLES / 16,
+            "max_message_bytes": realtime::MAX_READY_MESSAGE,
+            "max_queued_bytes": boubou_runtime::realtime::MAX_QUEUED_BYTES
         }))
     })
 }

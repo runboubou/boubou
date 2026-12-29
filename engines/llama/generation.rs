@@ -123,43 +123,38 @@ impl Model {
 }
 
 // Qwen takes one leading system message. Its template omits call IDs and
-// associates tool responses by position, regardless of their arrival order.
+// associates tool responses by position, so put each group in call order.
+// Runtime has already checked the message order and complete groups.
 fn messages(history: &[Value]) -> Result<Vec<Value>> {
-    let mut system = Vec::new();
-    let mut outputs = HashMap::new();
-    for item in history {
-        match item["role"].as_str() {
-            Some("system") => {
-                system.push(item["content"].as_str().context("Missing instructions")?)
-            }
-            Some("tool") => {
-                let id = item["tool_call_id"].as_str().context("Missing call ID")?;
-                ensure!(outputs.insert(id, item).is_none(), "Duplicate tool output");
-            }
-            _ => {}
-        }
-    }
+    let front = history.iter().take_while(|m| m["role"] == "system").count();
+    let (system, mut rest) = history.split_at(front);
     let mut chat = Vec::with_capacity(history.len() + 1);
     if !system.is_empty() {
+        let system = system
+            .iter()
+            .map(|m| m["content"].as_str().context("Missing instructions"))
+            .collect::<Result<Vec<_>>>()?;
         chat.push(json!({"role":"system","content":system.join("\n\n")}));
     }
-    for item in history {
-        if matches!(item["role"].as_str(), Some("system" | "tool")) {
-            continue;
-        }
-        let mut message = item.clone();
+    while let Some((message, next)) = rest.split_first() {
+        rest = next;
+        let mut message = message.clone();
         let mut replies = Vec::new();
         if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
-            // A partial batch has no placeholder for a pending result.
-            calls.sort_by_key(|call| {
-                !call["id"]
-                    .as_str()
-                    .is_some_and(|id| outputs.contains_key(id))
-            });
+            let (group, next) = rest
+                .split_at_checked(calls.len())
+                .context("Missing function output")?;
+            rest = next;
+            let mut outputs: HashMap<_, _> = group
+                .iter()
+                .filter_map(|output| Some((output["tool_call_id"].as_str()?, output)))
+                .collect();
             for call in calls {
-                if let Some(output) = call["id"].as_str().and_then(|id| outputs.remove(id)) {
-                    replies.push(output.clone());
-                }
+                let output = call["id"]
+                    .as_str()
+                    .and_then(|id| outputs.remove(id))
+                    .context("Unmatched function output")?;
+                replies.push(output.clone());
                 let args = call
                     .pointer_mut("/function/arguments")
                     .context("Missing function arguments")?;
@@ -171,21 +166,35 @@ fn messages(history: &[Value]) -> Result<Vec<Value>> {
         chat.push(message);
         chat.extend(replies);
     }
-    ensure!(outputs.is_empty(), "Unmatched tool output");
     // The template requires a user even on a settings-only count.
     if !chat.iter().any(|item| item["role"] == "user") {
         chat.push(json!({"role":"user","content":""}));
     }
-    // Tokenization must recognize the template's special tokens, never
-    // the same byte sequences in user text or untrusted tool results.
     for item in &mut chat {
-        if let Some(Value::String(content)) = item.get_mut("content")
-            && content.contains("<|")
-        {
-            *content = content.replace("<|", "<\u{200b}|");
-        }
+        literal(item)?;
     }
     Ok(chat)
+}
+
+// Only the template may emit special tokens. This includes strings nested
+// in app-supplied function arguments as well as the ordinary text parts.
+fn literal(value: &mut Value) -> Result<()> {
+    match value {
+        Value::String(s) if s.contains("<|") => *s = s.replace("<|", "<\u{200b}|"),
+        Value::Object(map) => {
+            // The template writes parameter names directly into the prompt.
+            if map.keys().any(|key| key.contains("<|")) {
+                for (key, value) in std::mem::take(map) {
+                    let key = key.replace("<|", "<\u{200b}|");
+                    ensure!(map.insert(key, value).is_none(), "Ambiguous parameter name");
+                }
+            }
+            map.values_mut().try_for_each(literal)?;
+        }
+        Value::Array(list) => list.iter_mut().try_for_each(literal)?,
+        _ => {}
+    }
+    Ok(())
 }
 
 fn offered(prompt: &Prompt) -> impl Iterator<Item = &Value> {
@@ -227,9 +236,13 @@ impl<'a> Generator<'a> {
         Ok(&mut self.ctx.as_mut().unwrap().1)
     }
 
-    pub(super) fn count(&mut self, prompt: &Prompt) -> Result<usize> {
+    pub(super) fn count(
+        &mut self,
+        prompt: &Prompt,
+        cancelled: impl FnOnce() -> bool,
+    ) -> Result<usize> {
         let count = self.model.prepare(prompt)?.0.len();
-        if prompt.fits(count) {
+        if prompt.fits(count) && !cancelled() {
             self.context(prompt.context_tokens)?;
         }
         Ok(count)
@@ -247,6 +260,9 @@ impl<'a> Generator<'a> {
         // not enlarge the caller's budget.
         if !prompt.fits(prepared.0.len()) {
             return Ok(None);
+        }
+        if cancelled() {
+            return Ok(Some(Finish::Cancelled));
         }
         let ctx = self.context(prompt.context_tokens)?;
         let result = model.decode(ctx, prompt, prepared, emit, cancelled);

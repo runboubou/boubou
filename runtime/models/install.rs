@@ -116,6 +116,32 @@ impl Inventory {
         }
     }
 
+    /// Only the two default caches can share assets. A custom cache is isolated.
+    fn peer(&self) -> (bool, Option<PathBuf>) {
+        let desktop = desktop_root().ok();
+        let local = dirs::cache_dir().map(|dir| dir.join("boubou/qwen"));
+        if desktop.as_ref() == Some(&self.root) {
+            (true, local)
+        } else if local.as_ref() == Some(&self.root) {
+            (false, desktop)
+        } else {
+            (false, None)
+        }
+    }
+
+    /// An offline voice change can reuse the other host's files. Admission
+    /// checks presence. Dispatch still locks and verifies every selected pin.
+    pub(crate) fn can_prepare_offline(&self, model: Model) -> bool {
+        let (_, peer) = self.peer();
+        executable(model).is_ok()
+            && model.assets().into_iter().all(|asset| {
+                self.copies(&self.root, asset).next().is_some()
+                    || peer
+                        .as_ref()
+                        .is_some_and(|root| self.copies(root, asset).next().is_some())
+            })
+    }
+
     pub(crate) fn worker(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Command> {
         check()?;
         let exe = executable(model)?;
@@ -202,17 +228,9 @@ impl Inventory {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<(&'static Asset, fs::File)>> {
         let root = &self.root;
-        let desktop = desktop_root().ok();
-        let local = dirs::cache_dir().map(|dir| dir.join("boubou/qwen"));
-        let from_desktop = desktop.as_ref() == Some(root);
-        let first = local.as_deref().filter(|_| from_desktop).unwrap_or(root);
-        let shared = if from_desktop {
-            local.as_deref()
-        } else if local.as_ref() == Some(root) {
-            desktop.as_deref()
-        } else {
-            None
-        };
+        let (from_desktop, peer) = self.peer();
+        let shared = peer.as_deref();
+        let first = shared.filter(|_| from_desktop).unwrap_or(root);
         let mut files = Vec::new();
         for asset in model.assets() {
             check()?;

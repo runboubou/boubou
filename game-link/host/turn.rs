@@ -6,11 +6,12 @@ use super::playback::PlaybackError;
 use crate::gaps::Meter;
 use crate::gaps::Stats;
 use crate::link::app::{App, Button};
+#[cfg(windows)]
+use crate::link::{Game, Host};
 use crate::trace::Refusal;
 use anyhow::{Result, anyhow};
 use boubou_runtime::audio::MAX_TURN_SAMPLES;
 use cpal::StreamInstant;
-use serde_json::Value;
 use std::time::Instant;
 
 pub(in crate::host) mod device;
@@ -44,6 +45,9 @@ pub(in crate::host) trait Sink {
     fn take_stats(&mut self) -> Option<Stats>;
     /// Drops what has not played, for `take_dropped`.
     fn clear(&mut self) -> Result<(), PlaybackError>;
+    fn capture_after(&self) -> Option<Instant> {
+        None
+    }
     /// How many samples `clear` has dropped since speech was last queued, however often it was
     /// called. Tells it once. `None` without an output device, where nothing was heard at all.
     fn take_dropped(&mut self) -> Option<usize>;
@@ -69,6 +73,10 @@ impl Sink for super::playback::Speaker {
         Self::clear(self)
     }
 
+    fn capture_after(&self) -> Option<Instant> {
+        Self::capture_after(self)
+    }
+
     fn take_dropped(&mut self) -> Option<usize> {
         Self::take_dropped(self)
     }
@@ -83,11 +91,7 @@ impl Sink for super::playback::Speaker {
 }
 
 /// Each accepted press has one permit. A new press or a dropped session invalidates it.
-pub(in crate::host) trait Runner {
-    fn send_event(&mut self, event: Value) -> Result<()>;
-}
-
-pub(in crate::host) trait Holds: Runner {
+pub(in crate::host) trait Holds {
     fn session(&self) -> u64;
     fn permit(&mut self) -> &mut Option<PressPermit>;
     fn commit(&mut self, pcm: Vec<i16>) -> Result<()>;
@@ -132,22 +136,15 @@ pub(in crate::host) trait Holds: Runner {
     }
 }
 
-/// Evidence required to admit a press.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::host) enum Requirement {
-    Local,
-    Observed(Instant),
-}
-
 /// Who a held key talks to.
-pub(in crate::host) trait Talk {
+pub(in crate::host) trait Talk: Holds {
     /// A requirement may be given only once; `None` means still waiting.
     fn required_through(
         &mut self,
         earliest: Option<Instant>,
         press: Instant,
         previous: Option<Instant>,
-    ) -> Option<Requirement>;
+    ) -> Option<Instant>;
     /// Why the last answer for this press was `None`. Asked only while the trace is on.
     fn refusal(
         &self,
@@ -157,13 +154,19 @@ pub(in crate::host) trait Talk {
     ) -> Option<Refusal> {
         None
     }
-    /// The key went down. Stops the current reply. Returns whether to report that a
-    /// reply was cut off. Comes before any audio of the hold.
-    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool>;
+    /// The key went down. Stops the current reply before any audio of the hold. `false`
+    /// refuses the press, which then records nothing.
+    fn press(&mut self) -> Result<bool>;
+    /// Earliest usable sample after interrupting device playback.
+    fn capture_after(&self) -> Option<Instant> {
+        None
+    }
     /// The accepted press opens the microphone now, which can block for long.
     fn opening(&mut self) {}
-    /// The recording was delivered. `now` is from before the write. `release` follows.
-    fn take_sent(&mut self, now: Instant);
+    fn capture_limit(&mut self) {}
+    /// The microphone closed because it stopped or the key stopped counting. The next press
+    /// needs a new grant.
+    fn revoke(&mut self) {}
     /// The press is over, with or without a recording. Can come twice for one press.
     fn release(&mut self);
     /// The game that takes held speech now, its talk key, and until when without a newer
@@ -173,14 +176,82 @@ pub(in crate::host) trait Talk {
     }
 }
 
-pub(in crate::host) fn playback(error: PlaybackError) -> anyhow::Error {
-    anyhow!(error)
+/// The selected game, and the host whose session takes its recordings.
+#[cfg(windows)]
+pub(in crate::host) struct Talker<'a, H> {
+    pub(in crate::host) game: &'a mut Game,
+    pub(in crate::host) host: &'a mut H,
+    /// The session's identity in each `Press`.
+    pub(in crate::host) id: u64,
+    pub(in crate::host) permit: &'a mut Option<PressPermit>,
 }
 
-/// An accepted key press interrupted a reply.
-#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
-pub(in crate::host) enum Output {
-    Interrupted,
+#[cfg(windows)]
+impl<H: Host> Holds for Talker<'_, H> {
+    fn session(&self) -> u64 {
+        self.id
+    }
+
+    fn permit(&mut self) -> &mut Option<PressPermit> {
+        self.permit
+    }
+
+    fn commit(&mut self, pcm: Vec<i16>) -> Result<()> {
+        self.game.commit(self.host.session(), pcm)
+    }
+}
+
+#[cfg(windows)]
+impl<H: Host> Talk for Talker<'_, H> {
+    fn required_through(
+        &mut self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Instant> {
+        self.game.claim_talk_key(earliest, press, previous)
+    }
+
+    fn refusal(
+        &self,
+        earliest: Option<Instant>,
+        press: Instant,
+        previous: Option<Instant>,
+    ) -> Option<Refusal> {
+        Some(self.game.key_refusal(earliest, press, previous))
+    }
+
+    fn press(&mut self) -> Result<bool> {
+        self.game.accept_press(self.host)
+    }
+
+    fn capture_after(&self) -> Option<Instant> {
+        self.host.capture_after()
+    }
+
+    fn opening(&mut self) {
+        self.game.mic_opening();
+    }
+
+    fn capture_limit(&mut self) {
+        self.game.capture_limit();
+    }
+
+    fn revoke(&mut self) {
+        self.game.revoke_key();
+    }
+
+    fn release(&mut self) {
+        self.game.unspoken();
+    }
+
+    fn talk_until(&self) -> Option<(App<'_>, Button, Instant)> {
+        self.game.talk_until()
+    }
+}
+
+pub(in crate::host) fn playback(error: PlaybackError) -> anyhow::Error {
+    anyhow!(error)
 }
 
 #[cfg(test)]
@@ -192,12 +263,17 @@ pub(in crate::host) struct FakeSink {
     pub(in crate::host) dropped: usize,
     pub(in crate::host) instant: bool,
     pub(in crate::host) lost: bool,
+    pub(in crate::host) capture_after: Option<Instant>,
     /// Hears audio as it plays: at once if `instant`, or when the test plays it.
     pub(in crate::host) meter: Meter,
 }
 
 #[cfg(test)]
 impl Sink for FakeSink {
+    fn capture_after(&self) -> Option<Instant> {
+        self.capture_after
+    }
+
     fn enqueue(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
         self.check()?;
         self.played.extend_from_slice(pcm);
@@ -243,12 +319,17 @@ impl Sink for FakeSink {
     }
 }
 
+/// Lets every press talk, and records what the talk key tells it.
 #[cfg(test)]
 #[derive(Default)]
 pub(in crate::host) struct Script {
-    pub(in crate::host) sent: Vec<Value>,
     pub(in crate::host) expected: Option<PressPermit>,
     pub(in crate::host) recordings: Vec<Vec<i16>>,
+    pub(in crate::host) log: Vec<&'static str>,
+    /// Refuses each press at the last moment.
+    pub(in crate::host) refuses: bool,
+    /// Runs once, as the next press is asked about.
+    pub(in crate::host) on_press: Option<Box<dyn FnOnce()>>,
 }
 
 /// The session identity a scripted press is issued for.
@@ -264,44 +345,38 @@ impl Holds for Script {
         &mut self.expected
     }
     fn commit(&mut self, pcm: Vec<i16>) -> Result<()> {
+        self.log.push("sent");
         self.recordings.push(pcm);
         Ok(())
     }
 }
 
 #[cfg(test)]
-impl Runner for Script {
-    fn send_event(&mut self, event: Value) -> Result<()> {
-        self.sent.push(event);
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-#[derive(Default)]
-pub(in crate::host) struct TestTalk {
-    pub(in crate::host) replying: bool,
-}
-
-#[cfg(test)]
-impl Talk for TestTalk {
+impl Talk for Script {
     fn required_through(
         &mut self,
         _: Option<Instant>,
-        _: Instant,
+        press: Instant,
         _: Option<Instant>,
-    ) -> Option<Requirement> {
-        Some(Requirement::Local)
+    ) -> Option<Instant> {
+        Some(press)
     }
-    fn press(&mut self, runner: &mut impl Runner, sink: &mut impl Sink) -> Result<bool> {
-        let cut = std::mem::take(&mut self.replying);
-        if cut {
-            runner.send_event(crate::gaps::cancel(true))?;
+    fn press(&mut self) -> Result<bool> {
+        if let Some(action) = self.on_press.take() {
+            action();
         }
-        Ok(cut || sink.pending_samples().map_err(playback)? > 0)
+        self.log.push(if self.refuses { "refuse" } else { "press" });
+        Ok(!self.refuses)
     }
-    fn take_sent(&mut self, _: Instant) {}
-    fn release(&mut self) {}
+    fn capture_limit(&mut self) {
+        self.log.push("limit");
+    }
+    fn revoke(&mut self) {
+        self.log.push("revoke");
+    }
+    fn release(&mut self) {
+        self.log.push("end");
+    }
 }
 
 #[cfg(test)]

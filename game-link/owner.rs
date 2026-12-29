@@ -1,6 +1,4 @@
-//! Per-user ownership that the CLI and the desktop app share. Only the owner of the mailbox
-//! writer lock answers games for this OS user. Another copy leaves every mailbox untouched and
-//! still works on its own.
+//! Only one desktop instance may answer games for this OS user.
 
 use anyhow::{Context, Result};
 use fs2::FileExt;
@@ -11,20 +9,21 @@ use std::{
 
 /// Held while this process may reply on a game's mailbox. The OS releases it when the process
 /// ends, however it ends.
-pub struct MailboxWriter {
+pub(crate) struct MailboxWriter {
     _lock: File,
 }
 
 impl MailboxWriter {
     /// Claims the right to answer games for this OS user. `None` when another BouBou holds it.
-    pub fn claim() -> Result<Option<Self>> {
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+    pub(crate) fn claim() -> Result<Option<Self>> {
         let folder = dirs::data_local_dir()
             .context("Cannot find a folder for BouBou's data")?
             .join("boubou");
         Self::claim_in(&folder)
     }
 
-    pub(crate) fn claim_in(folder: &Path) -> Result<Option<Self>> {
+    fn claim_in(folder: &Path) -> Result<Option<Self>> {
         fs::create_dir_all(folder)
             .with_context(|| format!("Cannot create {}", folder.display()))?;
         let lock = OpenOptions::new()

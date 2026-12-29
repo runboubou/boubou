@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 #[cfg(windows)]
 use {
-    super::super::capture::hold::next_identity,
+    super::super::{
+        capture::hold::next_identity,
+        endpoint::{Endpoint, Watch, keep_com_alive},
+    },
     super::clock::DEVICE_SLACK,
     cpal::traits::{DeviceTrait, HostTrait, StreamTrait},
     cpal::{FromSample, InputCallbackInfo, SizedSample},
@@ -49,7 +52,8 @@ pub(in crate::host) fn denied() -> bool {
     use windows::Security::Authorization::AppCapabilityAccess::{
         AppCapability, AppCapabilityAccessStatus as Access,
     };
-    AppCapability::Create(&"microphone".into())
+    keep_com_alive()
+        .and_then(|()| AppCapability::Create(&"microphone".into()))
         .and_then(|microphone| microphone.CheckAccess())
         .is_ok_and(|access| matches!(access, Access::DeniedBySystem | Access::DeniedByUser))
 }
@@ -145,9 +149,7 @@ enum Reaction {
     Gap,
     /// The stream keeps running as it was.
     Ignore,
-    /// The stream has stopped for good. A change of default input device
-    /// reports this too: cpal keeps capturing the old device but never
-    /// rebinds, so the capture counts as lost until the microphone reopens.
+    /// The stream has stopped for good. Default changes are watched separately.
     Fail,
 }
 
@@ -156,6 +158,41 @@ fn reaction(kind: cpal::ErrorKind) -> Reaction {
         cpal::ErrorKind::Xrun => Reaction::Gap,
         cpal::ErrorKind::RealtimeDenied => Reaction::Ignore,
         _ => Reaction::Fail,
+    }
+}
+
+/// WASAPI opens a paused stream. Only its original, still eligible press can start it.
+pub(in crate::host) enum Opening<S> {
+    #[cfg(test)]
+    Ready(Microphone<S>),
+    Worker(
+        JoinHandle<Result<Microphone<S>, MicError>>,
+        fn(&S) -> Result<(), MicError>,
+    ),
+}
+
+impl<S> Opening<S> {
+    pub(super) fn ready(&self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Ready(_) => true,
+            Self::Worker(job, _) => job.is_finished(),
+        }
+    }
+
+    pub(super) fn start(self) -> Result<Microphone<S>, MicError> {
+        match self {
+            #[cfg(test)]
+            Self::Ready(mic) => Ok(mic),
+            Self::Worker(job, play) => {
+                let mic = job.join().map_err(|_| MicError::Failed)??;
+                if mic.capture.dead() {
+                    return Err(MicError::NoDevice);
+                }
+                play(&mic.stream)?;
+                Ok(mic)
+            }
+        }
     }
 }
 
@@ -178,35 +215,62 @@ impl Microphone {
         unless_denied(denied(), || Self::find().map(|_| ()))
     }
 
-    fn find() -> Result<(cpal::Device, SupportedStreamConfig), MicError> {
-        let device = cpal::default_host()
-            .default_input_device()
-            .ok_or(MicError::NoDevice)?;
-        let config = device.default_input_config().map_err(refusal)?;
+    fn find() -> Result<(Endpoint, SupportedStreamConfig), MicError> {
+        let default = cpal::default_host().default_input_device();
+        let endpoint = Endpoint::resolve(default).map_err(|e| match e.kind() {
+            cpal::ErrorKind::DeviceNotAvailable => MicError::NoDevice,
+            _ => refusal(e),
+        })?;
+        let config = endpoint.device.default_input_config().map_err(refusal)?;
         if supported(&config) {
-            Ok((device, config))
+            Ok((endpoint, config))
         } else {
             Err(MicError::Unsupported)
         }
     }
 
-    pub(in crate::host) fn open() -> Result<Self, MicError> {
-        let (device, config) = unless_denied(denied(), Self::find)?;
+    pub(in crate::host) fn open() -> Result<Opening<cpal::Stream>, MicError> {
+        let job = thread::Builder::new()
+            .name("microphone open".into())
+            .spawn(Self::prepare)
+            .map_err(|_| MicError::Failed)?;
+        Ok(Opening::Worker(job, |stream| {
+            stream.play().map_err(refusal)
+        }))
+    }
+
+    fn prepare() -> Result<Self, MicError> {
+        if denied() {
+            return Err(MicError::Denied);
+        }
+        let lost = Arc::default();
+        let watch = Watch::input(Arc::clone(&lost)).map_err(|_| MicError::Failed)?;
+        let (endpoint, config) = Self::find()?;
         let rate = config.sample_rate();
-        let capture =
-            Arc::new(Capture::new(rate, config.channels()).map_err(|_| MicError::Storage)?);
+        let capture = Arc::new(
+            Capture::monitored(rate, config.channels(), lost, Some(watch))
+                .map_err(|_| MicError::Storage)?,
+        );
+        let device = &endpoint.device;
         let stream = match config.sample_format() {
-            SampleFormat::U8 => build::<u8>(&device, &config, &capture),
-            SampleFormat::I16 => build::<i16>(&device, &config, &capture),
-            SampleFormat::I24 => build::<cpal::I24>(&device, &config, &capture),
-            SampleFormat::I32 => build::<i32>(&device, &config, &capture),
-            SampleFormat::I64 => build::<i64>(&device, &config, &capture),
-            SampleFormat::F32 => build::<f32>(&device, &config, &capture),
-            SampleFormat::F64 => build::<f64>(&device, &config, &capture),
+            SampleFormat::U8 => build::<u8>(device, &config, &capture),
+            SampleFormat::I16 => build::<i16>(device, &config, &capture),
+            SampleFormat::I24 => build::<cpal::I24>(device, &config, &capture),
+            SampleFormat::I32 => build::<i32>(device, &config, &capture),
+            SampleFormat::I64 => build::<i64>(device, &config, &capture),
+            SampleFormat::F32 => build::<f32>(device, &config, &capture),
+            SampleFormat::F64 => build::<f64>(device, &config, &capture),
             _ => return Err(MicError::Unsupported),
         }
         .map_err(refusal)?;
-        stream.play().map_err(|_| MicError::Failed)?;
+        // Access can change while WASAPI builds the stream. Keep this check
+        // off the mailbox thread too.
+        if denied() {
+            return Err(MicError::Denied);
+        }
+        if capture.dead() || !endpoint.current() {
+            return Err(MicError::NoDevice);
+        }
         let anchor = Anchor::sample(
             || (Instant::now(), stream.now(), Instant::now()),
             ANCHOR_TRIES,

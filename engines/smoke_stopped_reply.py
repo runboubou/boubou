@@ -4,6 +4,9 @@
 The user stops a count while it plays, and the app reports how much was heard. Then the assistant says which number
 came last. A second request is stopped before any sound, and the next question still gets its answer.
 
+A request that cannot fit is refused whole. Only a terminal can carry verified proposals. No result is required.
+The app sends the finished lookup as context of the next question.
+
 Check the stored prefix directly. Compare its last number with recognition of the played sound. The model may
 answer correctly and then continue counting, so report both the first and last numbers in the answer.
 """
@@ -26,7 +29,11 @@ SILENCE = 60  # The longest wait for the next event.
 STOP_AFTER = 6  # Seconds of the count that are heard.
 RATE = 24000
 SECOND = 2 * RATE  # Bytes of 16-bit mono.
-POSITION = "position"
+POSITION, REQUEST = "position", "request"
+REFUSED = {POSITION: "the position was refused", REQUEST: "the request was refused"}
+OVERSIZED = "word " * 16000  # More than the default context of 8,192 tokens, and than the 64 KiB of API revision 2.
+LOOK = {"type": "function", "name": "look", "description": "Look for an object in a room.", "parameters": {
+    "type": "object", "properties": {"room": {"type": "string"}}, "required": ["room"]}}
 ONES = "one two three four five six seven eight nine".split()
 TEENS = "ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
 TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
@@ -47,7 +54,7 @@ class Reply:
     """One reply and its player, which starts at the first sound and waits when sound is late."""
 
     def __init__(self):
-        self.pcm, self.items, self.text, self.status, self.empty_at = b"", {}, "", None, 0
+        self.pcm, self.items, self.text, self.status, self.calls, self.empty_at = b"", {}, "", None, [], 0
 
     def add(self, item, pcm):
         self.empty_at = max(time.monotonic(), self.empty_at) + len(pcm) / SECOND
@@ -84,24 +91,39 @@ class Talk:
             raise SmokeError(f"no {wanted} in time") from None
         if event["type"] == "conversation.item.input_audio_transcription.failed":
             raise SmokeError("transcription failed")
-        if event["type"] == "error":
+        if event["type"] == "error" and wanted != "error":
             if wanted == "session.created":
                 check_capacity(event["error"])
-            refused = event["error"].get("event_id") == POSITION
-            raise SmokeError(f"{'the position was refused' if refused else 'an error came'} instead of {wanted}: "
-                             f"{event['error'].get('code')}")
+            reason = REFUSED.get(event["error"].get("event_id"), "an error came")
+            raise SmokeError(f"{reason} instead of {wanted}: {event['error'].get('code')}")
         return event
 
     def until(self, kind):
         while (event := self.next(kind))["type"] != kind:
-            pass
+            require(not event["type"].startswith("response.output"), f"output came before {kind}")
         return event
 
-    def ask(self, text):
+    def record(self, text):
         self.send("conversation.item.create", item={
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
         self.until("conversation.item.created")
-        self.send("response.create")
+
+    def refuse_oversized(self):
+        self.send("response.create", event_id=REQUEST, response={"user_text": OVERSIZED})
+        while (event := self.next("error"))["type"] != "error":
+            require(event["type"] not in ("conversation.item.created", "response.created"),
+                    "the oversized request was admitted")
+        error = event["error"]
+        require(error.get("event_id") == REQUEST and error.get("code") == "input_too_long",
+                f"unexpected refusal of the oversized request: {error.get('code')}")
+
+    def ask(self, text=None, **options):
+        """Send new words with their request, or without words answer the recorded input."""
+        if text:
+            options["user_text"] = text
+        self.send("response.create", event_id=REQUEST, response=options)
+        if text:
+            self.until("conversation.item.created")
         self.until("response.created")
         return Reply()
 
@@ -109,18 +131,29 @@ class Talk:
         event = self.next("end of the reply", until)
         if event is None:
             return
+        require(not event["type"].startswith("response.function_call")
+                and event.get("item", {}).get("type") != "function_call", "a call came before the end of the reply")
         if event["type"] == "response.output_audio.delta":
             reply.add(event["item_id"], base64.b64decode(event["delta"], validate=True))
         elif event["type"] == "response.output_audio_transcript.delta":
             reply.text += event["delta"]
         elif event["type"] == "response.done":
             reply.status = event["response"]["status"]
+            reply.calls = [item for item in event["response"]["output"] if item["type"] == "function_call"]
+            if reply.calls:
+                details = event["response"].get("status_details") or {}
+                speech_failed = reply.status == "failed" and details.get("error", {}).get("param") == "tts"
+                require(reply.status == "completed" or speech_failed, f"a {reply.status} reply has calls")
+                require(all(call.get("status") == "completed" for call in reply.calls), "unfinished call")
 
-    def answer(self, text):
-        """The words of a reply that is spoken to its end."""
-        reply = self.ask(text)
+    def finish(self, reply):
         while reply.status is None:
             self.take(reply)
+
+    def answer(self, text=None, **options):
+        """The words of a reply that is spoken to its end."""
+        reply = self.ask(text, **options)
+        self.finish(reply)
         require(reply.status == "completed" and reply.text.strip() and any(reply.pcm),
                 f"no spoken answer ({reply.status})")
         return " ".join(reply.text.split())
@@ -185,8 +218,21 @@ def converse(talk, say):
 
     story = talk.ask("Tell me a long story about a lighthouse.")
     say(f"stopped a request before any sound: {outcome(story, talk.stop(story))}")
-    talk.answer("What is the capital of France?")
+    talk.record("What is the capital of France?")
+    talk.answer()
     say("the next answer completed")
+
+    talk.refuse_oversized()
+    look = talk.ask("Look for the key in the kitchen.", tools=[LOOK], tool_choice="required")
+    talk.finish(look)
+    require(look.status == "completed" and look.calls
+            and all(call["name"] == "look" and "room" in json.loads(call["arguments"]) for call in look.calls),
+            f"no complete call ({look.status})")
+    results = [{"type": "function_call_output", "call_id": call["call_id"], "output": "The key is under the blue cup."}
+               for call in look.calls]
+    found = talk.answer("Where is the key?",
+                        context=[{"type": "function_exchange", "items": [*look.calls, *results]}])
+    say(f"the answer after a lookup {'uses' if 'cup' in found.lower() else 'does not use'} its result")
     return heard, answer
 
 

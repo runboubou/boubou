@@ -5,26 +5,21 @@ fn us(value: u64) -> Duration {
 }
 
 #[test]
-fn readiness_distinguishes_console_boundaries_and_desktop_disconnects() {
+fn readiness_stops_at_the_next_edge_or_a_disconnect() {
     let now = Instant::now();
-    for strict in [false, true] {
-        let (link, mut keys) = link();
-        assert!(link.send(Key::Edge(Edge::Press(now))));
-        assert!(link.send(Key::Edge(Edge::Release(now))));
-        assert!(matches!(keys.edge(now), Some(Edge::Press(_))));
-        assert_eq!(keys.ready(strict), !strict);
-        assert!(matches!(keys.edge(now), Some(Edge::Release(_))));
-        drop(link);
-        assert_eq!(keys.ready(strict), !strict);
-        assert!(keys.disconnected());
-    }
-
     let (link, mut keys) = link();
     assert!(link.send(Key::Edge(Edge::Press(now))));
-    assert!(link.send(Key::CheckingRelease(now)));
-    assert!(link.send(Key::Edge(Edge::Release(now))));
     assert!(matches!(keys.edge(now), Some(Edge::Press(_))));
-    assert!(!keys.ready(false));
+    assert!(link.send(Key::CheckingRelease(now)));
+    assert!(!keys.ready());
+    assert!(link.send(Key::Through(now)));
+    assert!(keys.ready());
+    assert!(link.send(Key::Edge(Edge::Release(now))));
+    assert!(!keys.ready());
+    assert!(matches!(keys.edge(now), Some(Edge::Release(_))));
+    drop(link);
+    assert!(!keys.ready());
+    assert!(keys.disconnected());
 }
 
 /// A sample read at `at`, taking 10 microseconds either side.
@@ -589,10 +584,7 @@ fn watch_stops_when_a_send_fails() {
     // The receiver is gone but the flag is not set: only a send can tell.
     let (tx, rx) = std::sync::mpsc::channel();
     drop(rx);
-    let broken = Link {
-        keys: tx,
-        gone: Arc::clone(&link.gone),
-    };
+    let broken = Link { keys: tx, ..link };
     watch(
         || {
             reads += 1;

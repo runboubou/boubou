@@ -10,7 +10,7 @@ use super::super::capture::{
 use cpal::{FromSample, InputCallbackInfo, InputStreamTimestamp, SizedSample, StreamInstant};
 use std::collections::{TryReserveError, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Seconds of audio the ring keeps, far more than the key takes to arrive. A press may
@@ -45,7 +45,9 @@ pub(in crate::host) struct Capture {
     xruns: AtomicU64,
     jumps: AtomicU64,
     lost_at: AtomicU64,
-    dead: AtomicBool,
+    dead: Arc<AtomicBool>,
+    #[cfg(windows)]
+    _watch: Option<crate::host::endpoint::Watch>,
 }
 
 /// How often audio went missing since the stream opened.
@@ -60,14 +62,32 @@ pub(in crate::host) struct Losses {
 }
 
 impl Capture {
+    #[cfg(test)]
     pub(in crate::host) fn new(rate: u32, channels: u16) -> Result<Self, TryReserveError> {
+        Self::monitored(
+            rate,
+            channels,
+            Arc::default(),
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    pub(super) fn monitored(
+        rate: u32,
+        channels: u16,
+        dead: Arc<AtomicBool>,
+        #[cfg(windows)] watch: Option<crate::host::endpoint::Watch>,
+    ) -> Result<Self, TryReserveError> {
         Ok(Self {
             ring: Mutex::new(Ring::new(rate, channels)?),
             next: AtomicU64::new(0),
             xruns: AtomicU64::new(0),
             jumps: AtomicU64::new(0),
             lost_at: AtomicU64::new(0),
-            dead: AtomicBool::new(false),
+            dead,
+            #[cfg(windows)]
+            _watch: watch,
         })
     }
 
@@ -78,6 +98,9 @@ impl Capture {
         f64: FromSample<T>,
     {
         let mut ring = self.ring();
+        if self.dead() {
+            return;
+        }
         let seq = self.next.fetch_add(1, Ordering::Relaxed);
         if !ring.write(seq, pcm, stamp) {
             // The stamp jumped, so this packet goes after a hole.
@@ -386,9 +409,6 @@ pub(in crate::host) struct Feeder {
     press: Option<Press>,
     /// The last packet taken for this press.
     last: Option<u64>,
-    /// A press opened the stream, so a hold may begin before the first packet.
-    /// Its audio then starts with that packet.
-    pub(in crate::host) opened_by_press: bool,
 }
 
 impl Feeder {
@@ -399,14 +419,13 @@ impl Feeder {
             scratch,
             press: None,
             last: None,
-            opened_by_press: false,
         })
     }
 
     /// Pushes the ready packets of `capture` into the open hold of `press`,
     /// oldest first. Packets that end by the hold's start are dropped. A packet
     /// that ends past `upto` waits. Audio missing inside the hold discards it
-    /// as lost input, unless a press opened the stream and it is still `OPENING`.
+    /// as lost input, unless the stream is still `OPENING`.
     /// Then the hold goes on with the audio after the gap. A packet that reaches
     /// past the hold's end stays for the next press, which may begin inside it.
     /// Returns true when it stopped for want of a packet.
@@ -456,7 +475,7 @@ impl Feeder {
             let follows = self.last.and_then(|last| last.checked_add(1)) == Some(slot.seq);
             // Nothing was captured before the stream's first packet, so a press
             // that opened the stream misses nothing there.
-            let opens = self.opened_by_press && ring.first == Some(slot.seq);
+            let opens = ring.first == Some(slot.seq);
             if let Upto::Gate(gate) = upto
                 && finish > gate
             {
@@ -470,7 +489,7 @@ impl Feeder {
             self.last = Some(slot.seq);
             if !follows && !opens {
                 // A gap that reaches the hold's end leaves nothing to go on with.
-                if self.opened_by_press && slot.opening && slot.stamp.capture < end {
+                if slot.opening && slot.stamp.capture < end {
                     hold.restart(press);
                     let Losses {
                         xruns,
