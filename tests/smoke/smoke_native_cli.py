@@ -21,7 +21,7 @@ from smoke import probe
 import smoke_speech_api as pocket
 from smoke_transcription_api import SmokeError, cold_cache, require, service
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 BUILD = runpy.run_path(str(ROOT / "packaging/build-macos.py"))
 sha256 = BUILD["sha256"]
 MAX_PACKED = BUILD["MAX_PACKED"]

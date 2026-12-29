@@ -17,7 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "checks"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "smoke"))
 import smoke_speech_api as speech
 import smoke_transcription_api as api
 from smoke import reference

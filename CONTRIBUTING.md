@@ -26,7 +26,10 @@ computer does not show. Run the same checks as CI before you push:
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
+python3 -B -m unittest discover -s tests
 ```
+
+The Python tests in `tests/unit/` check the scripts in `tests/smoke/` without loading models.
 
 Team machines check `main` and pull requests from
 [trusted maintainers](.github/scripts/trusted_review_gate.py#L13-L18) in this
