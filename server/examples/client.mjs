@@ -24,6 +24,18 @@ const OPERATIONS = {
 
 const failure = (message, code, status) => Object.assign(new Error(message), { code, status });
 
+// API v3 limits apply to the encoded request, before asking for a model download.
+function jsonBody(fields) {
+  const body = JSON.stringify(fields);
+  if (Buffer.byteLength(body) > 64 * 1024) throw failure("JSON exceeds 64 KiB.", "body_too_large");
+  return body;
+}
+
+function checkRecording(bytes, limit = 25 * 1024 * 1024) {
+  if (!Number.isSafeInteger(limit) || limit <= 0) throw failure("Invalid recording limit.", "invalid_response");
+  if (bytes > limit) throw failure(`Recording exceeds ${limit} bytes.`, "file_too_large");
+}
+
 function parse(reply) {
   try {
     return JSON.parse(reply);
@@ -50,7 +62,7 @@ export function createClient(address, { key, signal, onState } = {}) {
       !(url.protocol === "https:" || (url.protocol === "http:" && loopback))) {
     throw new TypeError("Use an HTTPS or loopback HTTP address, optionally ending in /v1.");
   }
-  const ready = new Set();
+  const ready = new Map();
 
   // Unlike fetch, node:http never repeats a POST after 421 and never follows a redirect.
   async function send(path, signal, body, type = "application/json") {
@@ -73,7 +85,7 @@ export function createClient(address, { key, signal, onState } = {}) {
     throw failure(error?.message ?? `HTTP ${response.statusCode}`, error?.code, response.statusCode);
   }
 
-  async function prepare(operation, { id, pin }, backend, signal) {
+  async function prepare(operation, { id, pin }, backend, signal, fileBytes) {
     const host = parse(await text(await send("/v1/capabilities", signal))) ?? {};
     const { path } = OPERATIONS[operation];
     const offer = host[operation];
@@ -85,11 +97,12 @@ export function createClient(address, { key, signal, onState } = {}) {
         (pin && !(Array.isArray(host.model_pins) && host.model_pins.includes("bb1")))) {
       throw failure(`This host cannot prepare the model for ${operation}.`, "incompatible_host");
     }
-    const selection = JSON.stringify({ operation, model: desktop ? (pin ?? id) : id, backend });
+    if (fileBytes) checkRecording(fileBytes, offer.max_file_bytes);
+    const selection = jsonBody({ operation, model: desktop ? (pin ?? id) : id, backend });
     const response = await send(desktop ? PREPARE : CHECK, signal, selection);
     if (standalone) {
       const result = parse(await text(response));
-      if (result?.status === "ready" && !result.error) return;
+      if (result?.status === "ready" && !result.error) return offer;
       throw failure("The host did not confirm readiness.", "invalid_response");
     }
     // Older hosts fold download consent into "waiting" and cannot guide the user here.
@@ -126,51 +139,68 @@ export function createClient(address, { key, signal, onState } = {}) {
     }
     signal.throwIfAborted();
     onState?.("prepared");
+    return offer;
   }
 
-  async function infer(operation, model, options, body, type) {
-    for (const [name, value] of Object.entries(options)) {
-      if (name === "signal") continue;
-      if (name !== "backend" && !(operation === "transcription" && name === "language")) {
-        throw new TypeError("Unsupported " + operation + " option: " + name);
-      }
-      if (value !== undefined && (typeof value !== "string" || !value.trim())) {
-        throw new TypeError("Pass a nonempty string for " + name + ".");
-      }
+  // Read once before encoding. The app may reuse its options for the next call.
+  function callOptions(operation, settings) {
+    const fields = operation === "transcription" ? ["backend", "language"] : ["backend"];
+    for (const name of Object.keys(settings)) {
+      if (name !== "signal" && !fields.includes(name)) throw new TypeError("Unsupported " + operation + " option: " + name);
     }
-    const signals = AbortSignal.any([signal, options.signal].filter((s) => s !== undefined));
-    const selection = JSON.stringify([operation, model.id, options.backend]);
+    const options = { signal: AbortSignal.any([signal, settings.signal].filter((s) => s !== undefined)) };
+    options.signal.throwIfAborted();
+    for (const name of fields) {
+      const value = settings[name];
+      if (value === undefined) continue;
+      if (typeof value !== "string" || !value.trim()) throw new TypeError("Pass a nonempty string for " + name + ".");
+      options[name] = value;
+    }
+    return options;
+  }
+
+  async function infer(operation, model, { backend, signal }, body, type, fileBytes) {
+    signal.throwIfAborted();
+    const selection = JSON.stringify([operation, model.id, backend]);
+    const cached = ready.get(selection);
+    if (cached && fileBytes) checkRecording(fileBytes, cached.max_file_bytes);
     try {
-      if (!ready.has(selection)) await prepare(operation, model, options.backend, signals);
-      signals.throwIfAborted();
-      ready.add(selection);
-      const reply = parse(await text(await send(OPERATIONS[operation].path, signals, body, type)));
+      const offer = cached ?? await prepare(operation, model, backend, signal, fileBytes);
+      signal.throwIfAborted();
+      ready.set(selection, offer);
+      const reply = parse(await text(await send(OPERATIONS[operation].path, signal, body, type)));
       if (OPERATIONS[operation].complete(reply, model.id)) return reply;
       throw failure("The host returned an incomplete result.", "invalid_response");
     } catch (error) {
       ready.delete(selection); // The app decides whether to call again.
-      signals.throwIfAborted(); // Cancelling a reply in progress otherwise looks like a lost connection.
+      signal.throwIfAborted(); // Cancelling a reply in progress otherwise looks like a lost connection.
       throw error;
     }
   }
 
   return {
-    async generate(record, prompt, options = {}) {
+    async generate(record, prompt, settings = {}) {
       const model = select(record);
       if (typeof prompt !== "string" || !prompt.trim()) throw new TypeError("Pass a nonblank prompt.");
-      const body = JSON.stringify({ model: model.id, prompt, stream: false, backend: options.backend });
+      const options = callOptions("generation", settings);
+      const body = jsonBody({ model: model.id, prompt, stream: false, backend: options.backend });
       return infer("generation", model, options, body);
     },
-    async transcribe(record, recording, options = {}) {
+    async transcribe(record, recording, settings = {}) {
       const model = select(record);
-      if (!recording?.size && !recording?.byteLength) throw new TypeError("Pass a nonempty Blob or audio bytes.");
+      const options = callOptions("transcription", settings);
+      const bytes = recording instanceof Blob ? recording.size :
+        recording instanceof ArrayBuffer || ArrayBuffer.isView(recording) ? recording.byteLength : 0;
+      if (!bytes) throw new TypeError("Pass a nonempty Blob or audio bytes.");
+      checkRecording(bytes);
       const form = new FormData();
       form.set("model", model.id);
       for (const name of ["backend", "language"]) if (options[name]) form.set(name, options[name]);
       form.set("file", new Blob([recording]));
       const encoded = new Response(form);
       const body = Buffer.from(await encoded.arrayBuffer());
-      return infer("transcription", model, options, body, encoded.headers.get("Content-Type"));
+      if (body.length > 26 * 1024 * 1024) throw failure("Multipart body exceeds 26 MiB.", "body_too_large");
+      return infer("transcription", model, options, body, encoded.headers.get("Content-Type"), bytes);
     },
   };
 }

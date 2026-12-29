@@ -95,6 +95,56 @@ test("a standalone check gates the upload and never receives the pin", async (t)
   assert.deepEqual(paths(), [CAPABILITIES, CHECK, TRANSCRIBE]);
 });
 
+test("each call captures its backend and cancellation signal once", async (t) => {
+  const { address, seen, paths } = await host(t, { [CAPABILITIES]: [200, standalone] });
+  const client = createClient(address);
+  const controller = new AbortController();
+  const options = { signal: controller.signal, backend: "whisper.cpp" };
+  const cancelled = client.transcribe(record, audio, options);
+  controller.abort();
+  options.signal = new AbortController().signal;
+  await assert.rejects(cancelled, { name: "AbortError" });
+  assert.deepEqual(paths(), []);
+
+  const inherited = Object.create({ signal: controller.signal });
+  await assert.rejects(client.transcribe(record, audio, inherited), { name: "AbortError" });
+  await assert.rejects(client.transcribe(record, audio, null), TypeError);
+  assert.deepEqual(paths(), []);
+
+  const next = client.transcribe(record, audio, options);
+  options.backend = "onnxruntime";
+  await next;
+  assert.equal(JSON.parse(seen[1].body).backend, "whisper.cpp");
+  assert.ok(seen[2].body.includes("\r\n\r\nwhisper.cpp\r\n"));
+  assert.deepEqual(paths(), [CAPABILITIES, CHECK, TRANSCRIBE]);
+
+  let reads = 0;
+  await client.generate(record, "Hi", { get backend() { return ++reads === 1 ? "cpu" : "metal"; } });
+  assert.equal(JSON.parse(seen[1].body).backend, "cpu");
+  assert.equal(JSON.parse(seen[2].body).backend, "cpu");
+});
+
+test("check encoded request sizes before consent and on warm calls", async (t) => {
+  const { address, paths } = await host(t, {
+    [CAPABILITIES]: [200, { ...desktop, transcription: { max_file_bytes: audio.length } }],
+  });
+  const client = createClient(address);
+  const template = JSON.stringify({ model: record.id, prompt: "雪", stream: false });
+  const prompt = "雪" + "a".repeat(64 * 1024 - Buffer.byteLength(template));
+  await assert.rejects(client.generate(record, prompt + "a"), { code: "body_too_large" });
+  assert.deepEqual(paths(), []);
+  await client.generate(record, prompt);
+  assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);
+
+  const tooLong = Buffer.alloc(audio.length + 1);
+  await assert.rejects(client.transcribe(record, tooLong), { code: "file_too_large" });
+  assert.deepEqual(paths(), [CAPABILITIES]);
+  await client.transcribe(record, audio);
+  assert.deepEqual(paths(), [CAPABILITIES, PREPARE, TRANSCRIBE]);
+  await assert.rejects(client.transcribe(record, tooLong), { code: "file_too_large" });
+  assert.deepEqual(paths(), []);
+});
+
 test("an incompatible host never receives the record", async (t) => {
   const { address, replies, paths } = await host(t);
   for (const change of [

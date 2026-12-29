@@ -38,7 +38,8 @@ const reply = await client.generate(writer, "Explain gravity");
 console.log(reply.response);
 ```
 
-- Pass a built-in name or an unchanged `{ id, pin }` record. `transcribe(record, recording)` accepts a Blob or audio bytes. Both methods accept a third argument with `backend` and an abort `signal`. Transcription also accepts `language`.
+- Pass a built-in name or an unchanged `{ id, pin }` record. `transcribe(record, recording)` accepts a Blob or audio bytes. Both methods accept a third argument with `backend` and an abort `signal`. Transcription also accepts `language`. Each call reads its options once and listens to the original signal until the reply ends.
+- The client checks the encoded JSON, multipart body and recording against the [request limits](../README.md) before requesting setup or uploading content. It also honors a smaller recording limit advertised by the host. The model’s context limit still applies.
 - The [client](client.mjs) requires explicit approval states on Desktop. It checks the advertised operation and prepares or verifies it before sending content. It reuses readiness for that host, operation, ID and backend. Create another client when switching hosts. Each call sends content at most once and follows no redirects.
 - A `done_reason` of `length` means the reply reached the context limit. On failure inspect `error.code` and, if available, `error.status`. An incompatible host, missing files or uncertain preparation ends the call before upload. If content delivery fails, a lost response may hide completed work. Let the app decide whether to call again.
 
