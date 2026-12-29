@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -214,13 +214,23 @@ pub fn arguments() -> impl ExactSizeIterator<Item = String> {
     std::env::args().skip(if pinned() { 2 } else { 1 })
 }
 
+pub fn available_threads() -> usize {
+    static THREADS: LazyLock<usize> =
+        LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
+    *THREADS
+}
+
 pub fn main(serve: fn() -> Result<()>) -> ExitCode {
     #[cfg(unix)]
     if pinned() && isolate::check_handles().is_err() {
         return ExitCode::FAILURE;
     }
-    if pinned() && isolate::restrict().is_err() {
-        return ExitCode::FAILURE;
+    if pinned() {
+        // Read CPU quotas while Linux still exposes the worker's cgroup files.
+        available_threads();
+        if isolate::restrict().is_err() {
+            return ExitCode::FAILURE;
+        }
     }
     if serve().is_ok() {
         ExitCode::SUCCESS

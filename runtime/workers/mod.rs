@@ -21,7 +21,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 #[cfg(all(test, unix))]
 pub(crate) use budget::DeviceMemory;
-use budget::Peak;
+use budget::{Peak, Resize};
 pub(crate) use job::Job;
 use launch::{Launch, ready};
 pub(crate) use pool::{Lease, Pool};
@@ -198,10 +198,14 @@ impl Executor {
                 Ok(launch)
             },
             |mut launch| {
-                let record = if let Some((_, record)) = slot {
-                    // The previous process has exited. Keep its claim locked
-                    // while starting the new reader.
-                    self.with_capacity(|| budget::grow(record, model, peak, check))?;
+                let record = if let Some((initial, record)) = slot {
+                    self.with_capacity(|| {
+                        let change = Resize::AfterVoiceExit {
+                            slot: initial.peak(),
+                            next: peak,
+                        };
+                        budget::resize(record, model, change, check)
+                    })?;
                     #[cfg(unix)]
                     budget::attach(&mut launch.command, record)?;
                     record.try_clone()?
@@ -241,7 +245,8 @@ impl Executor {
         let peak = model.peak_for(context);
         let lease = self.acquire(model, peak, check)?;
         let record = lease.worker().reservation();
-        let previous = match self.with_capacity(|| budget::grow(record, model, peak, check)) {
+        let resize = || budget::resize(record, model, Resize::Live(peak), check);
+        let previous = match self.with_capacity(resize) {
             // A cold direct request reserved the full proposed size before
             // launch. Its decoder still has only the default if counting fails.
             Ok(_) if lease.fresh => model.peak(),

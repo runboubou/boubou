@@ -43,8 +43,8 @@ impl Recognizer {
         // whisper.cpp defaults to the host's core count even when a Linux
         // service can use only one CPU. Limit pinned decoding to its share.
         #[cfg(target_os = "linux")]
-        let threads = crate::worker::pinned()
-            .then(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as i32);
+        let threads =
+            crate::worker::pinned().then(|| crate::worker::available_threads().min(4) as i32);
         let settings = std::iter::once(None)
             .chain(codes)
             .map(|language| {

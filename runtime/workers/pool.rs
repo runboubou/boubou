@@ -134,7 +134,7 @@ impl Pool {
     }
 
     /// The private pool reserved this voice's slot at session creation.
-    /// A larger speaker grows the live charge separately in budget::grow.
+    /// The live charge can change separately in budget::resize.
     pub(super) fn slot_bytes(&self, model: &Model) -> u64 {
         self.speech_slot(model)
             .map_or(model, |(initial, _)| initial)
@@ -191,7 +191,7 @@ impl Pool {
         for (model, mut check) in pending {
             if check() {
                 freed = true;
-                self.entries.lock().unwrap().remove(&model);
+                self.forget(&model);
             } else {
                 self.defer(&model, check);
             }
@@ -200,7 +200,22 @@ impl Pool {
     }
 
     fn forget(&self, model: &Model) {
-        self.entries.lock().unwrap().remove(model);
+        let mut entries = self.entries.lock().unwrap();
+        if let Some((initial, record)) = self.speech_slot(model)
+            && !entries
+                .keys()
+                .any(|id| id != model && same_binding(id, model))
+        {
+            // Keep this last entry busy across file I/O. No replacement can
+            // take the slot until we release the departed voice's extra charge.
+            drop(entries);
+            let floor = initial.peak();
+            if budget::read_peak(record).is_ok_and(|bytes| bytes > floor) {
+                let _ = budget::shrink(record, floor);
+            }
+            entries = self.entries.lock().unwrap();
+        }
+        entries.remove(model);
     }
 
     pub fn expire(&self, now: Instant) {
@@ -540,8 +555,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_larger_speaker_keeps_the_session_slot_but_has_a_larger_live_charge() -> Result<()> {
+    fn speaker_sizes() -> (Model, Model) {
         let template = Model::Speech(speech("phonon:31m-en", None).unwrap());
         let mut export = pin(&template, "short", "");
         let mut longer = pin(&template, "long", "").speakers.pop().unwrap();
@@ -552,11 +566,67 @@ mod tests {
             unreachable!()
         };
         let second = Model::Speech(reader.with_voice(Some("long")).unwrap());
+        (first, second)
+    }
+
+    #[test]
+    fn a_larger_speaker_keeps_the_session_slot_but_has_a_larger_live_charge() -> Result<()> {
+        let (first, second) = speaker_sizes();
         let mut pool = Pool::new(first.host_peak(0));
         assert!(pool.slot_bytes(&second) > pool.capacity);
         pool.voice = Some((first, File::open(std::env::current_exe()?)?));
         assert_eq!(pool.slot_bytes(&second), pool.capacity);
         assert_eq!(second.host_peak(0), pool.capacity + 2048);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cold_voice_slot_keeps_only_its_initial_charge_after_exit() -> Result<()> {
+        use crate::test_support;
+        if test_support::responding_to_speech()? || test_support::passed_alone() {
+            return Ok(());
+        }
+        let (initial, large) = speaker_sizes();
+        let record = tempfile::tempfile()?;
+        let mut pool = Pool::new(1);
+        pool.voice = Some((initial.clone(), record.try_clone()?));
+
+        // A refusal during preparation must leave the current worker fully charged.
+        pool.acquire(&large, 1, test_support::loaded_reader)?
+            .release();
+        budget::shrink(&record, large.peak())?;
+        let result = pool.acquire_ready(
+            &initial,
+            1,
+            || bail!("missing voice"),
+            |()| panic!("not prepared"),
+            |_| Ok(()),
+        );
+        assert_eq!(result.err().unwrap().to_string(), "missing voice");
+        assert!(pool.loaded(&large));
+        assert_eq!(budget::read_peak(&record)?, large.peak());
+
+        // A later refusal after the old worker exits leaves an empty slot.
+        let failed = pool.acquire(&initial, 1, || bail!(Unavailable::Capacity));
+        assert!(failed.err().unwrap().is::<Unavailable>());
+        assert_eq!(budget::read_peak(&record)?, initial.peak());
+
+        let aborted = pool.acquire(&large, 1, || {
+            budget::shrink(&record, large.peak())?;
+            bail!(crate::Cancelled)
+        });
+        assert!(aborted.err().unwrap().is::<crate::Cancelled>());
+        assert_eq!(budget::read_peak(&record)?, initial.peak());
+
+        // A failed stop is still charged until the deferred check confirms exit.
+        pool.claim(&large, 1)?;
+        budget::shrink(&record, large.peak())?;
+        pool.defer(&large, Box::new(|| false));
+        assert!(!pool.reap());
+        assert_eq!(budget::read_peak(&record)?, large.peak());
+        pool.defer(&large, Box::new(|| true));
+        assert!(pool.reap());
+        assert_eq!(budget::read_peak(&record)?, initial.peak());
         Ok(())
     }
 

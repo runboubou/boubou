@@ -176,6 +176,23 @@ fn replacing_an_idle_worker_can_release_more_than_the_new_job_needs() -> Result<
 }
 
 #[test]
+fn a_replaced_voice_returns_only_the_extra_charge() -> Result<()> {
+    if passed_alone() {
+        return Ok(());
+    }
+    let mut worker = Command::new("worker");
+    let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], &|| Ok(()))?
+        .pop()
+        .unwrap();
+    for (next, expected) in [(80, 80), (60, 60), (20, 40), (40, 40)] {
+        let change = Resize::AfterVoiceExit { slot: 40, next };
+        resize(&record, &SPEECH, change, &|| Ok(()))?;
+        assert_eq!(read_peak(&record)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn an_expansion_is_charged_before_use_and_shrink_waits_for_idle() -> Result<()> {
     if passed_alone() {
         return Ok(());
@@ -184,15 +201,15 @@ fn an_expansion_is_charged_before_use_and_shrink_waits_for_idle() -> Result<()> 
     let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], &|| Ok(()))?
         .pop()
         .unwrap();
-    assert_eq!(grow(&record, &SPEECH, 80, &|| Ok(()))?, 40);
+    assert_eq!(resize(&record, &SPEECH, Resize::Live(80), &|| Ok(()))?, 40);
     assert_eq!(read_peak(&record)?, 80);
     assert!(matches!(
-        grow(&record, &SPEECH, u64::MAX, &|| Ok(()))
+        resize(&record, &SPEECH, Resize::Live(u64::MAX), &|| Ok(()))
             .unwrap_err()
             .downcast_ref(),
         Some(Unavailable::Capacity)
     ));
-    assert_eq!(grow(&record, &SPEECH, 40, &|| Ok(()))?, 80);
+    assert_eq!(resize(&record, &SPEECH, Resize::Live(40), &|| Ok(()))?, 80);
     assert_eq!(read_peak(&record)?, 80);
     let admission = lock(&folder()?, &|| Ok(()))?;
     shrink(&record, 40)?;

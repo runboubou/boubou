@@ -29,8 +29,10 @@ const KOKORO: &str = "ConcatFromSequence Loop RandomNormalLike RandomUniformLike
 const MICROSOFT: &str = "DynamicQuantizeLSTM FastGelu FusedMatMul MatMulNBits QLinearAdd \
     QLinearConcat QLinearLeakyRelu QLinearSigmoid SkipLayerNormalization";
 
-/// Name, element type and dimensions. -1 accepts any size.
+/// Name, element type and dimensions. A symbolic axis accepts a fixed feed.
+/// -1 allows any output length. Variable input lengths require a symbolic axis.
 type Io = (&'static str, u64, &'static [i64]);
+const VARIABLE: i64 = -2;
 const F32: u64 = 1;
 const I32: u64 = 6;
 const I64: u64 = 7;
@@ -42,16 +44,17 @@ fn profile(role: &str) -> Result<(u64, &'static [Io], &'static [Io])> {
         "silero" => (
             16 << 20,
             &[
-                ("input", F32, &[-1, -1]),
-                ("state", F32, &[2, -1, 128]),
+                // One window with the previous 64 samples prepended.
+                ("input", F32, &[1, 64 + 512]),
+                ("state", F32, &[2, 1, 128]),
                 ("sr", I64, &[]),
             ],
-            &[("output", F32, &[-1, 1]), ("stateN", F32, &[2, -1, 128])],
+            &[("output", F32, &[1, 1]), ("stateN", F32, &[2, 1, 128])],
         ),
         "kokoro" => (
             512 << 20,
             &[
-                ("input_ids", I64, &[1, -1]),
+                ("input_ids", I64, &[1, VARIABLE]),
                 ("style", F32, &[1, 256]),
                 ("speed", F32, &[1]),
             ],
@@ -60,38 +63,38 @@ fn profile(role: &str) -> Result<(u64, &'static [Io], &'static [Io])> {
         "features" => (
             16 << 20,
             &[
-                ("waveforms", F32, &[-1, -1]),
-                ("waveforms_lens", I64, &[-1]),
+                ("waveforms", F32, &[1, VARIABLE]),
+                ("waveforms_lens", I64, &[1]),
             ],
             &[
-                ("features", F32, &[-1, 128, -1]),
-                ("features_lens", I64, &[-1]),
+                ("features", F32, &[1, 128, -1]),
+                ("features_lens", I64, &[1]),
             ],
         ),
         "encoder" => (
             1 << 30,
             &[
-                ("audio_signal", F32, &[-1, 128, -1]),
-                ("length", I64, &[-1]),
+                ("audio_signal", F32, &[1, 128, VARIABLE]),
+                ("length", I64, &[1]),
             ],
             &[
-                ("outputs", F32, &[-1, 1024, -1]),
-                ("encoded_lengths", I64, &[-1]),
+                ("outputs", F32, &[1, 1024, -1]),
+                ("encoded_lengths", I64, &[1]),
             ],
         ),
         "decoder" => (
             128 << 20,
             &[
-                ("encoder_outputs", F32, &[-1, 1024, -1]),
-                ("targets", I32, &[-1, -1]),
-                ("target_length", I32, &[-1]),
-                ("input_states_1", F32, &[2, -1, 640]),
-                ("input_states_2", F32, &[2, -1, 640]),
+                ("encoder_outputs", F32, &[1, 1024, 1]),
+                ("targets", I32, &[1, 1]),
+                ("target_length", I32, &[1]),
+                ("input_states_1", F32, &[2, 1, 640]),
+                ("input_states_2", F32, &[2, 1, 640]),
             ],
             &[
-                ("outputs", F32, &[-1, -1, -1, -1]),
-                ("output_states_1", F32, &[2, -1, 640]),
-                ("output_states_2", F32, &[2, -1, 640]),
+                ("outputs", F32, &[1, 1, 1, -1]),
+                ("output_states_1", F32, &[2, 1, 640]),
+                ("output_states_2", F32, &[2, 1, 640]),
             ],
         ),
         _ => bail!("Unknown ONNX role {role}"),
@@ -195,7 +198,7 @@ fn fits(declared: &[Outlet], wanted: &[Io]) -> bool {
                 && shape
                     .iter()
                     .zip(dims)
-                    .all(|(&g, &e)| g == e || g < 0 || e < 0)
+                    .all(|(&g, &e)| g == e || g == -1 || e == -1)
         })
     };
     wanted
@@ -423,7 +426,7 @@ impl<'a, R: Read + Seek> Scan<'a, R> {
             if let Bytes(end) = dim {
                 scan.fields(end, [&[1, 2, 3], &[]], |_, field| {
                     if let (1, Int(value)) = field {
-                        size = value as i64;
+                        size = i64::try_from(value).context("Invalid ONNX dimension")?;
                     }
                     Ok(())
                 })?;
@@ -569,6 +572,10 @@ mod tests {
     }
 
     fn export(role: &str, body: &[u8]) -> Vec<u8> {
+        shaped(role, body, "", &[])
+    }
+
+    fn shaped(role: &str, body: &[u8], name: &str, shape: &[i64]) -> Vec<u8> {
         let (_, inputs, outputs) = profile(role).unwrap();
         let mut graph = body.to_vec();
         for (field, list) in [(11, inputs), (12, outputs)] {
@@ -576,7 +583,9 @@ mod tests {
             graph.extend(
                 list.iter()
                     .filter(|io| names.insert(io.0))
-                    .flat_map(|io| declare(field, io.0, io.1, io.2)),
+                    .flat_map(|&(n, ty, dims)| {
+                        declare(field, n, ty, if n == name { shape } else { dims })
+                    }),
             );
         }
         [int(1, 8), bytes(7, graph)].concat()
@@ -590,6 +599,31 @@ mod tests {
     fn nested(tensor: &[u8]) -> Vec<u8> {
         let constant = node("", "Constant", &bytes(5, bytes(5, tensor)));
         node("", "If", &bytes(5, bytes(6, constant)))
+    }
+
+    #[test]
+    fn declared_shapes_must_accept_the_tensors_the_reader_supplies() {
+        let accepts =
+            |role, name, shape: &[i64]| graph(&shaped(role, &[], name, shape), role).is_ok();
+        assert!(accepts("silero", "input", &[-1, -1]));
+        assert!(accepts("silero", "input", &[1, 576]));
+        assert!(!accepts("silero", "input", &[1, 512]));
+        assert!(!accepts("silero", "stateN", &[2, 2, 128]));
+        assert!(accepts("decoder", "targets", &[1, 1]));
+        assert!(!accepts("decoder", "targets", &[1, 2]));
+        assert!(!accepts("decoder", "encoder_outputs", &[1, 1024, 2]));
+        assert!(!accepts("features", "waveforms", &[1, 16000]));
+
+        let table = [
+            int(1, 178),
+            int(1, 512),
+            int(2, 2),
+            bytes(9, vec![0; 178 * 512]),
+        ]
+        .concat();
+        let kokoro = |width| shaped("kokoro", &bytes(5, &table), "input_ids", &[1, width]);
+        graph(&kokoro(-1), "kokoro").unwrap();
+        assert!(graph(&kokoro(512), "kokoro").is_err());
     }
 
     #[test]

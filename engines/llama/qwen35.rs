@@ -82,8 +82,7 @@ impl Model {
             weights,
             template,
             backend,
-            cpu_threads: (!accelerated)
-                .then(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as i32)),
+            cpu_threads: (!accelerated).then(|| crate::worker::available_threads().min(8) as i32),
         })
     }
 

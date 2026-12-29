@@ -281,7 +281,11 @@ mod tests {
         })?
         .release();
         let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
-        let old = budget::grow(lease.worker().reservation(), &model, 80, &|| Ok(()))?;
+        let grow = |lease: &Lease<'_>, size| {
+            let change = budget::Resize::Live(size);
+            budget::resize(lease.worker().reservation(), &model, change, &|| Ok(()))
+        };
+        let old = grow(&lease, 80)?;
         let start = Job::start(
             lease,
             b"clean",
@@ -298,7 +302,7 @@ mod tests {
             (40, false, 40),
         ] {
             let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
-            let old = budget::grow(lease.worker().reservation(), &model, size, &|| Ok(()))?;
+            let old = grow(&lease, size)?;
             let input: &[u8] = if cancelled { b"cooperate" } else { b"clean" };
             let mut job = Job::start(lease, input, &|| Ok(()), Some((old, size)))?;
             let mut frame = [0; 2];

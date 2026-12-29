@@ -8,13 +8,17 @@ on:
     paths:
       - 'Cargo.lock'
       - '.github/workflows/qwen-macos.yml'
-  # A change to this workflow builds the packages with it, also without models.
+  # Verify the packages and worker isolation without loading models.
   pull_request:
     paths:
       - '.github/workflows/qwen-macos.yml'
       - '.github/scripts/release_archives.sh'
       - '.github/scripts/check_release_notes.sh'
       - 'packaging/native-archives.md'
+      - '.github/scripts/check_worker_isolation.sh'
+      - 'engines/isolate.rs'
+      - 'engines/linux.rs'
+      - 'engines/worker.rs'
   workflow_dispatch:
     inputs:
       linux_cold_pocket:
@@ -114,6 +118,8 @@ jobs:
           cargo fetch --locked
           python3 -B packaging/build-macos.py --build-linux "$RUNNER_TEMP/linux"
           echo "sha256=$(sha256sum "$RUNNER_TEMP/linux/SHA256SUMS" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Verify worker isolation on a fresh host
+        run: bash .github/scripts/check_worker_isolation.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
@@ -186,6 +192,8 @@ jobs:
             echo "$target-sha256=$(shasum -a 256 "$archive" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           done
           echo "native-dir=$native" >> "$GITHUB_OUTPUT"
+      - name: Verify worker isolation on a fresh host
+        run: bash .github/scripts/check_worker_isolation.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: native-upload
         with:
