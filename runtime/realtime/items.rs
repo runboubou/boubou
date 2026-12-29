@@ -260,6 +260,28 @@ pub struct Response {
 }
 
 impl Response {
+    /// Can a new user turn fit the worker and history byte limits on its own?
+    /// The loaded model still has to count tokens, including retained history.
+    pub fn fits_user_turn(&self, models: Selection) -> Result<bool> {
+        let Some(text) = &self.user_text else {
+            anyhow::bail!("Expected a user turn")
+        };
+        let settings = Settings::new(models)
+            .change(&self.settings, models, None)
+            .map_err(|invalid| anyhow::anyhow!("Invalid setting: {}", invalid.field))?;
+        let user = Item::user(id("item"), text.clone(), false);
+        if user.bytes() + Reply::minimum(&id("item"), settings.audio)
+            > crate::generation::MAX_PROMPT
+        {
+            return Ok(false);
+        }
+        let mut messages = Vec::new();
+        for item in self.context.iter().chain([&user]) {
+            item.render(&mut messages);
+        }
+        Ok(settings.prompt(messages).request(true)?.is_some())
+    }
+
     pub fn is_isolated(&self) -> bool {
         self.isolated
     }

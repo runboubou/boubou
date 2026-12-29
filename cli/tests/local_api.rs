@@ -438,3 +438,49 @@ fn windows_requires_the_listener_key_and_origin() {
     assert!(details["realtime"].is_object());
     assert_eq!(details["api_version"], 3);
 }
+
+#[test]
+fn direct_detection_uses_file_or_stdin_and_leaves_a_live_service_in_place() -> std::io::Result<()> {
+    let server = Server::start("direct");
+    let speech = server.home.join("speech.wav");
+    let wav = silence();
+    fs::write(&speech, &wav)?;
+    let run = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_boubou"));
+        command.env("BOUBOU_HOME", server.cache()).args([
+            "run",
+            DETECTOR,
+            "--backend",
+            "earshot",
+            "--offline",
+        ]);
+        command
+    };
+    for arg in [None, Some("-"), Some("speech.wav")] {
+        let mut command = run();
+        command.current_dir(&server.home).args(arg);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if arg != Some("speech.wav") {
+            child.stdin.as_mut().unwrap().write_all(&wav)?;
+        }
+        let result = child.wait_with_output()?;
+        assert!(result.status.success(), "{:?}", result);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout)?,
+            json!({"model": DETECTOR, "segments": []})
+        );
+        assert!(result.stderr.is_empty());
+    }
+
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let broken = run().arg(&speech).stdout(writer).output()?;
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&broken.stderr).contains("panic"));
+    assert_eq!(server.send("GET /v1/models", &server.bearer(), b"").0, 200);
+    Ok(())
+}
