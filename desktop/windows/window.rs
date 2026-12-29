@@ -1,12 +1,12 @@
 //! Model preparation and connection status share the menu's state and labels.
 //! Closing this window leaves setup running.
 
+use super::view::{Bar, Page};
 use super::{
     icon,
     startup::{self, Keys, Startup, wide},
     tray::{self, STATE},
 };
-use boubou_game_link::windows::{Bar, Page};
 use std::{
     ffi::c_void,
     mem, ptr,
@@ -694,6 +694,7 @@ mod tests {
     /// One test, because all windows of a process share what they show.
     #[test]
     fn a_real_window_shows_each_page() {
+        let _ui = tray::TEST_UI.lock().unwrap();
         // On a scaled monitor, Windows would give this thread other sizes than the window has.
         // SAFETY: the call changes only this thread, which ends with the test.
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -722,6 +723,8 @@ mod tests {
             Trouble::Options,
             Trouble::VoiceProgram,
             Trouble::Model,
+            Trouble::DiskSpace,
+            Trouble::Interrupted,
             Trouble::Failed,
         ] {
             pages.push(show(Some(trouble), None, None));

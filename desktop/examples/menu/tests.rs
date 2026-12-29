@@ -109,8 +109,9 @@ fn link_reports_never_invent_an_app_or_leak_diagnostics() {
     assert_eq!(connected.name, "A Test App");
     let download = game_link(Status::Download(12, 30)).unwrap();
     assert_eq!(download.name, "Local App");
-    let failure = game_link(Status::Attention("diagnostic".into())).unwrap();
-    assert_eq!(failure.activity, Activity::Failed("Retry"));
+    assert_eq!(game_link(Status::DiskSpace(None)).unwrap().activity, Activity::LowSpace);
+    assert_eq!(game_link(Status::ModelFailed).unwrap().activity, Activity::Failed("Retry"));
+    assert_eq!(game_link(Status::Interrupted).unwrap().activity, Activity::Failed("The conversation stopped."));
 }
 
 #[test]

@@ -45,7 +45,7 @@ mod menu {
     use boubou_game_link::macos::{self as host, Action, Status};
     use boubou_runtime::trace::trace;
     use std::{
-        ffi::{CString, c_char},
+        ffi::{CStr, CString, c_char},
         process::ExitCode,
         sync::{Arc, OnceLock, atomic::Ordering, mpsc},
     };
@@ -98,9 +98,22 @@ mod menu {
             Status::Ready => (c"Ready", "", 0, 0),
             Status::Loading => (c"Connecting", "", 0, 0),
             Status::Connected(ref name) => (c"Connected", name.as_str(), 0, 0),
-            Status::Attention(ref message) => (c"Needs attention", message.as_str(), 0, 0),
+            Status::DiskSpace(Some(space)) => return attention(&space.to_string()),
+            Status::DiskSpace(None) => return attention("Free up disk space, then try again."),
+            Status::ModelFailed => {
+                return attention("Could not prepare the selected models. Try again.");
+            }
+            Status::Interrupted => return attention("The conversation stopped. Try again."),
             Status::Removed => (c"Removed", "", 0, 0),
         };
+        update(state, detail, done, total);
+    }
+
+    fn attention(message: &str) {
+        update(c"Needs attention", message, 0, 0);
+    }
+
+    fn update(state: &CStr, detail: &str, done: u64, total: u64) {
         let detail = CString::new(detail).unwrap_or_default();
         // SAFETY: AppKit copies both strings before dispatching to the main queue.
         unsafe { bou_update(state.as_ptr(), detail.as_ptr(), done, total) };
@@ -127,11 +140,11 @@ mod menu {
             return;
         }
         let Some(cache) = dirs::cache_dir().map(|dir| dir.join("boubou")) else {
-            show(Status::Attention("Cannot locate the model cache.".into()));
+            attention("Cannot locate the model cache.");
             return;
         };
         let Ok(root) = boubou_runtime::models::install::desktop_root() else {
-            show(Status::Attention("Cannot locate the model cache.".into()));
+            attention("Cannot locate the model cache.");
             return;
         };
         let background = Background::start(move |stopped| {
@@ -148,7 +161,7 @@ mod menu {
                     let remove = loop {
                         match host::run(&runtime, &receive, show) {
                             Ok(action) => break matches!(action, Action::Remove),
-                            Err(error) => show(Status::Attention(error.to_string())),
+                            Err(error) => attention(&error.to_string()),
                         }
                         if !retry(&receive) {
                             break false;
@@ -165,7 +178,7 @@ mod menu {
                         show(Status::Removed);
                         break;
                     }
-                    Err(error) => show(Status::Attention(error.to_string())),
+                    Err(error) => attention(&error.to_string()),
                 }
                 if !retry(&receive) {
                     break;

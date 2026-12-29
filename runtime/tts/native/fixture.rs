@@ -54,6 +54,17 @@ pub fn responding() -> Result<bool> {
             pipe.write_all(&header(job, IDLE))?;
             continue;
         }
+        if input == b"split" {
+            // 1,921 samples. Literal sizes catch an accidental limit change.
+            let bytes: Vec<_> = (0..1921i16).flat_map(i16::to_le_bytes).collect();
+            for frame in bytes.chunks(3840) {
+                pipe.write_all(&header(job, frame.len() as u32))?;
+                pipe.write_all(frame)?;
+            }
+            pipe.write_all(&header(job, END))?;
+            pipe.write_all(&header(job, IDLE))?;
+            continue;
+        }
         if input == b"failed cancelled" || input == b"exit cancelled" {
             pipe.read_exact(&mut request)?;
             ensure!(parse(request) == (job, CANCEL), "Missing cancellation");
@@ -77,11 +88,12 @@ pub fn responding() -> Result<bool> {
         pipe.write_all(&[1, 2])?;
         match input.as_slice() {
             b"exit" => return Ok(true),
-            b"cooperate" => {
+            b"cooperate" | b"cooperate full" => {
                 pipe.read_exact(&mut request)?;
                 ensure!(parse(request) == (job, CANCEL), "Missing cancellation");
-                pipe.write_all(&header(job, 2))?;
-                pipe.write_all(&[3, 4])?;
+                let size = if input == b"cooperate" { 2 } else { 3840 };
+                pipe.write_all(&header(job, size))?;
+                pipe.write_all(&vec![3; size as usize])?;
                 pipe.write_all(&header(job, END))?;
                 pipe.write_all(&header(job, IDLE))?;
             }
@@ -92,7 +104,10 @@ pub fn responding() -> Result<bool> {
                 pipe.write_all(&header(job, INVALID_INPUT))?;
                 pipe.write_all(&header(job, IDLE))?;
             }
-            b"oversize" => pipe.write_all(&header(job, FRAME_BYTES as u32 + 2))?,
+            b"oversize" => {
+                pipe.write_all(&header(job, 3842))?;
+                pipe.write_all(&[3; 3842])?;
+            }
             b"odd" => {
                 pipe.write_all(&header(job, 1))?;
                 pipe.write_all(&[3])?;

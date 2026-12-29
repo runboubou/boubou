@@ -59,12 +59,12 @@ class CensusTests(unittest.TestCase):
         self.commit()
         (self.root / "game-link/host/old").rename(self.root / "game-link/host/new")
         (self.root / "game-link/host/delete").unlink()
-        self.put("engines/windows/space \tnewline\n", "new")
+        self.put("game-link/host/space \tnewline\n", "new")
         self.commit()
         self.assertTrue(self.decide(self.merge()))
 
     def test_mixed_and_prefix_boundaries(self):
-        for path in ("game-link/link/writer.rs", "Cargo.toml", "docs/readme.md", "game-link/host.rs", "game-link/host-extra/x", "game-link/Host/x"):
+        for path in ("game-link/link/writer.rs", "Cargo.toml", "docs/readme.md", "checks/smoke.py", "game-link/host.rs", "game-link/host-extra/x", "game-link/Host/x"):
             with self.subTest(path=path):
                 self.git("checkout", "-q", "head")
                 self.git("reset", "--hard", "-q", self.initial)

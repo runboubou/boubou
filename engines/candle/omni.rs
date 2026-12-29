@@ -96,7 +96,7 @@ pub fn serve(files: [PathBuf; 7], stock: bool) -> Result<()> {
 // This is the packaged synthetic stock prompt, never an uploaded checkpoint.
 // Candle reads the metadata as data. No Python objects or code are loaded.
 fn stock_prompt() -> Result<VoiceClonePrompt> {
-    let bytes = include_bytes!("../voices/omnivoice.prompt");
+    let bytes = include_bytes!("omnivoice.prompt");
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice()))?;
     let mut stack = Stack::empty();
     stack.read_loop(&mut std::io::BufReader::new(archive.by_name("C/data.pkl")?))?;

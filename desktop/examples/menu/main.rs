@@ -32,7 +32,9 @@ fn game_link(status: Status) -> Option<Client> {
             total,
             paused: false,
         },
-        Status::Attention(_) => Failed("Retry"),
+        Status::DiskSpace(_) => LowSpace,
+        Status::ModelFailed => Failed("Retry"),
+        Status::Interrupted => Failed("The conversation stopped."),
     };
     Some(Client::new("Local App", activity))
 }

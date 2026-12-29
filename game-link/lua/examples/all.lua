@@ -6,8 +6,9 @@ local link, show = demo({
 })
 
 function link.onTranscript(press, words)
-    if link.current(press) and press.state == getPlayer() and not press.state:isDead() and not isGamePaused() then
-        local _, err = link.reply({ source = press, user_text = words })
-        if err then show(err) end
+    local player = press.state.player
+    if link.current(press) and player == getPlayer() and not player:isDead() and not isGamePaused() then
+        local _, err = link.reply({ source = press, user_text = words }, press.state)
+        if err then show(press.state, err) end
     end
 end

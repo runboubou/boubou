@@ -28,7 +28,7 @@ build() {
   cargo fetch --locked
   python3 -B packaging/build-macos.py
   shasum -a 256 "$archive" | cut -c 1-64 > "$work/archive-sha"
-  python3 -B engines/smoke_native_cli.py "$archive" --archive-sha256 "$(cat "$work/archive-sha")" \
+  python3 -B checks/smoke_native_cli.py "$archive" --archive-sha256 "$(cat "$work/archive-sha")" \
     --prepare-for-inference "$work/cli"
 }
 
@@ -63,7 +63,7 @@ inference() {
   done
   for id in "$@"; do
     [ "$id" != "$tts" ] || continue
-    PYTHONPATH="$work/websockets.whl" python3 -B -S engines/smoke_stopped_reply.py "$cli" "$id" "$llm" "$tts" || {
+    PYTHONPATH="$work/websockets.whl" python3 -B -S checks/smoke_stopped_reply.py "$cli" "$id" "$llm" "$tts" || {
       # Only the hosted job can require a separate hardware receipt.
       if [ "$?" -ne 75 ] || [ -z "${CAPACITY_REPORT:-}" ]; then return 1; fi
       echo "team=true" >> "$CAPACITY_REPORT"
@@ -89,7 +89,7 @@ check() {
   trap 'mv "$work/target" "$root/"' EXIT
   sw_vers -productVersion
   sysctl hw.model hw.memsize
-  python3 -B engines/smoke_native_cli.py "$work/$archive" --archive-sha256 "$(cat "$work/archive-sha")"
+  python3 -B checks/smoke_native_cli.py "$work/$archive" --archive-sha256 "$(cat "$work/archive-sha")"
 }
 
 "$1" "${@:3}"

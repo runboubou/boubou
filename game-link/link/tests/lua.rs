@@ -207,6 +207,80 @@ fn supplied_line_uses_the_open_position_and_stop_preserves_the_correction() {
 
 #[test]
 #[ignore = "requires Lua 5.1"]
+fn late_playback_cannot_answer_a_newly_recorded_question() {
+    for (before, separate) in [(false, true), (true, false), (false, false)] {
+        let (mut lua, mut player) = Lua::open("all");
+        lua.command("announce Inventory full.");
+        lua.host(&mut player);
+        let (voice, Work::Speak(..)) = player.job() else {
+            panic!()
+        };
+        voice.send(ResultPart::Pcm(vec![1; 24000]));
+        voice.send(ResultPart::Spoken);
+        lua.host(&mut player);
+        assert_eq!(lua.tick(230)["events"][0]["completed"], true);
+
+        lua.command("follow Try again.");
+        lua.command("record Where?");
+        if before {
+            player.reports.push(player.items.pop_front().unwrap());
+        }
+        lua.host(&mut player);
+        let (count, Work::Count(_)) = player.job() else {
+            panic!()
+        };
+        count.send(ResultPart::Count(Some(10)));
+        let mut host = lua.host(&mut player);
+        if separate {
+            assert_eq!(lua.tick(380)["events"][0]["type"], "recorded");
+        }
+        if !before {
+            player.reports.push(player.items.pop_front().unwrap());
+            host = lua.host(&mut player);
+        }
+        let playback = record(&host, 1, "playback");
+        assert!(playback.get("position").is_none());
+        let reply = lua.tick(500);
+        let events = &reply["events"];
+        let play = usize::from(!before && !separate);
+        assert_eq!(events[play]["type"], "playback");
+        assert_eq!(
+            events[play + 1],
+            json!({"type":"follow","sent":false,"error":"no_position"})
+        );
+        if !separate {
+            assert_eq!(events[if before { 2 } else { 0 }]["type"], "recorded");
+        }
+        let app = lua.app();
+        assert_eq!(app["through"], 3);
+        assert_eq!(app["records"], json!([]));
+        assert_eq!(lua.tick(620)["events"], json!([]));
+
+        lua.command("reply");
+        lua.host(&mut player);
+        let (count, Work::Count(_)) = player.job() else {
+            panic!()
+        };
+        count.send(ResultPart::Count(Some(10)));
+        lua.host(&mut player);
+        let (generate, Work::Generate(prompt)) = player.job() else {
+            panic!()
+        };
+        assert_eq!(
+            prompt.messages,
+            vec![json!({"role":"user","content":"Where?"})]
+        );
+        generate.send(ResultPart::Text("Here.".into()));
+        generate.send(ResultPart::Finished(Decoded::Stop));
+        lua.host(&mut player);
+        let answer = lua.tick(790);
+        assert_eq!(answer["events"][0]["completed"], true);
+        assert_eq!(answer["events"][0]["text"], "Here.");
+    }
+}
+
+#[test]
+#[ignore = "requires Lua 5.1"]
 fn held_speech_is_standalone_until_the_app_returns_an_eligible_source() {
     for (mode, pause) in [("stt", false), ("all", false), ("stt", true)] {
         let (mut lua, mut player) = Lua::open(mode);

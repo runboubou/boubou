@@ -1,6 +1,7 @@
 //! What the desktop app's menu says about the game link while it has a runner.
 
 use super::super::turn::Sink;
+use super::desktop_status::{State, Switch};
 use super::key::front::name;
 use crate::host::log::{Event, Phase, note};
 use crate::link::app::App;
@@ -8,17 +9,6 @@ use std::sync::{Mutex, PoisonError};
 
 /// The longest app ID that the switch shows in full, about as long as the menu's other lines.
 const LONGEST: usize = 48;
-
-/// Fixed words and names, or the checked ID of an app in the shared folder. No other text that a
-/// game sends can show in the menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum State {
-    /// The runner is loading for a game, that game has not answered yet, or it went quiet.
-    Preparing,
-    /// The game has answered. Its app ID, or its name if BouBou knows the game, and the switch for
-    /// its voice, if it has one. Then whether replies can sound.
-    Connected(Option<String>, Option<Switch>, bool),
-}
 
 impl State {
     fn phase(&self) -> Phase {
@@ -34,15 +24,6 @@ pub const SILENT: [&str; 2] = [
     "BouBou cannot open a sound output.",
     "Check your speakers or headset. Typing goes on.",
 ];
-
-/// Whether the app in the shared folder may have voice, as the person decides in the menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Switch {
-    pub app_id: String,
-    pub on: bool,
-    /// The person cannot change it now.
-    pub fixed: bool,
-}
 
 impl Switch {
     /// The row in the menu. The dots say that a dialog follows.
