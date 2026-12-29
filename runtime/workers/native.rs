@@ -5,8 +5,10 @@ use super::{
     pool::{Lease, Pool, Unavailable},
 };
 use crate::{
+    activity::{Phase, processing},
     local::Operations,
     models::catalog::{Model, Selection},
+    progress::{Preparing, phase},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -86,6 +88,7 @@ impl std::fmt::Display for InferenceError {
 impl std::error::Error for InferenceError {}
 
 fn ready(server: &Server, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    phase(Phase::Loading);
     let expected = model.ready();
     // Readiness includes hashing and loading the selected weights. Allow
     // 128 MiB/s of cold I/O on top of startup, once for the entire banner.
@@ -107,6 +110,7 @@ fn ready(server: &Server, model: Model, check: &dyn Fn() -> Result<()>) -> Resul
 
 impl Operations {
     fn executable(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<Launch> {
+        phase(Phase::Verifying);
         let command = self.files.worker(model, check)?;
         Ok(Launch {
             #[cfg(windows)]
@@ -170,6 +174,7 @@ impl Operations {
         let cost = |model: Model| Peak::new(model, model.peak_for(choices.context_tokens()));
         let needed: Peak = choices.models().map(cost).sum();
         budget::check(needed, self.pool.reclaimable()?, check)?;
+        let _preparing = Preparing;
         // Pin every executable and its libraries before preparing any assets.
         let mut commands = choices
             .models()
@@ -378,6 +383,7 @@ impl<'a> Job<'a> {
     ) -> Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let _processing = processing();
         let mut socket = lease.worker().stream();
         if let Err(error) = check() {
             if let Some((old, new)) = resize
@@ -461,6 +467,8 @@ impl<'a> Job<'a> {
         let Some(lease) = self.lease.take() else {
             return Ok(None);
         };
+        // Retiring a worker is teardown, so this ends before the lease drops.
+        let _processing = processing();
         let socket = lease.worker().stream();
         let mut message = [0; 8];
         loop {
@@ -570,6 +578,7 @@ impl crate::Runtime {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return check();
         }
+        let _preparing = Preparing;
         let _launch = self.ops.executable(model, check)?;
         #[cfg(windows)]
         if let Some(guard) = &_launch.guard {

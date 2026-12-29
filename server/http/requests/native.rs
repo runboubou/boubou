@@ -175,6 +175,8 @@ impl Request<'_, '_> {
                     )
                 }
             };
+            // Synthesis and delivery overlap. Stay active between frames and until the last write.
+            let _delivery = activity::processing();
             let mut buffered = Vec::new();
             let head = |client: &mut dyn Write| -> io::Result<()> {
                 let format = if wav { "wav" } else { "pcm" };

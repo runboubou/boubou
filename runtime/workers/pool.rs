@@ -288,6 +288,7 @@ impl Pool {
             if let Some(stale) = worker.take() {
                 self.stop(model, stale)?;
             }
+            let _preparing = crate::progress::Preparing;
             let started = prepare()
                 .and_then(|prepared| {
                     self.make_room(model)?;

@@ -1,7 +1,10 @@
 use super::*;
-use boubou_runtime::realtime::{
-    InvalidInput, Output,
-    test_support::{Controller, Decoded, Job, ResultPart, Work, controlled},
+use boubou_runtime::{
+    activity::Activity,
+    realtime::{
+        InvalidInput,
+        test_support::{Controller, Decoded, Job, ResultPart, Work, controlled},
+    },
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -43,6 +46,10 @@ fn sockets() -> (Client, TcpStream) {
     (WebSocket::from_raw_socket(near, Role::Client, None), far)
 }
 
+fn operation(activity: &Activity) -> Operation {
+    activity.admit(Source::Realtime, None).unwrap()
+}
+
 /// Runs `visit` as the client of an exchange that sends what `next` returns. Returns the close
 /// code, and what the session was asked meanwhile.
 fn conversation(
@@ -58,7 +65,15 @@ fn conversation(
             let socket = far.try_clone().unwrap();
             let mut page = page(far, Vec::new());
             let accept = |input| asked.send(input).map_err(anyhow::Error::new);
-            let code = exchange(&mut page, VecDeque::new(), true, closing, accept, next);
+            let code = exchange(
+                &mut page,
+                VecDeque::new(),
+                true,
+                closing,
+                &operation(&Activity::default()),
+                accept,
+                next,
+            );
             if let Some(code) = code {
                 let _ = leave(&mut page, &socket, code);
             }
@@ -403,6 +418,65 @@ fn a_client_that_stops_reading_can_still_interrupt_and_is_then_disconnected() {
     assert_eq!(code, None);
 }
 
+#[test]
+fn readiness_and_activity_follow_the_opening_and_result_flushes() {
+    // A loopback socket can accept even a multi-megabyte frame in one write on Windows.
+    struct Sink<'a>(&'a std::cell::Cell<bool>);
+    impl Read for Sink<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for Sink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.get() {
+                Err(ErrorKind::WouldBlock.into())
+            } else {
+                Ok(bytes.len())
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let blocked = std::cell::Cell::new(true);
+    let mut page = page(Sink(&blocked), Vec::new());
+    assert!(!sent(page.send(Message::text("opening"))).unwrap());
+    let activity = Activity::default();
+    let closing = AtomicBool::new(false);
+    let mut observations = Vec::new();
+    exchange(
+        &mut page,
+        VecDeque::new(),
+        true,
+        &closing,
+        &operation(&activity),
+        |_| unreachable!(),
+        |ready| {
+            let entry = &activity.snapshot().entries[0];
+            observations.push((ready, entry.connected, entry.active));
+            match observations.len() {
+                1 | 3 => blocked.set(false),
+                2 => {
+                    blocked.set(true);
+                    return Ok(Some(audio(vec![0; 24])));
+                }
+                _ => closing.store(true, Ordering::Release),
+            }
+            Ok(None)
+        },
+    );
+    assert_eq!(
+        observations,
+        [
+            (false, false, false),
+            (true, true, false),
+            (false, true, true),
+            (true, true, false),
+        ]
+    );
+}
+
 /// Real WebSocket and Session. Only inference is controlled.
 fn session<const N: usize>(
     models: [(&str, &str); N],
@@ -420,6 +494,7 @@ fn session<const N: usize>(
                 VecDeque::new(),
                 accepts_audio,
                 &AtomicBool::new(false),
+                &operation(&Activity::default()),
                 |input| session.send_sized(input.request, input.command, input.bytes),
                 |ready| session.poll(ready),
             )

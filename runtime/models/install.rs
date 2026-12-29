@@ -3,7 +3,7 @@ use super::{
     catalog::{Asset, Model},
     integrity,
 };
-use crate::{assets, profiles::Download, workers::Server};
+use crate::{activity::Phase, assets, profiles::Download, progress::phase, workers::Server};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -268,6 +268,7 @@ impl Inventory {
                 // Bound contention only. Downloads and worker reads have their own timeouts.
                 let waiting = std::time::Instant::now();
                 let wait = || {
+                    phase(Phase::Waiting);
                     check()?;
                     ensure!(
                         waiting.elapsed() < lock_wait,
@@ -293,12 +294,25 @@ impl Inventory {
                     files.push((asset, file));
                     continue;
                 }
+                let cached = shared.map(open).transpose()?.flatten();
+                // Count this model's files together, including those already here.
+                let done = files.iter().map(|(a, _)| a.size).sum::<u64>();
+                let total = model.assets().iter().map(|a| a.size).sum();
+                let downloading = |bytes: u64| phase(Phase::Downloading(done + bytes, total));
+                if !offline && cached.is_none() {
+                    downloading(0);
+                }
                 assets::fetch_observed(
                     &spec,
                     path.parent().unwrap(),
                     offline,
-                    shared.map(open).transpose()?.flatten(),
-                    &|_| check(),
+                    cached,
+                    &|received| {
+                        if let Some(bytes) = received {
+                            downloading(bytes);
+                        }
+                        check()
+                    },
                 )
                 .map_err(|e| {
                     if offline

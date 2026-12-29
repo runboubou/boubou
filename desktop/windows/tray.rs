@@ -3,7 +3,7 @@
 
 use super::{
     icon,
-    owner::{CLASS, LEAVE, LEAVING},
+    owner::{BUSY, CLASS, LEAVE, LEAVING},
     pause,
     startup::{self, Keys, Startup},
     view::{self, ATTENTION, Action as SetupAction},
@@ -12,10 +12,10 @@ use super::{
 use boubou_game_link::{
     reports_folder,
     windows::{
-        Action, Approvals, RESERVED, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff,
-        shorten,
+        Action, Approvals, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff, shorten,
     },
 };
+use boubou_runtime::activity::{Activity, Busy};
 use std::{
     ffi::OsStr,
     io, mem,
@@ -96,12 +96,22 @@ pub(super) static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Preparation progress for the models requested by the game.
 pub(super) static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
 
-pub(super) fn unfinished() -> bool {
-    SETUP
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some_and(|step| !matches!(step, Setup::Standby | Setup::Ready))
+/// The work of the one Runtime, which must end before Setup may replace BouBou.
+pub(super) static ACTIVITY: OnceLock<Activity> = OnceLock::new();
+
+/// Without a Runtime, as in Setup's check, nothing is at work.
+pub(super) fn activity() -> &'static Activity {
+    ACTIVITY.get_or_init(Activity::default)
 }
+
+pub(super) fn unfinished() -> bool {
+    is_unfinished(*SETUP.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+fn is_unfinished(setup: Option<Setup>) -> bool {
+    setup.is_some_and(|step| !matches!(step, Setup::Standby | Setup::Ready))
+}
+
 pub(super) static COMMANDS: OnceLock<std::sync::mpsc::Sender<Action>> = OnceLock::new();
 
 pub(super) fn send(action: Action) {
@@ -270,13 +280,10 @@ unsafe extern "system" fn procedure(
                 0
             }
             LEAVE => {
-                // While games get no answer, none of them holds BouBou.
-                let trouble = TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
-                if trouble.is_none() && RESERVED.load(Ordering::Acquire) {
-                    return 0;
-                }
-                PostMessageW(window, WM_CLOSE, 0, 0);
-                LEAVING
+                static CLOSING: AtomicBool = AtomicBool::new(false);
+                leave(activity(), &CLOSING, || {
+                    PostMessageW(window, WM_CLOSE, 0, 0) != 0
+                })
             }
             WM_CLOSE => {
                 DestroyWindow(window);
@@ -302,6 +309,25 @@ unsafe extern "system" fn procedure(
     }
 }
 
+/// Answers `LEAVE`. The claim refuses new work, and ends if `close` fails. Setup asks until the
+/// window is gone, so `closing` keeps the answer.
+fn leave(activity: &Activity, closing: &AtomicBool, close: impl FnOnce() -> bool) -> LRESULT {
+    if closing.load(Ordering::Relaxed) {
+        return LEAVING;
+    }
+    let maintenance = match activity.maintenance() {
+        Ok(maintenance) => maintenance,
+        Err(Busy::Game) => return 0,
+        Err(Busy::Other) => return BUSY,
+    };
+    if !close() {
+        return BUSY;
+    }
+    maintenance.commit();
+    closing.store(true, Ordering::Relaxed);
+    LEAVING
+}
+
 /// Opens the compact menu. Escape or a click elsewhere dismisses it.
 unsafe fn show_menu(window: HWND, at: POINT, from: From) {
     if MENU_OPEN.swap(true, Ordering::Relaxed) {
@@ -312,19 +338,20 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
     MENU_OPEN.store(false, Ordering::Relaxed);
 }
 
-/// The rows: the name and state, what is wrong and what to do about it, the window with the connected
-/// app beside it, the switches, the reports folder, the license texts, then Quit. A connected app in
-/// the shared folder that asks for voice has a switch too. While the setup is `unfinished`, the
-/// window is called after it.
-/// While games get no answer, `trouble` hides `state` and `voice_off`. `setup` shows without both.
+/// The rows: the name and state, what is wrong and what to do about it, the `activity` of all apps,
+/// the window with the connected app beside it, the switches, the reports folder, the license
+/// texts, then Quit. A connected app in the shared folder that asks for voice has a switch too.
+/// While the setup is unfinished, the window is called after it.
+/// While games get no answer, `trouble` hides `state` and `voice_off`, but never `activity`.
+/// `setup` shows without `trouble` and `state`.
 unsafe fn fill(
     menu: HMENU,
     trouble: Option<Trouble>,
     setup: Option<Setup>,
-    unfinished: bool,
     state: Option<&State>,
     voice_off: Option<VoiceOff>,
     startup: Startup,
+    activity: &[String],
 ) {
     // SAFETY: each text is NUL-terminated, and Windows copies it.
     unsafe {
@@ -332,7 +359,7 @@ unsafe fn fill(
         let name = match (trouble, state, setup) {
             (Some(_), ..) => format!("BouBou\t{ATTENTION}"),
             (None, Some(State::Preparing), _) => "BouBou\tPreparing".into(),
-            (None, Some(State::Connected(..)), _) => "BouBou\tConnected".into(),
+            (None, Some(State::Connected(..)), _) => "BouBou\tReady".into(),
             (None, None, Some(setup)) => format!("BouBou\t{}", view::name(setup)),
             (None, None, None) => "BouBou".into(),
         };
@@ -374,10 +401,14 @@ unsafe fn fill(
                 }
             }
         }
+        for line in activity {
+            // A single & would underline the next character of an app's name.
+            say(&[&line.replace('&', "&&")]);
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         let show = match (trouble, state) {
-            _ if unfinished => "Show setup".into(),
-            (None, Some(State::Connected(Some(app), ..))) => {
+            _ if is_unfinished(setup) => "Show setup".into(),
+            (None, Some(State::Connected(Some(app), ..))) if activity.is_empty() => {
                 format!("Show status\t{}", shorten(app, LONGEST))
             }
             _ => "Show status".into(),
@@ -417,8 +448,13 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             return;
         }
         let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
-        let setup = *SETUP.lock().unwrap_or_else(PoisonError::into_inner);
-        let unfinished = unfinished();
+        let snapshot = activity().snapshot();
+        let mut setup = *SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+        if setup == Some(Setup::Standby)
+            && snapshot.listener == boubou_runtime::activity::Listener::Listening
+        {
+            setup = Some(Setup::Ready);
+        }
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner).clone();
         // One dialog at a time.
         if let Some(State::Connected(_, Some(voice), _)) = &mut state {
@@ -432,10 +468,10 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             menu,
             trouble,
             setup,
-            unfinished,
             state.as_ref(),
             voice_off,
             startup,
+            &crate::activity::rows(&snapshot),
         );
         // A notification-area menu must belong to the foreground window to close when the
         // person clicks elsewhere.
@@ -679,6 +715,7 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boubou_runtime::activity::Source;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYCOMMAND, MF_BYPOSITION,
     };
@@ -690,7 +727,7 @@ mod tests {
         state: Option<&State>,
         voice_off: Option<VoiceOff>,
     ) -> Vec<(String, usize)> {
-        rows_of(trouble, None, state, voice_off)
+        rows_of(trouble, None, state, voice_off, &[])
     }
 
     fn rows_of(
@@ -698,6 +735,7 @@ mod tests {
         setup: Option<Setup>,
         state: Option<&State>,
         voice_off: Option<VoiceOff>,
+        activity: &[String],
     ) -> Vec<(String, usize)> {
         // SAFETY: the menu is created, read and destroyed here, and the buffer has that length.
         unsafe {
@@ -707,10 +745,10 @@ mod tests {
                 menu,
                 trouble,
                 setup,
-                setup.is_some_and(|setup| setup != Setup::Ready),
                 state,
                 voice_off,
                 Startup::Off,
+                activity,
             );
             let row = |at: i32| {
                 let mut text = [0; 128];
@@ -746,7 +784,7 @@ mod tests {
             show(status);
             assert_eq!(problem(), Some(expected));
             let (cause, advice) = view::guidance(expected);
-            let rows = rows_of(problem(), setup(), None, None);
+            let rows = rows_of(problem(), setup(), None, None, &[]);
             assert_eq!(
                 &rows[1..4],
                 &[row(cause, 0), row(advice, 0), row("Try again", TRY_AGAIN)]
@@ -770,10 +808,7 @@ mod tests {
         assert_eq!(problem(), None);
         show(Status::Interrupted);
         show(Status::Connected("Game".into()));
-        RESERVED.store(true, Ordering::Release);
-        // SAFETY: a reserved game declines LEAVE without using the window.
-        assert_eq!(unsafe { procedure(ptr::null_mut(), LEAVE, 0, 0) }, 0);
-        RESERVED.store(false, Ordering::Release);
+        assert_eq!(problem(), None);
 
         for cause in [Trouble::Options, Trouble::VoiceProgram, Trouble::Failed] {
             explain(cause);
@@ -782,6 +817,43 @@ mod tests {
         }
         *TROUBLE.lock().unwrap() = None;
         *SETUP.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn setup_waits_for_work_and_new_work_is_refused_once_the_desktop_leaves() {
+        let (activity, closing) = (Activity::default(), AtomicBool::new(false));
+        let stays = || -> bool { panic!("the window must not be asked to close") };
+        for (source, answer) in [
+            (Source::Game, 0),
+            (Source::Http, BUSY),
+            (Source::Realtime, BUSY),
+        ] {
+            let _work = activity.admit(source, None).unwrap();
+            assert_eq!(leave(&activity, &closing, stays), answer);
+        }
+        // The window could not be asked to close, so BouBou goes on.
+        assert_eq!(leave(&activity, &closing, || false), BUSY);
+        assert!(activity.admit(Source::Http, None).is_some());
+
+        let close = || {
+            assert!(activity.admit(Source::Http, None).is_none());
+            true
+        };
+        assert_eq!(leave(&activity, &closing, close), LEAVING);
+        assert!(activity.admit(Source::Game, None).is_none());
+        // Setup asks again while the window closes.
+        assert_eq!(leave(&activity, &closing, stays), LEAVING);
+    }
+
+    #[test]
+    fn a_game_trouble_never_hides_the_activity_of_other_apps() {
+        let activity = ["Read & Write\tActive".to_owned()];
+        // Below the name, and with a trouble also below its cause, advice and Try again.
+        for (trouble, at) in [(None, 1), (Some(Trouble::Failed), 4)] {
+            let mut expected = rows(trouble, None, None);
+            expected.insert(at, row("Read && Write\tActive", 0));
+            assert_eq!(rows_of(trouble, None, None, None, &activity), expected);
+        }
     }
 
     #[test]
@@ -840,23 +912,23 @@ mod tests {
         let short = format!("Show status\t{}…", "x".repeat(23));
         for (state, name, below, show) in [
             (State::Preparing, "Preparing", vec![], "Show status"),
-            (connected(None), "Connected", vec![], "Show status"),
+            (connected(None), "Ready", vec![], "Show status"),
             (
                 connected(Some("Project Zomboid")),
-                "Connected",
+                "Ready",
                 vec![],
                 "Show status\tProject Zomboid",
             ),
             (
                 connected(Some(&full)),
-                "Connected",
+                "Ready",
                 vec![],
                 &*format!("Show status\t{full}"),
             ),
-            (connected(Some(&long)), "Connected", vec![], &*short),
+            (connected(Some(&long)), "Ready", vec![], &*short),
             (
                 State::Connected(None, None, false),
-                "Connected",
+                "Ready",
                 vec![row(SILENT[0], 0), row(SILENT[1], 0)],
                 "Show status",
             ),
@@ -910,7 +982,7 @@ mod tests {
             ),
             (Setup::Ready, vec![row("BouBou\tReady", 0)]),
         ] {
-            let show = if setup == Setup::Ready {
+            let show = if matches!(setup, Setup::Standby | Setup::Ready) {
                 "Show status"
             } else {
                 "Show setup"
@@ -918,16 +990,16 @@ mod tests {
             let mut expected = rows(None, None, None);
             expected[2] = row(show, SHOW);
             expected.splice(..1, said);
-            assert_eq!(rows_of(None, Some(setup), None, None), expected);
+            assert_eq!(rows_of(None, Some(setup), None, None, &[]), expected);
             // The window stays in reach when the setup fails.
             let trouble = Some(Trouble::Model);
             let mut expected = rows(trouble, None, None);
             expected[5] = row(show, SHOW);
-            assert_eq!(rows_of(trouble, Some(setup), None, None), expected);
+            assert_eq!(rows_of(trouble, Some(setup), None, None, &[]), expected);
             // A game comes only after the setup.
             let state = Some(&State::Preparing);
             assert_eq!(
-                rows_of(None, Some(Setup::Ready), state, None),
+                rows_of(None, Some(Setup::Ready), state, None, &[]),
                 rows(None, state, None)
             );
         }
@@ -953,7 +1025,7 @@ mod tests {
             unsafe {
                 let menu = CreatePopupMenu();
                 assert!(!menu.is_null());
-                fill(menu, None, None, false, Some(&state), None, Startup::Off);
+                fill(menu, None, None, Some(&state), None, Startup::Off, &[]);
                 let state = GetMenuState(menu, at as u32, MF_BYPOSITION);
                 assert_eq!(state & MF_CHECKED != 0, on);
                 DestroyMenu(menu);
@@ -970,7 +1042,7 @@ mod tests {
             unsafe {
                 let menu = CreatePopupMenu();
                 assert!(!menu.is_null());
-                fill(menu, None, None, false, None, None, startup);
+                fill(menu, None, None, None, None, startup, &[]);
                 let state = GetMenuState(menu, START_WITH_WINDOWS as u32, MF_BYCOMMAND);
                 assert_eq!(state & MF_CHECKED != 0, startup == Startup::On);
                 DestroyMenu(menu);

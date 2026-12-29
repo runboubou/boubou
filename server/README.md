@@ -51,6 +51,21 @@ any voice on that binding. Check `installed` for the requested voice in
 `GET /v1/audio/voices?model=…` before using it offline. For native workers,
 `loaded` means the worker has opened the model and reported readiness.
 
+### Desktop activity
+
+Audio POSTs and Realtime upgrades accept an optional `app_name` query
+parameter, such as `?app_name=Dictation`. Use a public label because
+clients may log URLs. Send it once, up to 64 UTF-8 bytes, without control
+characters. Absent, blank, repeated or invalid labels appear anonymously.
+BouBou keeps labels in memory for display only. They never grant access
+or identify which request to control.
+
+Desktop reports processing and delivery separately from connection and
+preparation. An idle session or an upload still defers maintenance.
+When another process owns port 2682, Desktop reports its API activity as
+unknown. Game Link keeps running. Desktop retries and serves new requests
+once the port is free.
+
 ## Standalone speech
 
 In another terminal on macOS or Linux, list the models and voices, synthesize
@@ -176,6 +191,8 @@ totaling up to 64 KiB. Overflow closes the connection with code 1009.
 If a model fails to load, the service sends an `error` event and closes
 with code 1011. For example, missing offline weights give `missing_files`
 and the affected stage in `error.param`. No session starts in that case.
+A connection becomes usable only after `session.created` flushes and stays
+connected while idle.
 
 After `session.created`, each message can hold up to 2 MiB. Conversation
 edits and new questions sent during a reply wait for it to end. A session

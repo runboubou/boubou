@@ -204,7 +204,7 @@ impl Binding {
                     {
                         self.voice.source = Some((seq, now));
                     }
-                    self.queue(
+                    self.deliver(
                         seq,
                         json!({"type":"transcript","text":text,"language":language,"position":self.position}),
                         now,
@@ -239,6 +239,7 @@ impl Binding {
                         .get_or_insert_with(|| protocol::Caption::new(seq))
                         .append(&text);
                     self.caption_changed = true;
+                    self.delivering = true;
                 }
             }
             Output::Audio {
@@ -338,7 +339,7 @@ impl Binding {
                     }
                 }
                 .into();
-                self.queue(seq, result, now);
+                self.deliver(seq, result, now);
             }
             // File sessions never enable automatic detection or make individual
             // history retrieval and deletion requests.

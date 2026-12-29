@@ -48,7 +48,7 @@ def menu_with(name, *said):
             "Quit BouBou"]
 
 
-QUIET = menu_with("BouBou\tStandby")
+QUIET = menu_with("BouBou\tReady")
 WRONG_OPTIONS = ["Some start options are missing or wrong.", "Check the game folder and voice program options."]
 WRONG_PROGRAM = ["BouBou cannot use a program given for voice.",
                  "Use --voice-program <APP ID>=<PATH TO EXE>, once per app."]

@@ -2,7 +2,14 @@ use super::*;
 use desktop::DesktopGroup;
 
 fn poll(group: &mut DesktopGroup) {
-    group.poll(Waiting::Loading, false, Game::wait).unwrap();
+    group
+        .poll(
+            Some(&Activity::default()),
+            Waiting::Loading,
+            false,
+            Game::wait,
+        )
+        .unwrap();
 }
 
 fn new_game(folder: &Folder) -> Game {
@@ -31,7 +38,7 @@ fn two_mod_folders_and_a_generic_app_bind_independently_even_with_the_same_load(
     discovery.expire();
     let mut group = DesktopGroup::new(discovery, |_| false);
     poll(&mut group);
-    assert!(!group.holds());
+    assert!(group.active().is_none());
     let read_challenge = |path: &str| {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -63,7 +70,10 @@ fn two_mod_folders_and_a_generic_app_bind_independently_even_with_the_same_load(
                 fs::write(home.0.join(paths[i].0).join("to_boubou.txt"), line).unwrap();
             };
             publish(3, true);
-            group.poll(Waiting::Loading, true, Game::wait).unwrap();
+            let activity = Activity::default();
+            group
+                .poll(Some(&activity), Waiting::Loading, true, Game::wait)
+                .unwrap();
             assert!(group.active().is_some());
             poll(&mut group);
             assert!(group.active().is_none());
@@ -340,7 +350,7 @@ fn a_storage_redirect_cannot_capture_a_direct_mod_or_its_pending_writer() {
     );
     let mut group = DesktopGroup::new(discovery, |_| true);
     poll(&mut group);
-    assert!(!group.holds());
+    assert!(group.active().is_none());
     assert!(!outside.join("to_game.json").exists());
 
     let folder = storage.join("direct");

@@ -115,6 +115,7 @@ impl Jobs {
         // one detector request can be active at a time.
         let (scores, detections) = mpsc::sync_channel(1);
         let mut threads = Threads::default();
+        let operation = crate::activity::current();
         let mut start = |model| {
             let (sender, requests) = mpsc::sync_channel::<Slot>(1);
             let ops = ops.clone();
@@ -123,11 +124,13 @@ impl Jobs {
             } else {
                 output.clone()
             };
-            let thread = std::thread::Builder::new().spawn(move || {
+            let serve = move || {
                 for slot in requests {
                     let (cancelled, work) = slot.lock().unwrap().take().unwrap();
                     let progress = std::cell::Cell::new(Instant::now());
                     let send = |part| {
+                        // A full queue leaves this result undelivered.
+                        let _processing = crate::activity::processing();
                         let mut update = (Arc::clone(&cancelled), part);
                         loop {
                             // Suppress stale delivery and let the next worker
@@ -224,6 +227,12 @@ impl Jobs {
                         });
                     }
                 }
+            };
+            // `serve` owns the workers. Release them before the operation.
+            let operation = operation.clone();
+            let thread = std::thread::Builder::new().spawn(move || match operation {
+                Some(operation) => operation.run(serve),
+                None => serve(),
             })?;
             threads.0.push(thread);
             Ok::<_, anyhow::Error>(Stage::new(sender))
@@ -295,4 +304,60 @@ pub(super) fn controlled(
         work,
         updates,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        activity::{Activity, Source},
+        models::catalog::POCKET,
+        test_support,
+    };
+
+    #[test]
+    fn a_stage_reports_its_work_and_protects_it_until_teardown() -> Result<()> {
+        if test_support::responding_to_speech()? || test_support::passed_alone() {
+            return Ok(());
+        }
+        let runtime = Runtime::new(&std::env::temp_dir(), true);
+        let model = Model::Speech(&POCKET);
+        let pool = runtime.ops.pool.clone();
+        pool.acquire(model, model.host_peak(0), test_support::loaded_reader)?
+            .release();
+        let ops = Arc::new(Operations {
+            pool,
+            files: runtime.ops.files.clone(),
+            standalone: None,
+        });
+        let mut selection = Selection::resolve([("tts", POCKET.model)])?;
+        selection.tts = Some(&POCKET);
+
+        let activity = Activity::default();
+        let operation = activity.admit(Source::Realtime, None).unwrap();
+        let jobs = operation.run(|| Jobs::start(ops, selection))?;
+        drop(operation);
+        let active = || activity.snapshot().entries[0].active;
+        assert!(!active());
+        assert!(activity.maintenance().is_err());
+
+        // The worker sends one frame, then stalls until it is cancelled.
+        let ticket = jobs.submit(Work::Speak(&POCKET, None, "blocked".into()))?;
+        let (_, part) = jobs.results.recv_timeout(Duration::from_secs(30))?;
+        assert!(matches!(part, ResultPart::Pcm(_)), "{part:?}");
+        let wait = |expected: bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while active() != expected {
+                assert!(Instant::now() < deadline, "active should be {expected}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(true);
+        drop(ticket);
+        wait(false);
+        assert!(activity.maintenance().is_err());
+        drop(jobs);
+        assert!(activity.maintenance().is_ok());
+        Ok(())
+    }
 }

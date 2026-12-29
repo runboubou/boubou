@@ -43,11 +43,14 @@ impl Background {
 mod menu {
     use super::Background;
     use boubou_game_link::macos::{self as host, Action, Status};
-    use boubou_runtime::trace::trace;
+    use boubou_runtime::{
+        activity::{Activity, Listener},
+        trace::trace,
+    };
     use std::{
-        ffi::{CStr, CString, c_char},
+        ffi::{CStr, CString, c_char, c_void},
         process::ExitCode,
-        sync::{Arc, OnceLock, atomic::Ordering, mpsc},
+        sync::{Arc, Mutex, OnceLock, atomic::Ordering, mpsc},
     };
 
     unsafe extern "C" {
@@ -58,13 +61,45 @@ mod menu {
     static EVENTS: OnceLock<mpsc::Sender<Action>> = OnceLock::new();
     /// One shutdown deadline for the local API and game sessions.
     static BACKGROUND: OnceLock<Background> = OnceLock::new();
+    /// The current host's activity. It never keeps the Runtime alive.
+    static ACTIVITY: Mutex<Option<Activity>> = Mutex::new(None);
+
+    /// Calls `add` with `rows` once per status row, before returning.
+    #[unsafe(no_mangle)]
+    extern "C" fn bou_activity(
+        rows: *mut c_void,
+        add: unsafe extern "C" fn(*mut c_void, *const c_char),
+    ) -> bool {
+        let Some(activity) = ACTIVITY.lock().unwrap().clone() else {
+            return false;
+        };
+        let snapshot = activity.snapshot();
+        for row in crate::activity::rows(&snapshot) {
+            let row = CString::new(row).unwrap_or_default();
+            // SAFETY: `rows` belongs to the caller's `add`, which copies the string.
+            unsafe { add(rows, row.as_ptr()) };
+        }
+        snapshot.listener == Listener::Listening
+    }
+
+    // A refusal leaves the listener running. If the command cannot be delivered,
+    // dropping the claim also reopens admission.
+    #[unsafe(no_mangle)]
+    extern "C" fn bou_remove() -> bool {
+        let current = ACTIVITY.lock().unwrap();
+        let Some(claim) = current.as_ref().and_then(|host| host.maintenance().ok()) else {
+            return false;
+        };
+        EVENTS
+            .get()
+            .is_some_and(|sender| sender.send(Action::Remove(claim)).is_ok())
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn bou_action(action: u8) {
         let action = match action {
             b's' => Action::Start,
             b'p' => Action::Pause,
-            b'r' => Action::Remove,
             b'q' => Action::Quit,
             _ => return,
         };
@@ -150,17 +185,25 @@ mod menu {
         let background = Background::start(move |stopped| {
             loop {
                 let runtime = Arc::new(boubou_runtime::Runtime::new(root.parent().unwrap(), false));
+                *ACTIVITY.lock().unwrap() = Some(runtime.activity.clone());
                 let remove = std::thread::scope(|scope| {
                     let api = runtime.clone();
                     let cache = &cache;
                     scope.spawn(move || {
-                        if let Err(error) = boubou_server::local::desktop(cache, api, stopped) {
+                        if let Err(error) =
+                            boubou_server::local::desktop(cache, api.clone(), stopped)
+                        {
+                            api.activity.set_listener(Listener::Failed);
                             trace("local_server_failed", format_args!("{error:#}"));
                         }
                     });
                     let remove = loop {
                         match host::run(&runtime, &receive, show) {
-                            Ok(action) => break matches!(action, Action::Remove),
+                            Ok(Action::Remove(claim)) => {
+                                claim.commit();
+                                break true;
+                            }
+                            Ok(_) => break false,
                             Err(error) => attention(&error.to_string()),
                         }
                         if !retry(&receive) {
@@ -173,6 +216,8 @@ mod menu {
                 if !remove {
                     break;
                 }
+                // This host is retired even if removal fails.
+                *ACTIVITY.lock().unwrap() = None;
                 match runtime.remove_desktop_files() {
                     Ok(()) => {
                         show(Status::Removed);
@@ -193,6 +238,37 @@ mod menu {
         // SAFETY: called once, on the process's main thread.
         unsafe { bou_run() };
         ExitCode::SUCCESS
+    }
+
+    #[test]
+    fn the_menu_lists_only_the_current_hosts_activity() {
+        unsafe extern "C" fn add(rows: *mut c_void, row: *const c_char) {
+            // SAFETY: `listed` passes its own vector and `bou_activity` a C string.
+            let (rows, row) = unsafe { (&mut *rows.cast::<Vec<String>>(), CStr::from_ptr(row)) };
+            rows.push(row.to_str().unwrap().to_owned());
+        }
+        fn listed() -> Vec<String> {
+            let mut rows = Vec::new();
+            bou_activity((&raw mut rows).cast(), add);
+            rows
+        }
+        let activity = Activity::default();
+        activity.set_listener(Listener::Listening);
+        let call = activity
+            .admit(
+                boubou_runtime::activity::Source::Http,
+                Some("Reader".into()),
+            )
+            .unwrap();
+        call.set_connected(true);
+        call.set_active(true);
+        *ACTIVITY.lock().unwrap() = Some(activity.clone());
+        let rows = listed();
+        assert!(rows.iter().any(|row| row.contains("Reader")), "{rows:?}");
+        assert_eq!(rows, crate::activity::rows(&activity.snapshot()));
+
+        *ACTIVITY.lock().unwrap() = None;
+        assert!(listed().is_empty());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 #[cfg(not(windows))]
 use crate::link::Game;
 #[cfg(windows)]
-use crate::windows::{Audio, Options, RESERVED};
+use crate::windows::{Audio, Options};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::{
     link::desktop::DesktopGroup,
@@ -15,6 +15,7 @@ use crate::{
 use anyhow::{Context, Result};
 use boubou_runtime::{
     Runtime,
+    activity::{Operation, Phase},
     assets::NoSpace,
     check_cancel,
     models::catalog::Selection,
@@ -35,7 +36,8 @@ use std::{
 pub enum Action {
     Start,
     Pause,
-    Remove,
+    #[cfg(not(windows))]
+    Remove(boubou_runtime::activity::Maintenance),
     Quit,
 }
 
@@ -59,6 +61,8 @@ pub(crate) struct Live {
     // Silence local audio before waiting for any blocked model to exit.
     pub(crate) audio: Audio,
     pub(crate) session: Session,
+    // Dropped last, so maintenance waits until the session has stopped.
+    pub(crate) operation: Operation,
 }
 
 impl Host for Live {
@@ -118,8 +122,6 @@ struct Cancel<'a>(&'a AtomicBool);
 impl Drop for Cancel<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
-        #[cfg(windows)]
-        RESERVED.store(false, Ordering::Release);
     }
 }
 
@@ -147,7 +149,7 @@ pub fn run(
     let preparation = Mutex::new((Waiting::Loading, Status::Checking));
     thread::scope(|scope| {
         let _cancel = Cancel(&stop);
-        let mut opening: Option<thread::ScopedJoinHandle<'_, Result<Session>>> = None;
+        let mut opening: Option<(Operation, thread::ScopedJoinHandle<'_, Result<Session>>)> = None;
         loop {
             for action in actions.try_iter() {
                 match action {
@@ -169,10 +171,8 @@ pub fn run(
                         failed = None;
                         previous = None;
                     }
-                    Action::Remove if live.is_none() && opening.is_none() && !group.holds() => {
-                        return Ok(Action::Remove);
-                    }
-                    _ => (),
+                    #[cfg(not(windows))]
+                    remove @ Action::Remove(_) => return Ok(remove),
                 }
             }
             #[cfg(windows)]
@@ -187,14 +187,18 @@ pub fn run(
             } else {
                 reason
             };
-            group.poll(waiting, live.is_some() || opening.is_some(), |game| {
+            let activity = failed.is_none().then_some(&runtime.activity);
+            let started = live.is_some() || opening.is_some();
+            group.poll(activity, waiting, started, |game| {
                 let Some(session) = &mut live else {
                     return game.wait();
                 };
+                let operation = session.operation.clone();
                 #[cfg(not(windows))]
-                let ticked = session.poll(game, &mut input);
+                let ticked = operation.run(|| session.poll(game, &mut input));
                 #[cfg(windows)]
-                let ticked = input.as_mut().expect("live input").poll(game, session);
+                let ticked =
+                    operation.run(|| input.as_mut().expect("live input").poll(game, session));
                 if ticked.is_err() {
                     game.reset();
                     input = Default::default();
@@ -205,11 +209,8 @@ pub fn run(
                 Ok(())
             })?;
             #[cfg(windows)]
-            {
-                RESERVED.store(group.holds(), Ordering::Release);
-                if let (Some(input), Some(live)) = (&input, &live) {
-                    input.show(&group, &live.audio);
-                }
+            if let (Some(input), Some(live)) = (&input, &live) {
+                input.show(&group, &live.audio);
             }
             let mut selected = group.active();
             if selected.is_none() {
@@ -218,8 +219,9 @@ pub fn run(
                 live = None;
                 failed = None;
             }
-            if opening.as_ref().is_some_and(|task| task.is_finished()) {
-                let result = opening.take().unwrap().join().expect("session preparation");
+            if let Some((operation, task)) = opening.take_if(|(_, task)| task.is_finished()) {
+                let result = task.join().expect("session preparation");
+                operation.set_phase(Phase::Waiting);
                 *preparation.lock().unwrap() = (Waiting::Loading, Status::Checking);
                 if !stop.load(Ordering::Acquire)
                     && let Some(game) = &mut selected
@@ -235,8 +237,10 @@ pub fn run(
                                 game.activate(|app| direct && keys.available(app));
                                 input = Some(keys);
                             }
+                            operation.set_phase(Phase::Idle);
                             live = Some(Live {
                                 session,
+                                operation,
                                 #[cfg(not(windows))]
                                 audio: Audio::default(),
                                 #[cfg(windows)]
@@ -269,10 +273,15 @@ pub fn run(
                 && let Some(game) = &selected
                 && game.eligible()
                 && let Some(models) = game.selection()
+                && let Some(operation) = game.operation()
             {
                 stop.store(false, Ordering::Release);
                 let (stop, preparation) = (&stop, &preparation);
-                opening = Some(scope.spawn(move || open(runtime, models, stop, preparation)));
+                let current = operation.clone();
+                let task = scope.spawn(move || {
+                    current.run(|| open(runtime, models, &current, stop, preparation))
+                });
+                opening = Some((operation, task));
             }
             if failed.is_none() {
                 let status = if paused && live.is_none() {
@@ -321,9 +330,12 @@ fn preparation_failure(error: &anyhow::Error) -> Status {
 fn open(
     runtime: &Runtime,
     models: Selection,
+    operation: &Operation,
     stop: &AtomicBool,
     preparation: &Mutex<(Waiting, Status)>,
 ) -> Result<Session> {
+    // Runtime reports loading, verification and transfer through this operation.
+    operation.set_phase(Phase::Loading);
     // Poll file sizes at the menu's cadence, on the preparation thread.
     // Don't publish a new checking state for an immediately refused retry.
     let refresh = std::cell::Cell::new(Instant::now());
@@ -362,6 +374,7 @@ fn open(
             Some(Unavailable::Busy) => (Waiting::Busy, Status::Checking),
             None => return Err(error),
         };
+        operation.set_phase(Phase::Waiting);
         for _ in 0..10 {
             check_cancel(stop)?;
             thread::sleep(Duration::from_millis(100));

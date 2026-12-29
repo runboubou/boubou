@@ -1,6 +1,8 @@
 //! Platform entry points for the BouBou menu and tray.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
+mod activity;
 #[cfg(all(test, not(windows)))]
 #[path = "windows/attempts.rs"]
 mod attempts;

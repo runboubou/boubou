@@ -13,12 +13,9 @@ use crate::{
 use anyhow::{Result, ensure};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-
-/// Windows setup must not replace the desktop while a game has the mailbox.
-pub static RESERVED: AtomicBool = AtomicBool::new(false);
 
 pub struct Options {
     pub game_folders: Vec<PathBuf>,

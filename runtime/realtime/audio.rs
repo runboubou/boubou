@@ -170,6 +170,7 @@ impl Buffer {
                 };
                 score
             } else {
+                let _processing = crate::activity::processing();
                 let frame = &self.tail.make_contiguous()[..size];
                 self.detector.predict_i16(frame)
             };

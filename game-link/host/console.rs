@@ -22,9 +22,9 @@ pub use desktop_status::{Setup, State, Switch, Trouble};
 #[cfg(windows)]
 pub use desktop_trouble::VoiceOff;
 #[cfg(windows)]
-pub(crate) use game::{Audio, Input};
+pub use game::Options;
 #[cfg(windows)]
-pub use game::{Options, RESERVED};
+pub(crate) use game::{Audio, Input};
 #[cfg(windows)]
 pub use key::front::{
     Approvals, Approved,
