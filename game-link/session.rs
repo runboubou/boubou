@@ -19,10 +19,11 @@ use boubou_runtime::{
     assets::NoSpace,
     check_cancel,
     models::catalog::Selection,
-    realtime::{AssetAccess, Session},
+    realtime::Session,
     workers::{InferenceError, pool::Unavailable},
 };
 use std::{
+    cell::Cell,
     io,
     sync::{
         Mutex,
@@ -47,6 +48,7 @@ pub enum Status {
     Checking,
     Download(u64, u64),
     WaitingForMemory,
+    MissingFiles,
     Paused,
     Ready,
     Loading,
@@ -142,14 +144,17 @@ pub fn run(
     #[cfg(windows)]
     let mut input: Option<crate::windows::Input> = None;
     let mut paused = false;
-    let mut failed = None;
     let mut ready = false;
     let mut previous = None;
     let stop = AtomicBool::new(false);
-    let preparation = Mutex::new((Waiting::Loading, Status::Checking));
+    let eligible = AtomicBool::new(false);
+    let preparation = Mutex::new(Waiting::Loading);
     thread::scope(|scope| {
         let _cancel = Cancel(&stop);
-        let mut opening: Option<(Operation, thread::ScopedJoinHandle<'_, Result<Session>>)> = None;
+        let mut opening: Option<(
+            Operation,
+            thread::ScopedJoinHandle<'_, Result<Option<Session>>>,
+        )> = None;
         loop {
             for action in actions.try_iter() {
                 match action {
@@ -167,8 +172,10 @@ pub fn run(
                         paused = true;
                     }
                     Action::Start => {
+                        if !paused {
+                            group.retry();
+                        }
                         paused = false;
-                        failed = None;
                         previous = None;
                     }
                     #[cfg(not(windows))]
@@ -179,17 +186,16 @@ pub fn run(
             if options.approvals_changed() {
                 group.look_again();
             }
-            let (reason, progress) = preparation.lock().unwrap().clone();
-            let waiting = if paused {
-                Waiting::Paused
-            } else if let Some(failure) = failed {
-                failure
-            } else {
-                reason
+            let reason = match opening.as_ref().map(|(operation, _)| operation.phase()) {
+                Some(Phase::Downloading(done, total)) if done < total => {
+                    Waiting::Download(done, total)
+                }
+                Some(Phase::Paused) => Waiting::Paused,
+                _ => *preparation.lock().unwrap(),
             };
-            let activity = failed.is_none().then_some(&runtime.activity);
+            let waiting = if paused { Waiting::Paused } else { reason };
             let started = live.is_some() || opening.is_some();
-            group.poll(activity, waiting, started, |game| {
+            group.poll(&runtime.activity, waiting, started, |game| {
                 let Some(session) = &mut live else {
                     return game.wait();
                 };
@@ -212,22 +218,33 @@ pub fn run(
             if let (Some(input), Some(live)) = (&input, &live) {
                 input.show(&group, &live.audio);
             }
+            let mut halted = group.halted();
             let mut selected = group.active();
+            eligible.store(
+                selected.as_ref().is_some_and(|game| game.eligible()),
+                Ordering::Release,
+            );
             if selected.is_none() {
                 stop.store(true, Ordering::Release);
                 input = Default::default();
                 live = None;
-                failed = None;
             }
             if let Some((operation, task)) = opening.take_if(|(_, task)| task.is_finished()) {
                 let result = task.join().expect("session preparation");
                 operation.set_phase(Phase::Waiting);
-                *preparation.lock().unwrap() = (Waiting::Loading, Status::Checking);
-                if !stop.load(Ordering::Acquire)
-                    && let Some(game) = &mut selected
-                {
+                *preparation.lock().unwrap() = Waiting::Loading;
+                // The selection cannot move to another binding while this one opens.
+                if let Some(game) = &mut selected {
                     match result {
-                        Ok(session) => {
+                        _ if operation.cancelled() => {
+                            game.halt(Waiting::MissingFiles);
+                            halted = true;
+                            selected = None;
+                        }
+                        _ if stop.load(Ordering::Acquire) => {}
+                        Ok(_) if !game.eligible() => {}
+                        Ok(None) => {}
+                        Ok(Some(session)) => {
                             let direct = game.direct_input();
                             #[cfg(not(windows))]
                             game.activate(|app| direct && Input::available(app));
@@ -249,7 +266,7 @@ pub fn run(
                             ready = true;
                         }
                         Err(error) => {
-                            failed = Some(
+                            game.halt(
                                 if matches!(
                                     error.downcast_ref(),
                                     Some(InferenceError::MissingFiles)
@@ -259,6 +276,7 @@ pub fn run(
                                     Waiting::Failed
                                 },
                             );
+                            selected = None;
                             let status = preparation_failure(&error);
                             show(status.clone());
                             previous = Some(status);
@@ -266,8 +284,7 @@ pub fn run(
                     }
                 }
             }
-            if failed.is_none()
-                && !paused
+            if !paused
                 && live.is_none()
                 && opening.is_none()
                 && let Some(game) = &selected
@@ -276,14 +293,14 @@ pub fn run(
                 && let Some(operation) = game.operation()
             {
                 stop.store(false, Ordering::Release);
-                let (stop, preparation) = (&stop, &preparation);
+                let (stop, eligible, preparation) = (&stop, &eligible, &preparation);
                 let current = operation.clone();
                 let task = scope.spawn(move || {
-                    current.run(|| open(runtime, models, &current, stop, preparation))
+                    current.run(|| open(runtime, models, &current, stop, eligible, preparation))
                 });
                 opening = Some((operation, task));
             }
-            if failed.is_none() {
+            {
                 let status = if paused && live.is_none() {
                     Status::Paused
                 } else if let Some(game) = &selected {
@@ -291,13 +308,19 @@ pub fn run(
                         game.connected_app()
                             .map_or(Status::Loading, |name| Status::Connected(name.to_owned()))
                     } else {
-                        progress
+                        match reason {
+                            Waiting::Memory => Status::WaitingForMemory,
+                            Waiting::Download(done, total) => Status::Download(done, total),
+                            _ => Status::Checking,
+                        }
                     }
                 } else if let Some(
                     status @ (Status::DiskSpace(_) | Status::ModelFailed | Status::Interrupted),
                 ) = &previous
                 {
                     status.clone()
+                } else if halted {
+                    Status::MissingFiles
                 } else if ready {
                     Status::Ready
                 } else {
@@ -332,51 +355,47 @@ fn open(
     models: Selection,
     operation: &Operation,
     stop: &AtomicBool,
-    preparation: &Mutex<(Waiting, Status)>,
-) -> Result<Session> {
-    // Runtime reports loading, verification and transfer through this operation.
-    operation.set_phase(Phase::Loading);
-    // Poll file sizes at the menu's cadence, on the preparation thread.
-    // Don't publish a new checking state for an immediately refused retry.
-    let refresh = std::cell::Cell::new(Instant::now());
-    let progress = || {
-        check_cancel(stop)?;
+    eligible: &AtomicBool,
+    preparation: &Mutex<Waiting>,
+) -> Result<Option<Session>> {
+    let wanted = || check_cancel(stop);
+    // Don't publish a new loading state for an immediately refused retry.
+    let refresh = Cell::new(Instant::now());
+    let check = || {
+        wanted()?;
         if Instant::now() >= refresh.get() {
-            let (done, total) = runtime.download_progress(models)?;
-            *preparation.lock().unwrap() = if done < total {
-                (
-                    Waiting::Download(done, total),
-                    Status::Download(done, total),
-                )
-            } else {
-                (Waiting::Loading, Status::Checking)
-            };
-            refresh.set(Instant::now() + Duration::from_millis(80));
+            *preparation.lock().unwrap() = Waiting::Loading;
         }
         Ok(())
     };
+    let mut prepared = false;
+    let mut attempt = || -> Result<Option<Session>> {
+        if !prepared {
+            // Don't ask for a download that could not run yet.
+            runtime.check_session_capacity(models, &check)?;
+            let files: Vec<_> = models.models().collect();
+            runtime.prepare_for(&files, operation, &check)?;
+            prepared = true;
+            operation.set_phase(Phase::Loading);
+        }
+        if !eligible.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        runtime.open(models, &check).map(Some)
+    };
     loop {
-        check_cancel(stop)?;
-        // Only the Windows desktop may prepare a consented download when
-        // the shared host otherwise runs offline.
-        let access = if cfg!(windows) {
-            AssetAccess::AllowDownload
-        } else {
-            AssetAccess::Host
-        };
-        let result = runtime.open(models, access, &progress);
-        let error = match result {
-            Ok(session) => return Ok(session),
+        let error = match attempt() {
             Err(error) => error,
+            result => return result,
         };
         *preparation.lock().unwrap() = match error.downcast_ref::<Unavailable>() {
-            Some(Unavailable::Capacity) => (Waiting::Memory, Status::WaitingForMemory),
-            Some(Unavailable::Busy) => (Waiting::Busy, Status::Checking),
+            Some(Unavailable::Capacity) => Waiting::Memory,
+            Some(Unavailable::Busy) => Waiting::Busy,
             None => return Err(error),
         };
         operation.set_phase(Phase::Waiting);
         for _ in 0..10 {
-            check_cancel(stop)?;
+            wanted()?;
             thread::sleep(Duration::from_millis(100));
         }
         refresh.set(Instant::now() + Duration::from_millis(80));

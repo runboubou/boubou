@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn unavailable_desktop_voice_keeps_the_current_session_settings() -> Result<()> {
+    let runtime = Runtime::desktop(&std::env::temp_dir().join(id("no-voices")));
+    let models = Selection::resolve([("tts", "pocket-tts:english_2026-10"), ("voice", "alba")])?;
+    let session = Session::new(models, Jobs::start(Arc::new(runtime.ops), models)?);
+    let _ = session.read()?;
+    let before = session.position();
+    session.send(None, update(json!({"audio":{"output":{"voice":"marius"}}})))?;
+    let events = [session.read()?.unwrap()];
+    assert_eq!(
+        error(&events),
+        ("missing_files", "session.audio.output.voice")
+    );
+    assert_eq!(session.0.borrow().settings.voice, models.tts);
+    assert_eq!(session.position(), before);
+    Ok(())
+}
+
 fn system(text: &str) -> Value {
     json!({"type":"message","role":"system","content":[{"type":"input_text","text":text}]})
 }

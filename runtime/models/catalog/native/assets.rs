@@ -1,11 +1,13 @@
 use super::*;
 #[cfg(unix)]
+use crate::test_support::isolated_host;
+#[cfg(unix)]
 use crate::{Runtime, assets::sha256, models::catalog::POCKET, test_support};
 #[cfg(unix)]
 use anyhow::Result;
-use std::{collections::HashSet, path::Path};
 #[cfg(unix)]
-use std::{env, fs, process};
+use std::fs;
+use std::{collections::HashSet, path::Path};
 
 #[test]
 fn each_native_binding_pins_distinct_files_for_its_worker() {
@@ -37,40 +39,6 @@ fn each_native_binding_pins_distinct_files_for_its_worker() {
             );
         }
     }
-}
-
-#[cfg(unix)]
-fn isolated_host() -> Result<Option<std::path::PathBuf>> {
-    // Run beside an isolated build receipt without mutating the Cargo binaries.
-    let exe = env::current_exe()?;
-    if !exe.ends_with("test-host") {
-        let dir = env::temp_dir().join(format!(
-            "boubou-assets-{}-{:?}",
-            process::id(),
-            std::thread::current().id()
-        ));
-        fs::create_dir(&dir)?;
-        let test = dir.join("test-host");
-        // Never let parallel forks inherit a writable handle to the executable.
-        assert!(
-            process::Command::new("/bin/cp")
-                .arg(exe)
-                .arg(&test)
-                .status()?
-                .success()
-        );
-        let output = process::Command::new(test)
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env("HOME", &dir)
-            .env("XDG_DATA_HOME", &dir)
-            .env("XDG_CACHE_HOME", dir.join("cache"))
-            .output()?;
-        fs::remove_dir_all(dir)?;
-        let log = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && log.contains("1 passed"), "{log}");
-        return Ok(None);
-    }
-    Ok(Some(exe.parent().unwrap().to_owned()))
 }
 
 #[cfg(unix)]
@@ -214,6 +182,155 @@ const STT: Recognizer = Recognizer {
     ..RECOGNIZERS[0]
 };
 
+const SIX: Recognizer = Recognizer {
+    files: &[Asset {
+        path: RECOGNIZERS[0].files[0].path,
+        size: 6,
+        sha256: "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721",
+    }],
+    peak: 1,
+    ..RECOGNIZERS[0]
+};
+
+#[test]
+fn same_name_preparations_pause_cancel_and_reuse_another_publication() -> anyhow::Result<()> {
+    use crate::{
+        Cancelled, Runtime,
+        activity::{Command, Phase, Source},
+    };
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+
+    let Some(dir) = crate::test_support::isolated_whisper()? else {
+        return Ok(());
+    };
+    let runtime = Runtime::desktop(&dir);
+    let activity = &runtime.activity;
+    let requests = [Source::Game, Source::Preparation, Source::Preparation]
+        .map(|source| activity.admit(source, Some("Reader".into())).unwrap());
+    let root = dir.join("qwen");
+    let partial = root.join(format!("{}.part", SIX.files[0].path));
+    fs::create_dir_all(partial.parent().unwrap())?;
+    fs::write(&partial, b"abc")?;
+    let lock = crate::assets::preparation_lock(&root)?;
+    let until = Instant::now() + Duration::from_secs(10);
+    let click = |index: usize, action| loop {
+        assert!(Instant::now() < until);
+        if let Some(button) = activity.snapshot().entries[index].control
+            && (button.action == action || action == Command::Cancel)
+        {
+            assert!(activity.control(button.token, action));
+            break button.token;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    thread::scope(|scope| -> anyhow::Result<()> {
+        let [game, reader, waiting] = requests.each_ref().map(|operation| {
+            let host = &runtime;
+            scope.spawn(move || {
+                host.prepare_for(&[Model::Recognition(&SIX)], operation, &|| {
+                    anyhow::ensure!(Instant::now() < until, "Preparation stalled");
+                    anyhow::ensure!(
+                        !matches!(operation.phase(), Phase::Downloading(..)),
+                        "Unexpected fetch"
+                    );
+                    Ok(())
+                })
+            })
+        });
+        click(0, Command::Approve);
+        click(1, Command::Approve);
+        while requests[2].phase() != Phase::Consent(3) {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let stale = click(1, Command::Pause);
+        click(0, Command::Cancel);
+        assert!(game.join().unwrap().unwrap_err().is::<Cancelled>());
+        assert_eq!(requests[1].phase(), Phase::Paused);
+        assert!(activity.maintenance().is_err());
+        fs::write(&partial, b"abcdef")?;
+        drop(lock);
+        click(1, Command::Resume);
+        assert!(!activity.control(stale, Command::Cancel));
+        reader.join().unwrap()?;
+        // The third caller never approved a download. It can use the verified publication.
+        waiting.join().unwrap()?;
+        Ok(())
+    })?;
+    assert_eq!(fs::read(root.join(SIX.files[0].path))?, b"abcdef");
+    assert!(!partial.exists());
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn desktop_rechecks_the_approved_amount_and_never_parks_content_behind_a_writer() -> Result<()> {
+    use crate::{
+        activity::{Command, Phase, Source},
+        workers::InferenceError,
+    };
+    use std::cell::Cell;
+    let Some(dir) = test_support::isolated_whisper()? else {
+        return Ok(());
+    };
+    let models = Selection {
+        stt: Some(&SIX),
+        ..Selection::resolve([("stt", SIX.model)]).unwrap()
+    };
+    let host = Runtime::desktop(&dir);
+    let file = dir.join("qwen").join(SIX.files[0].path);
+    let partial = file.with_file_name(format!(
+        "{}.part",
+        file.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&partial, b"abc")?;
+    let op = host.activity.admit(Source::Preparation, None).unwrap();
+    let first = Cell::new(None);
+    let prepare =
+        |check: &dyn Fn() -> Result<()>| host.prepare_for(&[Model::Recognition(&SIX)], &op, check);
+    prepare(&|| {
+        let entry = host.activity.snapshot().entries.pop().unwrap();
+        assert!(!matches!(entry.phase, Phase::Downloading(..)));
+        if let Phase::Consent(bytes) = entry.phase {
+            let button = entry.control.unwrap().token;
+            // Consent never holds a file lock. A competing writer need not wait.
+            let lock = crate::assets::preparation_lock(&dir.join("qwen"))?;
+            assert!(!entry.active && host.activity.maintenance().is_err());
+            if let Some(old) = first.get() {
+                assert_eq!(bytes, 6);
+                assert!(!host.activity.control(old, Command::Approve));
+                let error = host.open(models, &|| Ok(())).err().unwrap();
+                assert!(matches!(
+                    error.downcast_ref(),
+                    Some(InferenceError::MissingFiles)
+                ));
+                fs::write(&file, b"abcdef")?;
+            } else {
+                assert_eq!(bytes, 3);
+                first.set(Some(button));
+                fs::write(&partial, b"xxxxxx")?;
+            }
+            assert!(host.activity.control(button, Command::Approve));
+            drop(lock);
+        }
+        Ok(())
+    })?;
+    assert!(first.get().is_some());
+    assert!(host.activity.snapshot().entries[0].control.is_none());
+    assert_eq!(fs::read(&file)?, b"abcdef");
+    // Verified files are reusable. The worker can still fail after preparation.
+    prepare(&|| {
+        assert!(!matches!(op.phase(), Phase::Consent(_)));
+        Ok(())
+    })?;
+    assert!(host.open(models, &|| Ok(())).is_err());
+    Ok(())
+}
+
 #[test]
 #[cfg(unix)]
 fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() -> Result<()> {
@@ -223,7 +340,7 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     let Some(dir) = isolated_host()? else {
         return Ok(());
     };
-    let runtime = Runtime::new(&dir, true);
+    let runtime = Runtime::desktop(&dir);
     const VOICE: Speech = Speech { peak: 1, ..POCKET };
     let models = Selection {
         stt: Some(&STT),
@@ -234,14 +351,7 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     // Any attempt to prepare the first stage would fail on this file.
     fs::write(dir.join("qwen"), b"not a directory")?;
     test_support::write_program(&dir.join("boubou-whisper"), "#!/bin/sh\nexit 1\n");
-    let open = || {
-        runtime
-            .open(models, crate::realtime::AssetAccess::AllowDownload, &|| {
-                Ok(())
-            })
-            .err()
-            .unwrap()
-    };
+    let open = || runtime.open(models, &|| Ok(())).err().unwrap();
 
     let workers = dirs::data_local_dir().unwrap().join("boubou/workers");
     assert!(workers.starts_with(&dir));
@@ -250,7 +360,23 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     fs2::FileExt::lock_exclusive(&held)?;
     write!(held, "{:021}", u64::MAX)?;
     assert!(matches!(open().downcast_ref(), Some(Unavailable::Capacity)));
+    assert!(matches!(
+        runtime
+            .check_session_capacity(models, &|| Ok(()))
+            .unwrap_err()
+            .downcast_ref(),
+        Some(Unavailable::Capacity)
+    ));
     drop(held);
+    let op = runtime
+        .activity
+        .admit(crate::activity::Source::Game, None)
+        .unwrap();
+    let err = runtime
+        .prepare_for(&models.models().collect::<Vec<_>>(), &op, &|| Ok(()))
+        .unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&Model::Speech(&VOICE)));
+    assert!(runtime.activity.snapshot().entries[0].control.is_none());
     assert_eq!(open().downcast_ref(), Some(&Model::Speech(&VOICE)));
     assert!(runtime.ops.files.offline);
     Ok(())
@@ -292,7 +418,7 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
         &format!("#!/bin/sh\n/bin/sleep 0.2\nprintf '%s' '{llm}' >&4\nread -r line <&4\n"),
     );
     let err = runtime
-        .open(models, crate::realtime::AssetAccess::Host, &|| Ok(()))
+        .open(models, &|| Ok(()))
         .err()
         .expect("crashed stage");
     assert_eq!(err.downcast_ref::<Model>(), Some(&Model::Recognition(&STT)));
@@ -336,7 +462,7 @@ fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<
         vad: None,
         turn: None,
     };
-    let session = runtime.session_workers(models, true, &|| Ok(()))?;
+    let session = runtime.session_workers(models, &|| Ok(()))?;
     let folder = dirs::data_local_dir().unwrap().join("boubou/workers");
     let record = fs::File::open(folder.join("0"))?;
     let state = dir.join("qwen").join(FIRST.state.as_ref().unwrap().path);
@@ -407,7 +533,7 @@ fn a_session_can_reclaim_only_idle_file_workers_on_capacity_failure() -> Result<
         vad: None,
         turn: None,
     };
-    let session = runtime.session_workers(models, true, &|| Ok(()))?;
+    let session = runtime.session_workers(models, &|| Ok(()))?;
     let model = Model::Recognition(&STT);
     let file = runtime.ops.lease(model, &|| Ok(()))?;
     let admit = || {

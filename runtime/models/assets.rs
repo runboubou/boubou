@@ -197,12 +197,14 @@ pub(super) fn verified(
     Ok(Some(file))
 }
 
-/// `observe` gets the size of the resumable prefix, or None while the server has sent nothing.
+/// `network` is the most bytes a server may be asked for, or None when offline. Needing more
+/// returns `Recheck` and keeps the resumable prefix.
+/// `observe` gets the size of that prefix, or None while the server has sent nothing new.
 /// Its error ends the download, also while the server is silent, and keeps that prefix for next time.
 pub(super) fn fetch_observed(
     spec: &Download<'_>,
     dir: &Path,
-    offline: bool,
+    network: Option<u64>,
     cached: Option<File>,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<File> {
@@ -216,6 +218,8 @@ pub(super) fn fetch_observed(
     if let Some(mut source) = cached {
         observe(None)?;
         fs::create_dir_all(dir)?;
+        let kept = fs::metadata(&partial).map_or(0, |m| m.len());
+        check_space(dir, spec.size.saturating_sub(kept))?;
         let mut out = resume(&partial, 0)?;
         while std::io::copy(&mut (&mut source).take(CHUNK), &mut out)? == CHUNK {
             check()?;
@@ -223,23 +227,23 @@ pub(super) fn fetch_observed(
         out.sync_all()?;
     }
     if verified(&partial, spec, &check)?.is_none() {
-        ensure!(
-            !offline,
-            "{} is missing or corrupted and offline mode is enabled.",
-            spec.name
-        );
-        download(spec, dir, observe)?;
+        let limit = network.with_context(|| {
+            format!(
+                "{} is missing or corrupted and offline mode is enabled.",
+                spec.name
+            )
+        })?;
+        download(spec, dir, limit, observe)?;
         ensure!(
             verified(&partial, spec, &check)?.is_some(),
-            "{} failed its size or SHA-256 check; it was not installed. Run again to retry.",
-            spec.name
+            VerificationFailed(spec.name.to_owned())
         );
     }
     check()?;
     fs::rename(&partial, &destination)?;
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
-    verified(&destination, spec, &check)?.context("Model changed during installation")
+    verified(&destination, spec, &check)?.with_context(|| VerificationFailed(spec.name.to_owned()))
 }
 
 /// Share the connection pool across sequential files as well as ranges within a file.
@@ -277,6 +281,21 @@ fn abandonable<T: Send + 'static>(
     }
 }
 
+#[derive(Debug)]
+pub struct VerificationFailed(String);
+
+impl std::fmt::Display for VerificationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} failed its size or SHA-256 check. Run again to retry.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for VerificationFailed {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoSpace(u64);
 
@@ -305,18 +324,32 @@ pub(super) fn check_space(dir: &Path, needed: u64) -> Result<()> {
     Ok(())
 }
 
+fn check_limit(spec: &Download<'_>, bytes: u64, limit: u64) -> Result<()> {
+    ensure!(
+        bytes <= limit,
+        super::install::Recheck {
+            digest: spec.sha256.to_owned(),
+            bytes,
+        }
+    );
+    Ok(())
+}
+
 /// Download or resume `spec` into its `.part` file.
 fn download(
     spec: &Download<'_>,
     dir: &Path,
+    limit: u64,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<()> {
     let partial = dir.join(format!("{}.part", spec.name));
     fs::create_dir_all(dir)?;
-    let offset = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
-    // A full-sized partial with an incorrect checksum cannot be resumed.
-    let offset = if offset < spec.size { offset } else { 0 };
-    check_space(dir, spec.size - offset)?;
+    let kept = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+    // A corrupt full partial takes disk space but contributes no reusable bytes.
+    let offset = if kept < spec.size { kept } else { 0 };
+    check_limit(spec, spec.size - offset, limit)?;
+    check_space(dir, spec.size.saturating_sub(kept))?;
+    observe(Some(offset))?;
     let client = download_client()?;
     status(&format!(
         "{} {}",
@@ -334,10 +367,11 @@ fn download(
             &partial,
             offset,
             (CHUNK, CONNECTIONS),
+            limit,
             observe,
         )
     } else {
-        download_stream(client, spec, &partial, offset, observe)
+        download_stream(client, spec, &partial, offset, limit, observe)
     }
 }
 
@@ -347,6 +381,7 @@ fn download_stream(
     spec: &Download<'_>,
     partial: &Path,
     offset: u64,
+    limit: u64,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<()> {
     status(&format!("Connecting to download server for {}", spec.name));
@@ -355,6 +390,8 @@ fn download_stream(
         move || stream::open(request, &name, size, offset..size),
         &|| observe(None),
     )?;
+    // An ignored range needs the whole file. Check before giving up the prefix.
+    check_limit(spec, spec.size - start, limit)?;
     status(&format!("Receiving {}", spec.name));
 
     let mut file = resume(partial, start)?;
@@ -384,6 +421,7 @@ fn download_ranges(
     partial: &Path,
     offset: u64,
     (chunk, connections): (u64, usize),
+    limit: u64,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<()> {
     let count = (spec.size - offset).div_ceil(chunk) as usize;
@@ -486,7 +524,7 @@ fn download_ranges(
     match chunks.failure {
         None => Ok(()),
         Some(_) if chunks.ignored_range && chunks.written == 0 => {
-            download_stream(client, spec, partial, offset, observe)
+            download_stream(client, spec, partial, offset, limit, observe)
         }
         Some(error) => Err(error.context(format!(
             "Download interrupted; run again to resume {}",
@@ -625,7 +663,8 @@ mod tests {
     }
 
     fn fetch(spec: &Download<'_>, dir: &Path, offline: bool) -> Result<File> {
-        fetch_observed(spec, dir, offline, None, &|_| Ok(()))
+        let network = (!offline).then_some(u64::MAX);
+        fetch_observed(spec, dir, network, None, &|_| Ok(()))
     }
 
     fn contents(mut file: File) -> Vec<u8> {
@@ -685,7 +724,7 @@ mod tests {
                 fetch_observed(
                     &spec,
                     target,
-                    true,
+                    None,
                     verified(&source.join("weights"), &spec, &|| Ok(()))?,
                     &|_| Ok(()),
                 )
@@ -756,7 +795,9 @@ mod tests {
         };
         let client = Client::builder().no_proxy().build()?;
         let partial = dir.0.join("weights.part");
-        download_ranges(&client, &spec, &partial, offset, (7, 3), &|_| Ok(()))?;
+        download_ranges(&client, &spec, &partial, offset, (7, 3), u64::MAX, &|_| {
+            Ok(())
+        })?;
         Ok(fs::read(partial)?)
     }
 
@@ -817,7 +858,7 @@ mod tests {
             sha256: &hash,
         };
         let client = Client::builder().no_proxy().build().unwrap();
-        let result = download_ranges(&client, &spec, &path, 0, (4, 2), &|n| {
+        let result = download_ranges(&client, &spec, &path, 0, (4, 2), 8, &|n| {
             ensure!(n.is_none_or(|n| n < 4), "Paused");
             Ok(())
         });
@@ -836,26 +877,28 @@ mod tests {
         let hash = sha256(&b"abcdef"[..]).unwrap();
         let partial = dir.0.join("weights.part");
         let (url, worker) = serve_sequence(&[FAILED, RECEIVED]);
-        download_ranges(
-            &client,
-            &spec(&url, &hash),
-            &partial,
-            0,
-            (6, 1),
-            &|_| Ok(()),
-        )
+        download_ranges(&client, &spec(&url, &hash), &partial, 0, (6, 1), 6, &|_| {
+            Ok(())
+        })
         .unwrap();
         assert_eq!(fs::read(&partial).unwrap(), b"abcdef");
         assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 2);
 
         for (answer, dropped) in [(FAILED, false), (DROPPED, true)] {
             let (url, worker) = serve_sequence(&[answer; 3]);
-            let error =
-                download_ranges(&client, &spec(&url, &hash), &partial, 0, (6, 1), &|kept| {
+            let error = download_ranges(
+                &client,
+                &spec(&url, &hash),
+                &partial,
+                0,
+                (6, 1),
+                6,
+                &|kept| {
                     assert!(kept.is_none() || dropped && kept == Some(0));
                     Ok(())
-                })
-                .unwrap_err();
+                },
+            )
+            .unwrap_err();
             assert_eq!(error.is::<std::io::Error>(), dropped);
             assert!(error.to_string().contains("run again to resume"));
             assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 3);
@@ -943,6 +986,84 @@ mod tests {
     }
 
     #[test]
+    fn an_approved_download_never_exceeds_its_amount_or_loses_its_prefix() {
+        const WHOLE: &str =
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef";
+        let dir = TestDir::new();
+        let partial = dir.0.join("weights.part");
+        let hash = sha256(&b"abcdef"[..]).unwrap();
+        let approved = |url: &str, bytes| {
+            fetch_observed(&spec(url, &hash), &dir.0, Some(bytes), None, &|_| Ok(()))
+        };
+        let refused = |url: &str, bytes| {
+            let error = approved(url, bytes).unwrap_err();
+            let reason = error.downcast_ref::<crate::models::install::Recheck>();
+            let reason = reason.expect("a new estimate");
+            assert_eq!(reason.digest, hash);
+            reason.bytes
+        };
+        // A shorter prefix or a corrupt full partial needs more before any request.
+        for (body, needed) in [(b"a".as_slice(), 5), (b"badbad".as_slice(), 6)] {
+            fs::write(&partial, body).unwrap();
+            assert_eq!(refused("http://127.0.0.1:1", 3), needed);
+            assert_eq!(fs::read(&partial).unwrap(), body);
+        }
+        // The server ignores the range. One approval of the whole file is enough.
+        fs::write(&partial, b"abc").unwrap();
+        let (url, worker) = serve_sequence(&[WHOLE; 2]);
+        assert_eq!(refused(&url, 3), 6);
+        assert_eq!(fs::read(&partial).unwrap(), b"abc");
+        assert_eq!(contents(approved(&url, 6).unwrap()), b"abcdef");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_waiter_resumes_after_other_consumers_cancel() -> Result<()> {
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
+        let dir = TestDir::new();
+        let hash = sha256(&b"abcdef"[..])?;
+        let (url, server) = serve_sequence(&[
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\ndef",
+        ]);
+        let spec = spec(&url, &hash);
+        let stop = || Err(crate::Cancelled.into());
+        let writer = preparation(&dir.0, &hash, &stop)?;
+        let error = fetch_observed(&spec, &dir.0, Some(6), None, &|received| {
+            if received == Some(0) {
+                // Withdrawing a waiter leaves this transfer running.
+                let waiter = preparation(&dir.0, &hash, &stop).unwrap_err();
+                assert!(waiter.is::<crate::Cancelled>());
+            }
+            ensure!(received != Some(3), crate::Cancelled);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.is::<crate::Cancelled>());
+
+        let (waiting, blocked) = mpsc::channel();
+        let file = thread::scope(|scope| {
+            let next = scope.spawn(|| {
+                let _lock = preparation(&dir.0, &hash, &|| {
+                    waiting.send(())?;
+                    Ok(())
+                })?;
+                fetch_observed(&spec, &dir.0, Some(3), None, &|_| Ok(()))
+            });
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(writer);
+            next.join().unwrap()
+        })?;
+        assert_eq!(contents(file), b"abcdef");
+        let requests = server.join().unwrap().to_lowercase();
+        assert_eq!(requests.matches("get /weights ").count(), 2);
+        assert!(requests.contains("range: bytes=3-"));
+        Ok(())
+    }
+
+    #[test]
     fn refuses_inconsistent_range_without_destroying_partial() {
         let dir = TestDir::new();
         fs::write(dir.0.join("weights.part"), b"abc").unwrap();
@@ -1012,7 +1133,11 @@ mod tests {
         let hash = sha256(&b"abcdef"[..]).unwrap();
         let (url, worker) =
             serve("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdeg");
-        assert!(fetch(&spec(&url, &hash), &dir.0, false).is_err());
+        assert!(
+            fetch(&spec(&url, &hash), &dir.0, false)
+                .unwrap_err()
+                .is::<VerificationFailed>()
+        );
         assert!(!dir.0.join("weights").exists());
         worker.join().unwrap();
     }
@@ -1062,7 +1187,7 @@ mod tests {
             Ok(())
         });
         let paused = Cell::new(false);
-        let error = fetch_observed(&spec(&url, &hash), &dir.0, false, None, &|received| {
+        let error = fetch_observed(&spec(&url, &hash), &dir.0, Some(6), None, &|received| {
             if received == Some(3) && paused.replace(true) {
                 return Err(crate::Cancelled.into());
             }

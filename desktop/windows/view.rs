@@ -51,7 +51,7 @@ pub fn name(setup: Setup) -> &'static str {
         Setup::Downloading { .. } => "Preparing",
         Setup::WaitingForMemory => "Waiting for memory",
         Setup::Paused => "Paused",
-        Setup::Ready => "Ready",
+        Setup::Ready | Setup::MissingFiles => "Ready",
     }
 }
 
@@ -69,9 +69,10 @@ pub fn line(setup: Setup) -> Option<String> {
 /// What the person can do about it, in the menu and in the window.
 pub fn action(setup: Setup) -> Option<(Action, &'static str)> {
     match setup {
+        Setup::MissingFiles => Some((Action::TryAgain, "Retry game download")),
         Setup::Paused => Some((Action::Resume, "Resume")),
-        Setup::Standby | Setup::Ready => None,
-        _ => Some((Action::Pause, "Pause")),
+        Setup::WaitingForMemory => Some((Action::Pause, "Pause")),
+        _ => None,
     }
 }
 
@@ -83,6 +84,7 @@ fn heading(setup: Setup) -> &'static str {
         Setup::WaitingForMemory => "Waiting for memory",
         Setup::Paused => "Paused",
         Setup::Ready => "BouBou is ready.",
+        Setup::MissingFiles => "Game files needed",
     }
 }
 
@@ -106,7 +108,7 @@ impl Action {
     /// Whether this choice leaves the setup paused, also if it is already. One that ended before
     /// the choice must not start paused the next time.
     pub fn pauses(self, setup: Option<Setup>) -> bool {
-        self == Self::Pause && setup.is_some_and(|setup| action(setup).is_some())
+        self == Self::Pause && matches!(setup, Some(Setup::WaitingForMemory | Setup::Paused))
     }
 }
 
@@ -159,10 +161,15 @@ impl Page {
                 }
                 Setup::Standby => {
                     page.bar = Bar::Hidden;
-                    page.detail = "Open an app that uses BouBou. The download starts then.".into();
+                    page.detail =
+                        "Open an app that uses BouBou. Approve its download from the tray.".into();
                 }
                 Setup::WaitingForMemory => {
                     page.detail = "BouBou will continue when another session finishes.".into()
+                }
+                Setup::MissingFiles => {
+                    page.bar = Bar::Hidden;
+                    page.detail = "The game needs files to connect.".into();
                 }
                 Setup::Paused => {
                     page.bar = Bar::Hidden;

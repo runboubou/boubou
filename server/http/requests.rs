@@ -1,6 +1,7 @@
 //! Credentials end at the gateway. Only resolved choices and operation inputs reach Runtime.
 mod discovery;
 mod native;
+mod prepare;
 mod realtime;
 mod speech;
 use super::*;
@@ -60,6 +61,13 @@ impl Request<'_, '_> {
         (!self.desk.closing()).then_some(Working(&self.desk.working))
     }
 
+    /// Counts a preparation, or refuses one more than the limit.
+    fn reserve(&self) -> Option<Working<'_>> {
+        let before = self.desk.preparing.fetch_add(1, Ordering::SeqCst);
+        let slot = Working(&self.desk.preparing);
+        (before < MAX_PREPARATIONS).then_some(slot)
+    }
+
     fn send(&self, stream: &mut impl Write, status: &str, body: Value) -> Result<()> {
         respond(
             stream,
@@ -116,24 +124,32 @@ impl Request<'_, '_> {
         }
         let source = match route {
             Route::Capabilities => {
-                return self.send(
-                    &mut client,
-                    "200 OK",
-                    discovery::capabilities(self.desk.apis),
-                );
+                return self.send(&mut client, "200 OK", discovery::capabilities(self.desk));
             }
             Route::Models => {
                 return self.send(&mut client, "200 OK", discovery::models(self.desk));
             }
             Route::Voices => return self.voices(&mut client, query),
             Route::Realtime => Source::Realtime,
+            Route::Prepare => Source::Preparation,
             Route::Transcriptions | Route::Detections | Route::Speech => Source::Http,
+        };
+        let slot = if source == Source::Preparation {
+            let Some(slot) = self.reserve() else {
+                Refusal::Busy.send(&mut client, self.cors, false)?;
+                let _ = discard_upload(self.socket, LEAVING);
+                return Ok(());
+            };
+            Some(slot)
+        } else {
+            None
         };
         // Admit work before accepting its body or upgrade, so maintenance cannot begin under it.
         let activity = &self.desk.runtime.activity;
         let Some(operation) = activity.admit(source, app_name(query)) else {
+            drop(slot);
             Refusal::ShuttingDown.send(&mut client, self.cors, false)?;
-            if source == Source::Http {
+            if source != Source::Realtime {
                 let _ = finish_refused_upload(self.socket);
             }
             return Ok(());
@@ -152,11 +168,14 @@ impl Request<'_, '_> {
             Ok(body) => body,
             Err(refusal) => {
                 refusal.send(&mut client, self.cors, false)?;
-                drop(operation);
+                drop((operation, slot));
                 let _ = finish_refused_upload(self.socket);
                 return Ok(());
             }
         };
+        if source == Source::Preparation {
+            return self.prepare(client, &body, &operation);
+        }
         operation.run(|| self.standalone(client, path, kind, &body))
     }
 

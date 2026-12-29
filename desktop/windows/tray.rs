@@ -9,13 +9,14 @@ use super::{
     view::{self, ATTENTION, Action as SetupAction},
     voice, window,
 };
+use crate::activity::Row;
 use boubou_game_link::{
     reports_folder,
     windows::{
         Action, Approvals, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff, shorten,
     },
 };
-use boubou_runtime::activity::{Activity, Busy};
+use boubou_runtime::activity::{Activity, Busy, Command, Control};
 use std::{
     ffi::OsStr,
     io, mem,
@@ -46,13 +47,13 @@ use windows_sys::Win32::{
             AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW,
             DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
             GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-            GetWindowThreadProcessId, HICON, HMENU, IDI_APPLICATION, IsDialogMessageW, LoadIconW,
-            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_DISABLED, MF_GRAYED,
-            MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-            RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL,
-            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
-            TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-            WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
+            GetWindowThreadProcessId, HICON, HMENU, IDI_APPLICATION, IDNO, IDYES, IsDialogMessageW,
+            LoadIconW, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO,
+            MESSAGEBOX_STYLE, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+            MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+            SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+            TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
+            WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -73,6 +74,8 @@ const RESUME: usize = 9;
 const SHOW: usize = 10;
 const OPEN_REPORTS: usize = 11;
 const LICENSES: usize = 12;
+/// Each row of the activity has two choices from here on: its own, then **Cancel Download…**.
+const CONTROLS: usize = 100;
 /// The longest app name beside **Show status**. The window shows all of it.
 const LONGEST: usize = 24;
 /// Enter or Space on the focused icon.
@@ -130,6 +133,7 @@ pub(super) fn show(status: Status) {
         Status::Download(done, total) => Setup::Downloading { done, total },
         Status::WaitingForMemory => Setup::WaitingForMemory,
         Status::Paused => Setup::Paused,
+        Status::MissingFiles => Setup::MissingFiles,
         Status::Ready | Status::Loading | Status::Connected(_) | Status::Removed => Setup::Ready,
     };
     // A new epoch may prepare different models after an earlier request failed.
@@ -343,7 +347,7 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
 /// texts, then Quit. A connected app in the shared folder that asks for voice has a switch too.
 /// While the setup is unfinished, the window is called after it.
 /// While games get no answer, `trouble` hides `state` and `voice_off`, but never `activity`.
-/// `setup` shows without `trouble` and `state`.
+/// `setup` shows without `trouble` and `state`. A download in `activity` can be controlled there.
 unsafe fn fill(
     menu: HMENU,
     trouble: Option<Trouble>,
@@ -351,7 +355,7 @@ unsafe fn fill(
     state: Option<&State>,
     voice_off: Option<VoiceOff>,
     startup: Startup,
-    activity: &[String],
+    activity: &[Row],
 ) {
     // SAFETY: each text is NUL-terminated, and Windows copies it.
     unsafe {
@@ -382,10 +386,10 @@ unsafe fn fill(
                     say(&[&line]);
                 }
                 if let Some((action, label)) = view::action(setup) {
-                    let id = if action == SetupAction::Pause {
-                        PAUSE
-                    } else {
-                        RESUME
+                    let id = match action {
+                        SetupAction::Pause => PAUSE,
+                        SetupAction::Resume => RESUME,
+                        SetupAction::TryAgain => TRY_AGAIN,
                     };
                     AppendMenuW(menu, MF_STRING, id, wide(label).as_ptr());
                 }
@@ -401,9 +405,23 @@ unsafe fn fill(
                 }
             }
         }
-        for line in activity {
+        for (index, row) in activity.iter().enumerate() {
             // A single & would underline the next character of an app's name.
-            say(&[&line.replace('&', "&&")]);
+            let text = row.text.replace('&', "&&");
+            let Some(control) = row.control else {
+                say(&[&text]);
+                continue;
+            };
+            let verb = match control.action {
+                Command::Approve => "Approve…",
+                Command::Pause => "Pause",
+                Command::Resume => "Resume",
+                Command::Cancel => "Cancel…",
+            };
+            let id = CONTROLS + 2 * index;
+            let label = wide(&format!("{text}\t{verb}"));
+            AppendMenuW(menu, MF_STRING, id, label.as_ptr());
+            AppendMenuW(menu, MF_STRING, id + 1, wide("Cancel Download…").as_ptr());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         let show = match (trouble, state) {
@@ -449,9 +467,13 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         }
         let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
         let snapshot = activity().snapshot();
+        // A choice acts on the row shown here, whatever changed while the menu was open.
+        let downloads = crate::activity::rows(&snapshot);
         let mut setup = *SETUP.lock().unwrap_or_else(PoisonError::into_inner);
-        if setup == Some(Setup::Standby)
-            && snapshot.listener == boubou_runtime::activity::Listener::Listening
+        if matches!(
+            setup,
+            Some(Setup::Standby | Setup::Checking | Setup::Downloading { .. })
+        ) && snapshot.listener == boubou_runtime::activity::Listener::Listening
         {
             setup = Some(Setup::Ready);
         }
@@ -471,7 +493,7 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             state.as_ref(),
             voice_off,
             startup,
-            &crate::activity::rows(&snapshot),
+            &downloads,
         );
         // A notification-area menu must belong to the foreground window to close when the
         // person clicks elsewhere.
@@ -508,11 +530,59 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
             LICENSES => open_licenses(window),
             // The dialog comes to the front, and gives the focus back when it closes.
             VOICE if change_voice(window, state, from, previous) => {}
+            // As with a message, the question comes to the front.
+            _ if control(&downloads, chosen) => {}
             // A click elsewhere already moved the foreground where the person wanted it. After
             // Escape, Try again or a switch, BouBou still has it.
             _ if GetForegroundWindow() != window => {}
             _ => give_focus_back(window, from, previous),
         }
+    }
+}
+
+/// Applies the choice of a download, or asks first. `false` if no question opens. Runtime ignores a
+/// choice that came too late.
+fn control(rows: &[Row], chosen: usize) -> bool {
+    let Some((row, Control { token, action })) = target(rows, chosen) else {
+        return false;
+    };
+    let question = match action {
+        Command::Approve => "Download the missing files?",
+        Command::Cancel => "Cancel this download?",
+        Command::Pause | Command::Resume => {
+            activity().control(token, action);
+            return false;
+        }
+    };
+    let text = format!("{}\n\n{question}", row.text);
+    // On a thread of its own, so the menu and Quit still work.
+    thread::Builder::new()
+        .name("download".into())
+        .spawn(move || {
+            if let Some(action) = answered(action, message(&text, MB_YESNO | MB_ICONQUESTION)) {
+                activity().control(token, action);
+            }
+        })
+        .is_ok()
+}
+
+/// The row that a choice in the menu belongs to, and what it asks for.
+fn target(rows: &[Row], chosen: usize) -> Option<(&Row, Control)> {
+    let choice = chosen.checked_sub(CONTROLS)?;
+    let row = rows.get(choice / 2)?;
+    let mut control = row.control?;
+    if choice % 2 == 1 {
+        control.action = Command::Cancel;
+    }
+    Some((row, control))
+}
+
+/// What the answer to a question about `action` does. Declining a download ends its request.
+fn answered(action: Command, answer: i32) -> Option<Command> {
+    match (action, answer) {
+        (_, IDYES) => Some(action),
+        (Command::Approve, IDNO) => Some(Command::Cancel),
+        _ => None,
     }
 }
 
@@ -603,13 +673,15 @@ const NOT_SHOWN: &str = "Windows could not show the folder.";
 fn warn(text: String) {
     let _ = thread::Builder::new()
         .name("message".into())
-        .spawn(move || {
-            let text = wide(&text);
-            let title = wide("BouBou");
-            let style = MB_OK | MB_ICONWARNING | MB_SETFOREGROUND;
-            // SAFETY: both texts are NUL-terminated and outlive the call.
-            unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) };
-        });
+        .spawn(move || message(&text, MB_OK | MB_ICONWARNING));
+}
+
+/// Shows a message in front and waits for the answer.
+fn message(text: &str, style: MESSAGEBOX_STYLE) -> i32 {
+    let (text, title) = (wide(text), wide("BouBou"));
+    let style = style | MB_SETFOREGROUND;
+    // SAFETY: both texts are NUL-terminated and outlive the call.
+    unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) }
 }
 
 /// Opens this page of Windows Settings. `false` if Windows could not.
@@ -735,7 +807,7 @@ mod tests {
         setup: Option<Setup>,
         state: Option<&State>,
         voice_off: Option<VoiceOff>,
-        activity: &[String],
+        activity: &[Row],
     ) -> Vec<(String, usize)> {
         // SAFETY: the menu is created, read and destroyed here, and the buffer has that length.
         unsafe {
@@ -847,13 +919,65 @@ mod tests {
 
     #[test]
     fn a_game_trouble_never_hides_the_activity_of_other_apps() {
-        let activity = ["Read & Write\tActive".to_owned()];
+        let activity = [Row {
+            text: "Read & Write\tActive".into(),
+            control: None,
+        }];
         // Below the name, and with a trouble also below its cause, advice and Try again.
         for (trouble, at) in [(None, 1), (Some(Trouble::Failed), 4)] {
             let mut expected = rows(trouble, None, None);
             expected.insert(at, row("Read && Write\tActive", 0));
             assert_eq!(rows_of(trouble, None, None, None, &activity), expected);
         }
+    }
+
+    #[test]
+    fn a_choice_controls_only_the_download_of_its_row() {
+        let download = |token, action| Row {
+            text: "Read & Write".into(),
+            control: Some(Control { token, action }),
+        };
+        let idle = Row {
+            text: "Read & Write".into(),
+            control: None,
+        };
+        // The same name everywhere: only the token tells the requests apart.
+        let activity = [
+            download(31, Command::Approve),
+            idle,
+            download(12, Command::Pause),
+            download(23, Command::Resume),
+        ];
+        let shown = rows_of(None, None, None, None, &activity);
+        let mut chosen = Vec::new();
+        for (text, id) in &shown[1..8] {
+            let control = target(&activity, *id).map(|(_, control)| control);
+            chosen.push((text.as_str(), control));
+        }
+        let to = |token, action| Some(Control { token, action });
+        assert_eq!(
+            chosen,
+            [
+                ("Read && Write\tApprove…", to(31, Command::Approve)),
+                ("Cancel Download…", to(31, Command::Cancel)),
+                ("Read && Write", None),
+                ("Read && Write\tPause", to(12, Command::Pause)),
+                ("Cancel Download…", to(12, Command::Cancel)),
+                ("Read && Write\tResume", to(23, Command::Resume)),
+                ("Cancel Download…", to(23, Command::Cancel)),
+            ]
+        );
+        for id in [0, QUIT, LICENSES, CONTROLS + 2, CONTROLS + 8] {
+            assert!(target(&activity, id).is_none(), "{id}");
+        }
+
+        let (approve, cancel) = (Command::Approve, Command::Cancel);
+        assert_eq!(answered(approve, IDYES), Some(approve));
+        assert_eq!(answered(approve, IDNO), Some(cancel));
+        assert_eq!(answered(cancel, IDYES), Some(cancel));
+        assert_eq!(answered(cancel, IDNO), None);
+        // Windows could not ask.
+        assert_eq!(answered(approve, 0), None);
     }
 
     #[test]
@@ -955,17 +1079,20 @@ mod tests {
         let total = 4_300_000_000;
         let done = 1_200_000_000;
         for (setup, said) in [
-            (
-                Setup::Checking,
-                vec![row("BouBou\tChecking", 0), row("Pause", PAUSE)],
-            ),
+            (Setup::Checking, vec![row("BouBou\tChecking", 0)]),
             (Setup::Standby, vec![row("BouBou\tStandby", 0)]),
+            (
+                Setup::MissingFiles,
+                vec![
+                    row("BouBou\tReady", 0),
+                    row("Retry game download", TRY_AGAIN),
+                ],
+            ),
             (
                 Setup::Downloading { done, total },
                 vec![
                     row("BouBou\tPreparing", 0),
                     row("Downloading: 1.2 of 4.3 GB", 0),
-                    row("Pause", PAUSE),
                 ],
             ),
             (
