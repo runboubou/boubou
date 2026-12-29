@@ -351,7 +351,7 @@ fn executable(model: Model) -> Result<PathBuf> {
     let exe = exe.canonicalize()?;
     let exe = exe.with_file_name(&name);
     #[cfg(windows)]
-    super::windows::local(&exe)?;
+    crate::platform::files::local(&exe)?;
     let meta = exe
         .symlink_metadata()
         .with_context(|| format!("Missing {name} worker"))?;

@@ -11,9 +11,7 @@ use super::{
 };
 use boubou_game_link::{
     reports_folder,
-    windows::{
-        Action, Approvals, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff, shorten,
-    },
+    windows::{Action, Approvals, Setup, State, Status, Switch, Trouble, VoiceOff},
 };
 use boubou_runtime::activity::{Activity, Busy};
 use std::{
@@ -391,11 +389,11 @@ unsafe fn fill(
                 }
             }
             if let Some(State::Connected(_, _, false)) = state {
-                say(&SILENT);
+                say(&view::SILENT);
             }
             if let Some(voice_off) = voice_off {
-                say(&[voice_off.cause(), voice_off.advice()]);
-                if voice_off.opens_settings() {
+                say(&view::voice_guidance(voice_off));
+                if view::opens_settings(voice_off) {
                     let open = wide("Open Microphone settings");
                     AppendMenuW(menu, MF_STRING, MICROPHONE_SETTINGS, open.as_ptr());
                 }
@@ -409,7 +407,7 @@ unsafe fn fill(
         let show = match (trouble, state) {
             _ if is_unfinished(setup) => "Show setup".into(),
             (None, Some(State::Connected(Some(app), ..))) if activity.is_empty() => {
-                format!("Show status\t{}", shorten(app, LONGEST))
+                format!("Show status\t{}", view::shorten(app, LONGEST))
             }
             _ => "Show status".into(),
         };
@@ -428,7 +426,7 @@ unsafe fn fill(
         if let (None, Some(State::Connected(_, Some(voice), _))) = (trouble, state) {
             let checked = if voice.on { MF_CHECKED } else { 0 };
             let grayed = if voice.fixed { MF_GRAYED } else { 0 };
-            let label = wide(&voice.label());
+            let label = wide(&view::switch_label(voice));
             AppendMenuW(menu, MF_STRING | checked | grayed, VOICE, label.as_ptr());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -881,7 +879,9 @@ mod tests {
             VoiceOff::Stopped,
             VoiceOff::Failed,
         ] {
-            let mut said = vec![row(voice_off.cause(), 0), row(voice_off.advice(), 0)];
+            let mut said = view::voice_guidance(voice_off)
+                .map(|line| row(line, 0))
+                .to_vec();
             if voice_off == VoiceOff::Denied {
                 said.push(row("Open Microphone settings", MICROPHONE_SETTINGS));
             }
@@ -903,10 +903,7 @@ mod tests {
     fn the_menu_says_how_far_a_game_is_unless_games_get_no_answer_at_all() {
         let trouble = Some(Trouble::Model);
         let voice_off = Some(VoiceOff::Missing);
-        let voice = [
-            row(VoiceOff::Missing.cause(), 0),
-            row(VoiceOff::Missing.advice(), 0),
-        ];
+        let voice = view::voice_guidance(VoiceOff::Missing).map(|line| row(line, 0));
         let connected = |app: Option<&str>| State::Connected(app.map(Into::into), None, true);
         let (full, long) = ("x".repeat(24), "x".repeat(64));
         let short = format!("Show status\t{}…", "x".repeat(23));
@@ -929,7 +926,7 @@ mod tests {
             (
                 State::Connected(None, None, false),
                 "Ready",
-                vec![row(SILENT[0], 0), row(SILENT[1], 0)],
+                view::SILENT.map(|line| row(line, 0)).to_vec(),
                 "Show status",
             ),
         ] {
@@ -1019,7 +1016,10 @@ mod tests {
             let mut expected = rows(None, Some(&State::Connected(name, None, true)), None);
             let at = expected.len() - 5;
             assert_eq!(expected[at - 1].1, START_WITH_WINDOWS);
-            expected.insert(at, row(&switch.label(), if fixed { 0 } else { VOICE }));
+            expected.insert(
+                at,
+                row(&view::switch_label(&switch), if fixed { 0 } else { VOICE }),
+            );
             assert_eq!(said, expected);
             // SAFETY: the menu is created, read and destroyed here.
             unsafe {

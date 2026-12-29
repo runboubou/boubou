@@ -1,10 +1,11 @@
 //! A private duplex pipe and a kill-on-close job per Windows worker.
+mod guard;
 use crate::{
-    models::windows::{local, worker::Guard},
-    platform,
+    platform::{self, files::local},
     workers::budget::IDENTITY,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub(super) use guard::Guard;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},

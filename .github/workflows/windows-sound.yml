@@ -82,9 +82,9 @@ jobs:
         timeout-minutes: 5
         run: |
           $cases = @(
-            'host::turn::tests::a_real_output_is_silent_after_a_press'
-            'host::playback::loopback::a_real_output_is_silent_after_a_stop_and_plays_the_next_reply'
-            'host::playback::loopback::a_real_output_that_goes_away_is_reported_and_opens_again'
+            'windows::turn::tests::a_real_output_is_silent_after_a_press'
+            'windows::playback::loopback::a_real_output_is_silent_after_a_stop_and_plays_the_next_reply'
+            'windows::playback::loopback::a_real_output_that_goes_away_is_reported_and_opens_again'
           )
           foreach ($case in $cases) {
             cargo test --locked --target x86_64-pc-windows-msvc -p boubou-game-link --lib -- --ignored --nocapture --exact $case |

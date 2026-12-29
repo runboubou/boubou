@@ -9,6 +9,7 @@ on:
       - 'runtime/**'
       - 'server/**'
       - 'desktop/**'
+      - 'assets/boubou.ico'
       - 'game-link/**'
       - 'cli/**'
       - 'packaging/build-macos.py'

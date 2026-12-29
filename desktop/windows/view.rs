@@ -3,11 +3,71 @@
 use boubou_game_link::windows as status;
 // Use the same data types in portable tests without linking the Windows host.
 #[cfg(not(windows))]
-#[path = "../../game-link/host/console/desktop_status.rs"]
+#[path = "../../game-link/windows/console/desktop_status.rs"]
 mod status;
-use status::{Setup, State, Trouble};
+use status::{Setup, State, Switch, Trouble, VoiceOff};
 
 pub const ATTENTION: &str = "Needs attention";
+
+/// Why replies do not sound, and what to do about it. BouBou keeps looking for an output.
+pub const SILENT: [&str; 2] = [
+    "BouBou cannot open a sound output.",
+    "Check your speakers or headset. Typing goes on.",
+];
+
+/// BouBou retries microphones, but only a new game session restarts the talk key.
+pub fn voice_guidance(why: VoiceOff) -> [&'static str; 2] {
+    match why {
+        VoiceOff::Denied => [
+            "Windows may be blocking the microphone.",
+            "Allow it in Windows settings, then restart the game.",
+        ],
+        VoiceOff::Missing => [
+            "BouBou found no microphone.",
+            "Connect one, then hold the key again.",
+        ],
+        VoiceOff::Format => [
+            "BouBou cannot use this microphone's format.",
+            "Set it to 48000 Hz in Sound settings, then try again.",
+        ],
+        VoiceOff::Unopened => [
+            "The microphone did not open.",
+            "Close other apps that use it, then hold the key again.",
+        ],
+        VoiceOff::Stopped => [
+            "The microphone stopped or changed.",
+            "Hold the key again to speak.",
+        ],
+        VoiceOff::Failed => [
+            "Voice is not working.",
+            "Restart the game. If that fails, restart BouBou.",
+        ],
+    }
+}
+
+pub fn opens_settings(why: VoiceOff) -> bool {
+    why == VoiceOff::Denied
+}
+
+/// The longest app ID that the switch shows in full, about as long as the menu's other lines.
+const LONGEST: usize = 48;
+
+/// The row in the menu. The dots say that a dialog follows.
+pub fn switch_label(switch: &Switch) -> String {
+    let app_id = shorten(&switch.app_id, LONGEST);
+    if switch.on {
+        return format!("Voice in {app_id}");
+    }
+    format!("Voice in {}…", app_id.trim_end_matches('…'))
+}
+
+/// At most this many characters of a name.
+pub fn shorten(name: &str, longest: usize) -> String {
+    if name.chars().count() <= longest {
+        return name.into();
+    }
+    name.chars().take(longest - 1).chain(['…']).collect()
+}
 
 pub fn guidance(trouble: Trouble) -> (&'static str, &'static str) {
     match trouble {
