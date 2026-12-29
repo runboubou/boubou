@@ -110,6 +110,16 @@ fn never_truncate_a_linked_file_when_reusing_a_record() -> Result<()> {
 }
 
 #[test]
+fn session_eligibility_includes_only_the_cold_launch_allowance() {
+    let models =
+        Selection::resolve([("stt", "whisper-large-v3-turbo"), ("tts", "omnivoice:0.6b")]).unwrap();
+    assert_eq!(models.required_memory(), 14 << 30);
+    let minimum = if cfg!(windows) { 16 } else { 14 } << 30;
+    assert!(models.check_host_memory(Some(minimum - 1)).is_err());
+    assert!(models.check_host_memory(Some(minimum)).is_ok());
+}
+
+#[test]
 fn windows_leaves_room_for_the_foreground_without_recharging_a_warm_session() {
     assert_eq!(windows_reserve(1, 0, None), 2 << 30);
     assert_eq!(windows_reserve(1, 1, None), 4 << 30);

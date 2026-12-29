@@ -434,10 +434,6 @@ impl Model {
         self.peak_for(0)
     }
 
-    pub(crate) fn host_peak(self, context: u32) -> u64 {
-        crate::workers::budget::host_bytes(self.peak_for(context), self.uses_vram())
-    }
-
     pub(crate) fn peak_for(self, context: u32) -> u64 {
         match self {
             Self::Speech(b) => b.peak,
@@ -590,41 +586,6 @@ impl Selection {
 
     pub fn context_tokens(self) -> u32 {
         self.budget.total
-    }
-
-    pub fn required_memory(self) -> u64 {
-        self.models()
-            .map(|model| model.host_peak(self.context_tokens()))
-            .sum()
-    }
-
-    /// A selection that exceeds physical RAM cannot recover by waiting
-    /// for other sessions. Transient headroom is checked at admission.
-    pub fn check_capacity(self) -> Result<(), String> {
-        let bytes = self.required_memory();
-        if crate::platform::memory().is_none_or(|total| bytes > total) {
-            let gib = bytes.div_ceil(1 << 30);
-            return Err(format!(
-                "The selected models and context need at least {gib} GiB of memory."
-            ));
-        }
-        #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
-        if let Some(llm) = self.llm.filter(|model| model.cuda) {
-            let card = crate::platform::device().ok();
-            #[cfg(target_os = "linux")]
-            let card = card.flatten();
-            let needed = llm.peak_for(self.context_tokens());
-            let (total, _) = card
-                .and_then(|gpu| gpu.memory().ok())
-                .ok_or("Cannot measure video memory.")?;
-            if total < needed {
-                let gib = needed.div_ceil(1 << 30);
-                return Err(format!(
-                    "The selected model and context need at least {gib} GiB of video memory."
-                ));
-            }
-        }
-        Ok(())
     }
 
     pub fn fields(self) -> Value {
