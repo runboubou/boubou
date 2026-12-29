@@ -264,24 +264,24 @@ mod tests {
         if test_support::responding_to_speech()? || test_support::passed_alone() {
             return Ok(());
         }
-        let model = Model::Speech(&crate::models::catalog::POCKET);
+        let model = Model::Speech(crate::models::catalog::POCKET);
         let mut command = Server::command(std::env::current_exe()?);
         command
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("BOUBOU_TEST_READER", "1");
-        let record = budget::reserve_all(&mut [(&mut command, Peak::new(model, 40))], &|| Ok(()))?
+        let record = budget::reserve_all(&mut [(&mut command, Peak::new(&model, 40))], &|| Ok(()))?
             .pop()
             .unwrap();
         let reader = record.try_clone()?;
         let pool = Pool::new(1);
-        pool.acquire(model, 1, || {
+        pool.acquire(&model, 1, || {
             let worker = Server::native(command, record)?;
             ready_reader(&worker, &|| Ok(()))?;
             Ok(worker)
         })?
         .release();
-        let lease = pool.acquire(model, 1, || panic!("lost the warm worker"))?;
-        let old = budget::grow(lease.worker().reservation(), model, 80, &|| Ok(()))?;
+        let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
+        let old = budget::grow(lease.worker().reservation(), &model, 80, &|| Ok(()))?;
         let start = Job::start(
             lease,
             b"clean",
@@ -297,8 +297,8 @@ mod tests {
             (40, true, 80),
             (40, false, 40),
         ] {
-            let lease = pool.acquire(model, 1, || panic!("lost the warm worker"))?;
-            let old = budget::grow(lease.worker().reservation(), model, size, &|| Ok(()))?;
+            let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
+            let old = budget::grow(lease.worker().reservation(), &model, size, &|| Ok(()))?;
             let input: &[u8] = if cancelled { b"cooperate" } else { b"clean" };
             let mut job = Job::start(lease, input, &|| Ok(()), Some((old, size)))?;
             let mut frame = [0; 2];
@@ -308,7 +308,7 @@ mod tests {
                 assert_eq!(job.next(&mut frame, false, &|| Ok(()))?, Some(2));
                 assert_eq!(job.next(&mut frame, true, &|| Ok(()))?, None);
             }
-            assert!(pool.loaded(model), "{size} {cancelled}");
+            assert!(pool.loaded(&model), "{size} {cancelled}");
             assert_eq!(budget::read_peak(&reader)?, charged);
         }
         Ok(())

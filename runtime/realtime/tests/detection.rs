@@ -53,7 +53,7 @@ fn check(d: &Driver, expected: &str) -> (Job, Vec<u8>) {
     let (job, Work::Detect(binding, input)) = d.job() else {
         panic!("expected detector")
     };
-    assert_eq!(binding.model, expected);
+    assert_eq!(binding.id(), expected);
     (job, input)
 }
 

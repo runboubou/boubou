@@ -18,20 +18,93 @@ pub use selection::{Selection, SelectionError};
 pub(crate) use speech::QWEN_BASE;
 use speech::REFERENCES;
 pub use speech::{reference, speech};
+use std::sync::Arc;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) use voices::POCKET;
+pub(crate) const POCKET: Bound<Speech> = Bound::builtin(&voices::POCKET);
+pub(super) use voices::PHONON_31M_EN;
 use voices::{SPEECH, VOICES};
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Asset {
-    pub path: &'static str,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Asset<T = &'static str> {
+    pub path: T,
     pub size: u64,
-    pub sha256: &'static str,
+    pub sha256: T,
+}
+
+impl Asset<String> {
+    fn borrowed(&self) -> Asset<&str> {
+        Asset {
+            path: &self.path,
+            size: self.size,
+            sha256: &self.sha256,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct Speaker {
+    pub label: String,
+    pub worker_voice: String,
+    pub asset: Asset<String>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct Pin {
+    pub id: String,
+    pub encoded: String,
+    pub variant: String,
+    pub files: Vec<Asset<String>>,
+    pub speakers: Vec<Speaker>,
+}
+
+impl std::fmt::Debug for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.id)
+    }
+}
+
+/// A reader profile and the exact export selected by the caller. Cloning
+/// keeps the files alive without sharing mutable speaker selection.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct Bound<T: 'static> {
+    profile: &'static T,
+    pin: Option<Arc<Pin>>,
+    speaker: usize,
+}
+
+impl<T> Clone for Bound<T> {
+    fn clone(&self) -> Self {
+        Self {
+            pin: self.pin.clone(),
+            ..*self
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Bound<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.profile
+    }
+}
+
+impl<T> Bound<T> {
+    pub(crate) const fn builtin(profile: &'static T) -> Self {
+        Self {
+            profile,
+            pin: None,
+            speaker: 0,
+        }
+    }
+
+    pub(crate) fn pin(&self) -> Option<&Pin> {
+        self.pin.as_deref()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Recognizer {
-    pub model: &'static str,
+    model: &'static str,
     pub backend: &'static str,
     files: &'static [Asset],
     peak: u64,
@@ -46,7 +119,7 @@ pub(crate) enum Decoder {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct LanguageModel {
-    pub model: &'static str,
+    model: &'static str,
     pub backend: &'static str,
     pub context_tokens: u32,
     pub(crate) billions: u32,
@@ -58,12 +131,12 @@ pub struct LanguageModel {
 }
 
 /// The hardware order is fixed by this build. Capabilities and cache state
-/// never participate in selection. A resolved binding also keys the pool.
+/// never participate in selection.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Speech {
-    pub model: &'static str,
+    model: &'static str,
     pub backend: &'static str,
-    pub voice: &'static str,
+    voice: &'static str,
     pub(crate) reader: Synth,
     languages: &'static [&'static str],
     files: &'static [Asset],
@@ -120,12 +193,12 @@ fn resolve<'a, T>(
         .ok_or(Unsupported::Backend)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Model {
-    Speech(&'static Speech),
-    Recognition(&'static Recognizer),
-    Detector(&'static Detector),
-    Generation(&'static LanguageModel),
+    Speech(Bound<Speech>),
+    Recognition(Bound<Recognizer>),
+    Detector(Bound<Detector>),
+    Generation(Bound<LanguageModel>),
     Reference(&'static Reference),
 }
 
@@ -136,17 +209,17 @@ impl std::fmt::Display for Model {
 }
 
 impl Model {
-    pub fn id(self) -> &'static str {
+    pub fn id(&self) -> &str {
         match self {
-            Self::Speech(binding) => binding.model,
-            Self::Recognition(b) => b.model,
-            Self::Detector(b) => b.model,
-            Self::Generation(b) => b.model,
+            Self::Speech(b) => b.id(),
+            Self::Recognition(b) => b.id(),
+            Self::Detector(b) => b.id(),
+            Self::Generation(b) => b.id(),
             Self::Reference(b) => b.model,
         }
     }
 
-    pub fn backend(self) -> &'static str {
+    pub fn backend(&self) -> &'static str {
         match self {
             Self::Speech(b) => b.backend,
             Self::Recognition(b) => b.backend,
@@ -156,12 +229,26 @@ impl Model {
         }
     }
 
-    pub fn operation(self) -> &'static str {
+    pub fn operation(&self) -> &'static str {
         match self {
             Self::Speech(_) | Self::Reference(_) => "speech",
             Self::Recognition(_) => "transcription",
             Self::Detector(_) => "detection",
             Self::Generation(_) => "generation",
+        }
+    }
+
+    pub(crate) fn resolve(
+        operation: &str,
+        id: &str,
+        backend: Option<&str>,
+    ) -> Result<Self, Unsupported> {
+        match operation {
+            "transcription" => recognition(id, backend).map(Self::Recognition),
+            "generation" => generation(id, backend).map(Self::Generation),
+            "speech" => speech(id, backend).map(Self::Speech),
+            "detection" => detection(id, backend).map(Self::Detector),
+            _ => Err(Unsupported::Model),
         }
     }
 
@@ -171,10 +258,14 @@ impl Model {
     fn bindings(llms: &'static [LanguageModel]) -> impl Iterator<Item = Self> {
         SPEECH
             .iter()
-            .map(Self::Speech)
-            .chain(RECOGNIZERS.iter().map(Self::Recognition))
-            .chain(llms.iter().map(Self::Generation))
-            .chain(DETECTORS.iter().map(Self::Detector))
+            .map(|b| Self::Speech(Bound::builtin(b)))
+            .chain(
+                RECOGNIZERS
+                    .iter()
+                    .map(|b| Self::Recognition(Bound::builtin(b))),
+            )
+            .chain(llms.iter().map(|b| Self::Generation(Bound::builtin(b))))
+            .chain(DETECTORS.iter().map(|b| Self::Detector(Bound::builtin(b))))
             .chain(REFERENCES.iter().map(Self::Reference))
     }
 
@@ -184,29 +275,70 @@ impl Model {
 
     // Cache ownership survives a missing device or driver.
     pub(crate) fn catalogued() -> impl Iterator<Item = Self> {
-        Self::bindings(GENERATORS).chain(VOICES.iter().map(Self::Speech))
+        Self::bindings(GENERATORS).chain(VOICES.iter().map(|b| Self::Speech(Bound::builtin(b))))
     }
 
-    pub(crate) fn uses_vram(self) -> bool {
+    pub(crate) fn uses_vram(&self) -> bool {
         matches!(self, Self::Generation(b) if b.cuda)
     }
 
-    pub(crate) fn assets(self) -> Vec<&'static Asset> {
+    /// Called after validating a pin against its reader profile.
+    pub(crate) fn pinned(mut self, pin: Pin) -> Self {
+        let target = match &mut self {
+            Self::Speech(b) => &mut b.pin,
+            Self::Recognition(b) => &mut b.pin,
+            Self::Generation(b) => &mut b.pin,
+            Self::Detector(b) => &mut b.pin,
+            Self::Reference(_) => unreachable!("Reference readers do not accept pins"),
+        };
+        *target = Some(Arc::new(pin));
+        self
+    }
+
+    pub(crate) fn pin(&self) -> Option<&Pin> {
         match self {
-            Self::Speech(b) => b.files().collect(),
-            Self::Recognition(b) => b.files.iter().collect(),
-            Self::Generation(b) => vec![&b.weights],
-            Self::Reference(b) => b.files.iter().collect(),
-            Self::Detector(b) => b.weights.iter().collect(),
+            Self::Speech(b) => b.pin(),
+            Self::Recognition(b) => b.pin(),
+            Self::Generation(b) => b.pin(),
+            Self::Detector(b) => b.pin(),
+            Self::Reference(_) => None,
         }
     }
 
-    pub(crate) fn peak(self) -> u64 {
+    pub(crate) fn assets(&self) -> Vec<Asset<&str>> {
+        if let Some(pin) = self.pin() {
+            let mut files: Vec<_> = pin.files.iter().map(Asset::borrowed).collect();
+            if let Self::Speech(b) = self {
+                files.push(pin.speakers[b.speaker].asset.borrowed());
+            }
+            return files;
+        }
+        self.catalog_assets()
+    }
+
+    /// The fourth file in a Phonon pin is the host's speaker index.
+    /// Only the chosen speaker state follows the three base files at launch.
+    pub(crate) fn startup_asset(&self, index: usize) -> bool {
+        !(index == 3
+            && matches!(self, Self::Speech(b) if b.pin().is_some() && b.reader == Synth::Phonon))
+    }
+
+    pub(in crate::models) fn catalog_assets(&self) -> Vec<Asset> {
+        match self {
+            Self::Speech(b) => b.files.iter().chain(&b.state).copied().collect(),
+            Self::Recognition(b) => b.files.to_vec(),
+            Self::Generation(b) => vec![b.weights],
+            Self::Reference(b) => b.files.to_vec(),
+            Self::Detector(b) => b.weights.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn peak(&self) -> u64 {
         self.peak_for(0)
     }
 
-    pub(crate) fn peak_for(self, context: u32) -> u64 {
-        match self {
+    pub(crate) fn peak_for(&self, context: u32) -> u64 {
+        let peak = match self {
             Self::Speech(b) => b.peak,
             Self::Recognition(b) => b.peak,
             Self::Generation(b) => b.peak_for(context),
@@ -218,7 +350,22 @@ impl Model {
                     256 << 20
                 }
             }
+        };
+        if self.pin().is_none() {
+            return peak;
         }
+        // Compare only the bytes that actually reach the worker. The speaker
+        // index stays on the host, and each voice may have a different size.
+        let growth = self
+            .assets()
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| self.startup_asset(*i))
+            .zip(self.catalog_assets())
+            .map(|((_, file), base)| file.size.saturating_sub(base.size))
+            .sum::<u64>();
+        // The supplied bytes and a converted or repacked copy may coexist.
+        peak.saturating_add(growth.saturating_mul(2))
     }
 }
 

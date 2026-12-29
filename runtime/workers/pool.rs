@@ -4,7 +4,13 @@ use super::{
     Server,
     budget::{self, Peak},
 };
-use crate::{Unavailable, models::catalog::Model};
+use crate::{
+    Unavailable,
+    models::{
+        catalog::{Model, Synth},
+        pin::{quant, whisper_export},
+    },
+};
 use anyhow::{Result, bail};
 use std::{
     collections::HashMap,
@@ -39,10 +45,59 @@ pub struct Lease<'a> {
     pub(super) fresh: bool,
 }
 
+// The reader fixes the role of each file in launch order. Only settings
+// consumed at startup belong here. Qwen's speaker travels with each job.
+fn same_startup(a: &Model, b: &Model) -> bool {
+    if a.backend() != b.backend() || a.pin().map(|p| &p.variant) != b.pin().map(|p| &p.variant) {
+        return false;
+    }
+    let same_reader = match (a, b) {
+        (Model::Speech(a), Model::Speech(b)) => {
+            a.reader == b.reader
+                && match a.reader {
+                    Synth::Pocket(_) => a.languages().next() == b.languages().next(),
+                    Synth::Kitten => a.worker_voice() == b.worker_voice(),
+                    // Kokoro uses the voice prefix for its dialect and a separate style file.
+                    Synth::Kokoro => {
+                        a.worker_voice().as_bytes().first() == b.worker_voice().as_bytes().first()
+                    }
+                    _ => true,
+                }
+        }
+        // Validate the same format on a cache hit as on a cold launch.
+        // In particular, tiny and base have the same language count.
+        (Model::Recognition(a), Model::Recognition(b)) => {
+            a.decoder == b.decoder
+                && a.pin().map(|p| whisper_export(&p.files[0].path))
+                    == b.pin().map(|p| whisper_export(&p.files[0].path))
+        }
+        (Model::Generation(a), Model::Generation(b)) => {
+            a.pin().map(|p| quant(&p.files[0].path).ok())
+                == b.pin().map(|p| quant(&p.files[0].path).ok())
+                && a.billions == b.billions
+                && a.context_tokens == b.context_tokens
+                && a.defaults.total == b.defaults.total
+                && a.cuda == b.cuda
+        }
+        (Model::Detector(a), Model::Detector(b)) => a.turn_completion == b.turn_completion,
+        (Model::Reference(a), Model::Reference(b)) => a.reader == b.reader,
+        _ => false,
+    };
+    fn files(model: &Model) -> impl Iterator<Item = (&str, u64)> {
+        model
+            .assets()
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| model.startup_asset(*i))
+            .map(|(_, file)| (file.sha256, file.size))
+    }
+    same_reader && files(a).eq(files(b))
+}
+
 // A stock voice owns its worker, but discovery and idle retention are per binding.
-fn same_binding(a: Model, b: Model) -> bool {
+fn same_binding(a: &Model, b: &Model) -> bool {
     match (a, b) {
-        (Model::Speech(a), Model::Speech(b)) => a.model == b.model && a.backend == b.backend,
+        (Model::Speech(a), Model::Speech(b)) => a.id() == b.id() && a.backend == b.backend,
         _ => a == b,
     }
 }
@@ -72,37 +127,52 @@ impl Pool {
         }
     }
 
-    pub(super) fn speech_slot(&self, model: Model) -> Option<&File> {
-        let (binding, record) = self.voice.as_ref()?;
-        same_binding(*binding, model).then_some(record)
+    pub(super) fn speech_slot(&self, model: &Model) -> Option<&(Model, File)> {
+        self.voice
+            .as_ref()
+            .filter(|(binding, _)| same_binding(binding, model))
     }
 
-    pub fn loaded(&self, model: Model) -> bool {
-        self.entries.lock().unwrap().iter_mut().any(|(&id, e)| {
-            same_binding(id, model)
+    /// The private pool reserved this voice's slot at session creation.
+    /// A larger speaker grows the live charge separately in budget::grow.
+    pub(super) fn slot_bytes(&self, model: &Model) -> u64 {
+        self.speech_slot(model)
+            .map_or(model, |(initial, _)| initial)
+            .host_peak(0)
+    }
+
+    // A different pin never inherits a private session reservation, even
+    // when its exact startup state can be shared by standalone requests.
+    fn matches(&self, a: &Model, b: &Model) -> bool {
+        self.speech_slot(a).is_some() == self.speech_slot(b).is_some() && same_startup(a, b)
+    }
+
+    pub fn loaded(&self, model: &Model) -> bool {
+        self.entries.lock().unwrap().iter_mut().any(|(id, e)| {
+            (same_binding(id, model) || self.matches(id, model))
                 && e.loaded
                 && !e.idle.as_mut().is_some_and(|(worker, _)| worker.finished())
         })
     }
 
     /// Keep the reservation while the process and its descendants are shutting down.
-    fn retire(&self, model: Model, worker: Server) {
+    fn retire(&self, model: &Model, worker: Server) {
         if self.stop(model, worker).is_ok() {
             self.forget(model);
         }
     }
 
-    fn stop(&self, model: Model, mut worker: Server) -> Result<()> {
+    fn stop(&self, model: &Model, mut worker: Server) -> Result<()> {
         // The worker is no longer usable, but its slot stays charged until exit.
-        self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = false;
+        self.entries.lock().unwrap().get_mut(model).unwrap().loaded = false;
         worker.stop().inspect_err(|_| {
             self.defer(model, Box::new(move || worker.exited()));
         })
     }
 
-    fn defer(&self, model: Model, check: ExitCheck) {
+    fn defer(&self, model: &Model, check: ExitCheck) {
         let mut entries = self.entries.lock().unwrap();
-        let entry = entries.get_mut(&model).unwrap();
+        let entry = entries.get_mut(model).unwrap();
         entry.loaded = false;
         entry.pending = Some(check);
     }
@@ -115,7 +185,7 @@ impl Pool {
             .lock()
             .unwrap()
             .iter_mut()
-            .filter_map(|(&model, entry)| Some((model, entry.pending.take()?)))
+            .filter_map(|(model, entry)| entry.pending.take().map(|check| (model.clone(), check)))
             .collect();
         let mut freed = false;
         for (model, mut check) in pending {
@@ -123,14 +193,14 @@ impl Pool {
                 freed = true;
                 self.entries.lock().unwrap().remove(&model);
             } else {
-                self.defer(model, check);
+                self.defer(&model, check);
             }
         }
         freed
     }
 
-    fn forget(&self, model: Model) {
-        self.entries.lock().unwrap().remove(&model);
+    fn forget(&self, model: &Model) {
+        self.entries.lock().unwrap().remove(model);
     }
 
     pub fn expire(&self, now: Instant) {
@@ -160,29 +230,31 @@ impl Pool {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(&model, e)| Some((model, e.idle.as_ref()?.0.reservation().try_clone())))
+            .filter_map(|(model, e)| {
+                Some((model.clone(), e.idle.as_ref()?.0.reservation().try_clone()))
+            })
             .collect();
         records
             .into_iter()
-            .map(|(model, file)| Ok(Peak::new(model, budget::read_peak(&file?)?)))
+            .map(|(model, file)| Ok(Peak::new(&model, budget::read_peak(&file?)?)))
             .sum()
     }
 
-    fn retire_idle(&self, eligible: impl Fn(Model, Instant) -> bool) -> bool {
+    fn retire_idle(&self, eligible: impl Fn(&Model, Instant) -> bool) -> bool {
         let retired: Vec<_> = self
             .entries
             .lock()
             .unwrap()
             .iter_mut()
-            .filter_map(|(&id, entry)| {
+            .filter_map(|(id, entry)| {
                 let idle = entry.idle.as_mut()?;
                 let retire = eligible(id, idle.1) || idle.0.finished();
-                retire.then(|| (id, entry.idle.take().unwrap().0))
+                retire.then(|| (id.clone(), entry.idle.take().unwrap().0))
             })
             .collect();
         let any = !retired.is_empty();
         for (id, worker) in retired {
-            self.retire(id, worker);
+            self.retire(&id, worker);
         }
         any
     }
@@ -190,7 +262,7 @@ impl Pool {
     #[cfg(test)]
     pub fn acquire(
         &self,
-        model: Model,
+        model: &Model,
         bytes: u64,
         launch: impl FnOnce() -> Result<Server>,
     ) -> Result<Lease<'_>> {
@@ -202,7 +274,7 @@ impl Pool {
     fn charged<'a>(&self, entries: impl Iterator<Item = (&'a Model, &'a Entry)>) -> u64 {
         let mut stages = 0;
         let mut speech = 0;
-        for (&model, entry) in entries {
+        for (model, entry) in entries {
             if self.speech_slot(model).is_some() {
                 speech = speech.max(entry.bytes);
             } else {
@@ -214,28 +286,44 @@ impl Pool {
 
     // Claim before slow preparation. Idle workers remain usable until the
     // replacement is pinned, but new requests must fit alongside this claim.
-    fn claim(&self, model: Model, bytes: u64) -> Result<Option<Server>> {
+    fn claim(&self, model: &Model, bytes: u64) -> Result<Option<Server>> {
         self.reap();
         let mut entries = self.entries.lock().unwrap();
         let used = self.charged(entries.iter());
+        let existing = entries
+            .get_key_value(model)
+            // Per-job voices may run concurrently. Only a free process
+            // lets another selection avoid taking its own slot.
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|(id, e)| e.idle.is_some() && self.matches(id, model))
+            });
         let exclusive = self.speech_slot(model).is_some()
-            || !entries.contains_key(&model) && self.capacity.saturating_sub(used) < bytes;
+            || existing.is_none() && self.capacity.saturating_sub(used) < bytes;
         let busy = entries.iter().filter(|(_, e)| e.idle.is_none());
-        if busy
-            .clone()
-            .any(|(&id, _)| id == model || (exclusive && same_binding(id, model)))
+        if existing.is_some_and(|(_, e)| e.idle.is_none())
+            || exclusive && busy.clone().any(|(id, _)| same_binding(id, model))
         {
             bail!(Unavailable::Busy)
         }
         if self.capacity.saturating_sub(self.charged(busy)) < bytes {
             bail!(Unavailable::Capacity)
         }
-        let entry = entries.entry(model).or_default();
+        // Move only an admitted idle worker. Retention and slot accounting
+        // follow the current binding, even after a change of alias.
+        let alias = existing
+            .filter(|(id, _)| *id != model)
+            .map(|(id, _)| id.clone());
+        let prior = alias.and_then(|id| entries.remove(&id));
+        let entry = entries
+            .entry(model.clone())
+            .or_insert_with(|| prior.unwrap_or_default());
         entry.bytes = bytes;
         Ok(entry.idle.take().map(|(worker, _)| worker))
     }
 
-    fn make_room(&self, model: Model) -> Result<()> {
+    fn make_room(&self, model: &Model) -> Result<()> {
         loop {
             self.reap();
             let mut entries = self.entries.lock().unwrap();
@@ -245,14 +333,14 @@ impl Pool {
             if (self.speech_slot(model).is_some() || used > self.capacity)
                 && entries
                     .iter()
-                    .any(|(&id, e)| id != model && same_binding(id, model) && e.idle.is_none())
+                    .any(|(id, e)| id != model && same_binding(id, model) && e.idle.is_none())
             {
                 bail!(Unavailable::Busy)
             }
             // Prefer the old voice to the oldest idle worker of another stage.
             let victim = entries
                 .iter()
-                .filter_map(|(&id, entry)| {
+                .filter_map(|(id, entry)| {
                     let other = !same_binding(id, model);
                     (!other || used > self.capacity).then_some((id, other, entry.idle.as_ref()?.1))
                 })
@@ -263,15 +351,16 @@ impl Pool {
                 }
                 return Ok(());
             };
+            let id = id.clone();
             let old = entries.get_mut(&id).unwrap().idle.take().unwrap().0;
             drop(entries);
-            self.retire(id, old);
+            self.retire(&id, old);
         }
     }
 
     pub(crate) fn acquire_ready<T>(
         &self,
-        model: Model,
+        model: &Model,
         bytes: u64,
         prepare: impl FnOnce() -> Result<T>,
         launch: impl FnOnce(T) -> Result<Server>,
@@ -294,12 +383,12 @@ impl Pool {
                 self.retire(model, started);
                 return Err(error);
             }
-            self.entries.lock().unwrap().get_mut(&model).unwrap().loaded = true;
+            self.entries.lock().unwrap().get_mut(model).unwrap().loaded = true;
             worker = Some(started);
         }
         Ok(Lease {
             pool: self,
-            model,
+            model: model.clone(),
             worker,
             fresh,
         })
@@ -332,7 +421,7 @@ impl Lease<'_> {
         // this worker after unlocking rather than keeping both warm.
         if entries
             .iter()
-            .any(|(&id, e)| e.idle.is_some() && same_binding(id, self.model))
+            .any(|(id, e)| e.idle.is_some() && same_binding(id, &self.model))
         {
             return;
         }
@@ -344,7 +433,7 @@ impl Lease<'_> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            self.pool.retire(self.model, worker);
+            self.pool.retire(&self.model, worker);
         }
     }
 }
@@ -352,9 +441,176 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::catalog::{Asset, Pin, Speaker, speech};
 
-    const SPEECH: Model = Model::Speech(&crate::models::catalog::POCKET);
+    const SPEECH: Model = Model::Speech(crate::models::catalog::POCKET);
     const OTHER: Model = Model::Reference(crate::models::catalog::QWEN_BASE);
+
+    fn pin(template: &Model, label: &str, worker_voice: &str) -> Pin {
+        let mut files: Vec<_> = template
+            .assets()
+            .into_iter()
+            .map(|file| Asset {
+                path: format!("{label}/{}", file.path),
+                size: file.size,
+                sha256: file.sha256.to_owned(),
+            })
+            .collect();
+        let asset = files.pop().unwrap();
+        if matches!(template, Model::Speech(b) if b.reader == Synth::Phonon) {
+            files.push(Asset {
+                path: "voices.jsonl".into(),
+                size: label.len() as u64,
+                sha256: crate::digest::sha256(label.as_bytes()).unwrap(),
+            });
+        }
+        Pin {
+            id: format!("bd1.{label}"),
+            variant: "fixture".into(),
+            encoded: format!("bb1.{label}"),
+            files,
+            speakers: vec![Speaker {
+                label: label.into(),
+                worker_voice: worker_voice.into(),
+                asset,
+            }],
+        }
+    }
+
+    #[test]
+    fn equivalent_exports_reuse_only_an_idle_admitted_worker() -> Result<()> {
+        use crate::test_support;
+        if test_support::responding_to_speech()? {
+            return Ok(());
+        }
+        let template = Model::Speech(speech("phonon:31m-en", None).unwrap());
+        let first = template.clone().pinned(pin(&template, "First", ""));
+        let mut copy = pin(&template, "Alias", "");
+        let mut extra = pin(&template, "Other", "").speakers.pop().unwrap();
+        extra.asset.sha256 = "f".repeat(64);
+        copy.speakers.push(extra);
+        let alias = template.clone().pinned(copy);
+        let Model::Speech(voice) = &alias else {
+            unreachable!()
+        };
+        let other = Model::Speech(voice.with_voice(Some("Other")).unwrap());
+
+        let pool = Pool::new(1);
+        let live = pool.acquire(&first, 1, test_support::loaded_reader)?;
+        let refused = |cost| {
+            pool.acquire(&alias, cost, || panic!("duplicate launch"))
+                .err()
+                .unwrap()
+        };
+        assert!(matches!(
+            refused(1).downcast_ref(),
+            Some(Unavailable::Capacity)
+        ));
+        live.release();
+        assert!(matches!(
+            refused(2).downcast_ref(),
+            Some(Unavailable::Capacity)
+        ));
+        let warm = pool.acquire(&alias, 1, || panic!("lost the warm worker"))?;
+        assert!(!warm.fresh);
+        warm.release();
+        assert!(pool.loaded(&first));
+        let changed = pool.acquire(&other, 1, test_support::loaded_reader)?;
+        assert!(changed.fresh);
+        assert!(!pool.loaded(&first));
+
+        // A second standalone request can also pay for its own slot.
+        let concurrent = Pool::new(2);
+        let one = concurrent.acquire(&first, 1, test_support::loaded_reader)?;
+        let two = concurrent.acquire(&alias, 1, test_support::loaded_reader)?;
+        assert!(one.fresh && two.fresh);
+        drop((one, two));
+
+        let mut session = Pool::new(2);
+        session.voice = Some((first.clone(), File::open(std::env::current_exe()?)?));
+        session
+            .acquire(&first, 1, test_support::loaded_reader)?
+            .release();
+        assert!(session.speech_slot(&alias).is_none());
+        assert!(
+            session
+                .acquire(&alias, 1, test_support::loaded_reader)?
+                .fresh
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_larger_speaker_keeps_the_session_slot_but_has_a_larger_live_charge() -> Result<()> {
+        let template = Model::Speech(speech("phonon:31m-en", None).unwrap());
+        let mut export = pin(&template, "short", "");
+        let mut longer = pin(&template, "long", "").speakers.pop().unwrap();
+        longer.asset.size += 1024;
+        export.speakers.push(longer);
+        let first = template.pinned(export);
+        let Model::Speech(ref reader) = first else {
+            unreachable!()
+        };
+        let second = Model::Speech(reader.with_voice(Some("long")).unwrap());
+        let mut pool = Pool::new(first.host_peak(0));
+        assert!(pool.slot_bytes(&second) > pool.capacity);
+        pool.voice = Some((first, File::open(std::env::current_exe()?)?));
+        assert_eq!(pool.slot_bytes(&second), pool.capacity);
+        assert_eq!(second.host_peak(0), pool.capacity + 2048);
+        Ok(())
+    }
+
+    #[test]
+    fn a_matching_digest_cannot_bypass_a_reader_or_precision_check() {
+        let named = |template: &Model, variant: &str, path: &str| {
+            let mut p = pin(template, path, "");
+            let mut weights = p.speakers.pop().unwrap().asset;
+            weights.path = path.into();
+            p.files.push(weights);
+            p.variant = variant.into();
+            template.clone().pinned(p)
+        };
+        let stt = Model::select("transcription", "whisper-tiny").unwrap();
+        let tiny = named(&stt, "tiny", "ggml-tiny-q8_0.bin");
+        assert!(!same_startup(
+            &tiny,
+            &named(&stt, "base", "ggml-base-q8_0.bin")
+        ));
+        assert!(!same_startup(&tiny, &named(&stt, "tiny", "ggml-tiny.bin")));
+        if let Some(text) = Model::select("generation", "Qwen3.5-2B-Q4_K_M") {
+            let q4 = named(&text, "2b", "a-Q4_K_M.gguf");
+            assert!(same_startup(&q4, &named(&text, "2b", "b.Q4_K_M.gguf")));
+            assert!(!same_startup(&q4, &named(&text, "2b", "a-Q8_0.gguf")));
+        }
+    }
+
+    #[test]
+    fn startup_compares_ordered_bytes_sandbox_and_reader_settings() {
+        let template = Model::Speech(speech("kokoro:82m", None).unwrap());
+        let pinned = |voice| template.clone().pinned(pin(&template, "Alias", voice));
+        let original = pinned("af_heart");
+        assert!(!same_startup(&template, &original));
+        assert!(same_startup(&original, &pinned("am_alias")));
+        assert!(!same_startup(&original, &pinned("bf_alias")));
+        let mut swapped = pin(&template, "Alias", "af_heart");
+        swapped.files.swap(0, 1);
+        assert!(!same_startup(&original, &template.clone().pinned(swapped)));
+        let mut resized = pin(&template, "Alias", "af_heart");
+        resized.files[0].size += 1;
+        assert!(!same_startup(&original, &template.pinned(resized)));
+
+        for (id, shared) in [
+            ("kitten-tts:mini-0.8", false),
+            ("qwen3-tts:0.6b-customvoice", true),
+        ] {
+            let base = speech(id, None).unwrap();
+            let second = base.variants().nth(1).unwrap();
+            assert_eq!(
+                same_startup(&Model::Speech(base), &Model::Speech(second)),
+                shared
+            );
+        }
+    }
 
     #[test]
     fn changing_voice_retires_only_the_previous_idle_binding() -> Result<()> {
@@ -366,9 +622,9 @@ mod tests {
         let recognizer = Model::supported()
             .find(|m| matches!(m, Model::Recognition(_)))
             .unwrap();
-        pool.acquire(recognizer, 1, test_support::loaded_reader)?
+        pool.acquire(&recognizer, 1, test_support::loaded_reader)?
             .release();
-        pool.acquire(SPEECH, 1, test_support::loaded_reader)?
+        pool.acquire(&SPEECH, 1, test_support::loaded_reader)?
             .release();
         let alternate = Model::Speech(
             crate::models::catalog::POCKET
@@ -376,10 +632,10 @@ mod tests {
                 .unwrap(),
         );
         let failed = pool.acquire_ready(
-            alternate,
+            &alternate,
             1,
             || {
-                let duplicate = pool.acquire(alternate, 1, || panic!("duplicate launch"));
+                let duplicate = pool.acquire(&alternate, 1, || panic!("duplicate launch"));
                 assert!(matches!(
                     duplicate.err().unwrap().downcast_ref(),
                     Some(Unavailable::Busy)
@@ -390,14 +646,14 @@ mod tests {
             |_| Ok(()),
         );
         assert_eq!(failed.err().unwrap().to_string(), "missing voice");
-        assert!(pool.loaded(SPEECH));
-        let voice = pool.acquire(alternate, 1, test_support::loaded_reader)?;
+        assert!(pool.loaded(&SPEECH));
+        let voice = pool.acquire(&alternate, 1, test_support::loaded_reader)?;
         assert!(voice.fresh);
-        assert!(pool.loaded(SPEECH));
-        assert!(pool.loaded(recognizer));
+        assert!(pool.loaded(&SPEECH));
+        assert!(pool.loaded(&recognizer));
         assert!(!pool.entries.lock().unwrap().contains_key(&SPEECH));
         voice.release();
-        let reused = pool.acquire(alternate, 1, || panic!("must reuse"))?;
+        let reused = pool.acquire(&alternate, 1, || panic!("must reuse"))?;
         assert!(!reused.fresh);
         Ok(())
     }
@@ -414,7 +670,7 @@ mod tests {
         for retiring in [false, true] {
             let mut pool = Pool::new(3);
             pool.voice = Some((SPEECH, File::open(std::env::current_exe()?)?));
-            let reader = pool.acquire(recognizer, 1, test_support::loaded_reader)?;
+            let reader = pool.acquire(&recognizer, 1, test_support::loaded_reader)?;
             // Either the oldest idle stage, or a stage still processing input.
             let _busy = if retiring {
                 Some(reader)
@@ -422,10 +678,10 @@ mod tests {
                 reader.release();
                 None
             };
-            pool.acquire(SPEECH, 1, test_support::loaded_reader)?
+            pool.acquire(&SPEECH, 1, test_support::loaded_reader)?
                 .release();
             let replacement = pool.acquire_ready(
-                next,
+                &next,
                 1,
                 || {
                     // The detector needs a fresh process while the next voice
@@ -440,11 +696,11 @@ mod tests {
                             .idle
                             .take();
                         drop(old);
-                        pool.defer(SPEECH, Box::new(|| false));
+                        pool.defer(&SPEECH, Box::new(|| false));
                     }
-                    pool.acquire(detector, 1, test_support::loaded_reader)?
+                    pool.acquire(&detector, 1, test_support::loaded_reader)?
                         .release();
-                    assert!(pool.loaded(recognizer));
+                    assert!(pool.loaded(&recognizer));
                     Ok(())
                 },
                 |()| {
@@ -458,14 +714,14 @@ mod tests {
                     replacement.err().unwrap().downcast_ref(),
                     Some(Unavailable::Busy)
                 ));
-                pool.defer(SPEECH, Box::new(|| true));
-                pool.acquire(next, 1, test_support::loaded_reader)?
+                pool.defer(&SPEECH, Box::new(|| true));
+                pool.acquire(&next, 1, test_support::loaded_reader)?
                     .release();
             } else {
                 replacement?.release();
             }
-            assert!(pool.loaded(detector));
-            assert!(pool.loaded(next));
+            assert!(pool.loaded(&detector));
+            assert!(pool.loaded(&next));
         }
         Ok(())
     }
@@ -482,7 +738,7 @@ mod tests {
         let other = Model::supported()
             .find(|m| matches!(m, Model::Recognition(_)))
             .unwrap();
-        pool.acquire(other, 1, test_support::loaded_reader)?
+        pool.acquire(&other, 1, test_support::loaded_reader)?
             .release();
         pool.entries.lock().unwrap().insert(
             SPEECH,
@@ -498,15 +754,15 @@ mod tests {
                 .unwrap(),
         );
         let error = pool
-            .acquire(alternate, 1, || panic!("no slot yet"))
+            .acquire(&alternate, 1, || panic!("no slot yet"))
             .err()
             .unwrap();
         assert!(matches!(error.downcast_ref(), Some(Unavailable::Busy)));
-        assert!(pool.loaded(other));
-        pool.defer(SPEECH, Box::new(|| true));
-        pool.acquire(alternate, 1, test_support::loaded_reader)?
+        assert!(pool.loaded(&other));
+        pool.defer(&SPEECH, Box::new(|| true));
+        pool.acquire(&alternate, 1, test_support::loaded_reader)?
             .release();
-        assert!(pool.loaded(other));
+        assert!(pool.loaded(&other));
         Ok(())
     }
 
@@ -532,17 +788,17 @@ mod tests {
             return Ok(());
         }
         let pool = Pool::new(1);
-        pool.acquire(SPEECH, 1, test_support::loaded_reader)?
+        pool.acquire(&SPEECH, 1, test_support::loaded_reader)?
             .release();
         let lease = pool.acquire_ready(
-            OTHER,
+            &OTHER,
             1,
             || {
                 let mut entries = pool.entries.lock().unwrap();
                 let (mut worker, _) = entries.get_mut(&SPEECH).unwrap().idle.take().unwrap();
                 drop(entries);
                 worker.stop()?;
-                pool.defer(SPEECH, Box::new(move || worker.exited()));
+                pool.defer(&SPEECH, Box::new(move || worker.exited()));
                 Ok(())
             },
             |()| test_support::loaded_reader(),
@@ -560,7 +816,7 @@ mod tests {
         }
         let runtime = Runtime::new(&std::env::temp_dir(), true);
         let pool = &runtime.executor.pool;
-        pool.acquire(SPEECH, 1, test_support::loaded_reader)?
+        pool.acquire(&SPEECH, 1, test_support::loaded_reader)?
             .release();
         pool.entries.lock().unwrap().insert(
             OTHER,
@@ -573,7 +829,7 @@ mod tests {
             if pool.entries.lock().unwrap().contains_key(&OTHER) {
                 return Err(anyhow::Error::new(Unavailable::Capacity).context(budget::DeviceMemory));
             }
-            anyhow::ensure!(!pool.loaded(SPEECH), Unavailable::Capacity);
+            anyhow::ensure!(!pool.loaded(&SPEECH), Unavailable::Capacity);
             Ok(())
         })
     }
@@ -590,16 +846,16 @@ mod tests {
                 .with_voice(Some("eve"))
                 .unwrap(),
         );
-        let first = pool.acquire(SPEECH, 1, test_support::loaded_reader)?;
-        let other = pool.acquire(alternate, 1, test_support::loaded_reader)?;
+        let first = pool.acquire(&SPEECH, 1, test_support::loaded_reader)?;
+        let other = pool.acquire(&alternate, 1, test_support::loaded_reader)?;
         assert_eq!(pool.entries.lock().unwrap().len(), 2);
         other.release();
-        pool.acquire(alternate, 1, || panic!("already warm"))?
+        pool.acquire(&alternate, 1, || panic!("already warm"))?
             .release();
         first.release();
         assert_eq!(pool.entries.lock().unwrap().len(), 1);
-        assert!(pool.loaded(SPEECH));
-        pool.acquire(SPEECH, 1, test_support::loaded_reader)?
+        assert!(pool.loaded(&SPEECH));
+        pool.acquire(&SPEECH, 1, test_support::loaded_reader)?
             .release();
         assert_eq!(pool.entries.lock().unwrap().len(), 1);
         Ok(())
@@ -609,9 +865,9 @@ mod tests {
     fn delayed_exit_blocks_replacement_and_holds_capacity_only_until_confirmed() {
         for expire in [false, true] {
             let pool = Pool::new(8);
-            let model = SPEECH;
+            let model = &SPEECH;
             pool.entries.lock().unwrap().insert(
-                model,
+                model.clone(),
                 Entry {
                     bytes: 5,
                     loaded: true,
@@ -628,7 +884,7 @@ mod tests {
                 Some(Unavailable::Busy)
             ));
             assert!(matches!(
-                request(OTHER).downcast_ref(),
+                request(&OTHER).downcast_ref(),
                 Some(Unavailable::Capacity)
             ));
             exited.send(()).unwrap();
@@ -643,19 +899,19 @@ mod tests {
     #[test]
     fn a_starting_worker_owns_capacity_until_failure() {
         let pool = Pool::new(8);
-        let refused = |model, bytes| {
+        let refused = |model: &Model, bytes| {
             pool.acquire(model, bytes, || panic!("must not launch"))
                 .err()
                 .unwrap()
         };
-        let failed = pool.acquire(SPEECH, 5, || {
-            assert!(!pool.loaded(SPEECH));
+        let failed = pool.acquire(&SPEECH, 5, || {
+            assert!(!pool.loaded(&SPEECH));
             assert!(matches!(
-                refused(SPEECH, 5).downcast_ref(),
+                refused(&SPEECH, 5).downcast_ref(),
                 Some(Unavailable::Busy)
             ));
             assert!(matches!(
-                refused(OTHER, 4).downcast_ref(),
+                refused(&OTHER, 4).downcast_ref(),
                 Some(Unavailable::Capacity)
             ));
             pool.expire(Instant::now() + KEEP_ALIVE);
@@ -664,7 +920,7 @@ mod tests {
         });
         assert_eq!(failed.err().unwrap().to_string(), "worker failed");
         assert!(pool.entries.lock().unwrap().is_empty());
-        let retry = pool.acquire(OTHER, 8, || bail!("second start"));
+        let retry = pool.acquire(&OTHER, 8, || bail!("second start"));
         assert_eq!(retry.err().unwrap().to_string(), "second start");
     }
 }

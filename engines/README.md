@@ -72,9 +72,11 @@ Run `./workers/tree/boubou.exe pull <model>` for [each requested model](../serve
 
 ## Add a model
 
-Name model-specific files after the model, shared implementations after the architecture, and helpers after what they do.
+Start with [a Hub trial](../cli/README.md#try-a-hugging-face-model). A compatible export or speaker needs no catalog change. Use the [reader contracts](../runtime/models/README.md) to distinguish an unrecognized filename, a different model layout and an unsupported device. A new decoder, frontend or execution path needs its own implementation and comparison with native inference.
 
-1. **Declare the binding.** Add the export in hardware preference order under [recognition](../runtime/models/catalog/recognition.rs),
+For a curated default or a new reader, follow these steps. Name model-specific files after the model, shared implementations after the architecture, and helpers after what they do.
+
+1. **Declare a built-in binding.** Add a tested default in hardware preference order under [recognition](../runtime/models/catalog/recognition.rs),
    [detection](../runtime/models/catalog/detection.rs), [generation](../runtime/models/catalog/generation.rs),
    [preset voices](../runtime/models/catalog/voices.rs) or [reference speech](../runtime/models/catalog/speech.rs). Pin each file
    to an immutable revision, size and SHA-256. Files can come from different revisions. Snapshots in one cache reuse a file with the same size and digest.

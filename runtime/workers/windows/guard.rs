@@ -52,7 +52,7 @@ fn verified(path: &Path, expected: &Value) -> Result<File> {
 }
 
 impl Guard {
-    pub(in crate::workers) fn verify(model: Model, command: &Command) -> Result<Option<Self>> {
+    pub(in crate::workers) fn verify(model: &Model, command: &Command) -> Result<Option<Self>> {
         let exe = Path::new(command.get_program());
         let pin = option_env!("BOUBOU_WINDOWS_WORKERS_SHA256");
         if pin.is_none()

@@ -1,9 +1,6 @@
-use crate::worker::Job;
-use anyhow::{Context, Result, ensure};
-use std::collections::HashSet;
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, whisper_rs_sys,
-};
+use crate::{ggml, worker::Job};
+use anyhow::{Context, Result, bail, ensure};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 pub struct Recognizer {
     context: WhisperContext,
@@ -12,7 +9,14 @@ pub struct Recognizer {
 
 impl Recognizer {
     pub fn load(weights: &[u8], languages: i32) -> Result<Self> {
-        let words = complete_ggml(weights).context("Incomplete Whisper export")?;
+        let variant = match languages {
+            99 if weights.get(20..24) == Some(&4u32.to_le_bytes()) => "tiny",
+            99 => "base",
+            100 => "large-v3-turbo",
+            _ => bail!("Unsupported Whisper language count"),
+        };
+        let (words, _) = ggml::scan(std::io::Cursor::new(weights), variant)
+            .context("Incompatible Whisper export")?;
         whisper_rs::install_logging_hooks();
         let mut options = WhisperContextParameters::default();
         options
@@ -36,10 +40,19 @@ impl Recognizer {
         // whisper-rs 0.16 retains a C string per set_language call. Build the
         // available set once. Language tokens precede the translation token.
         let codes = (0..languages).map(whisper_rs::get_lang_str);
+        // whisper.cpp defaults to the host's core count even when a Linux
+        // service can use only one CPU. Limit pinned decoding to its share.
+        #[cfg(target_os = "linux")]
+        let threads = crate::worker::pinned()
+            .then(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as i32);
         let settings = std::iter::once(None)
             .chain(codes)
             .map(|language| {
                 let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+                #[cfg(target_os = "linux")]
+                if let Some(threads) = threads {
+                    params.set_n_threads(threads);
+                }
                 params.set_language(language);
                 params.set_print_progress(false);
                 params.set_temperature_inc(0.0);
@@ -110,62 +123,6 @@ impl Recognizer {
     }
 }
 
-// whisper.cpp checks tensor names, shapes and count but accepts duplicates
-// and short reads. It synthesizes missing tokens, so return the number of
-// words actually stored. Special tokens start at EOT.
-fn complete_ggml(bytes: &[u8]) -> Option<usize> {
-    fn word(input: &mut &[u8]) -> Option<usize> {
-        let (word, rest) = input.split_first_chunk()?;
-        *input = rest;
-        Some(u32::from_le_bytes(*word) as usize)
-    }
-    let mut input = bytes.get(10 * 4..)?; // magic and first nine hyperparameters
-    let bands = word(&mut input)?;
-    let precision = word(&mut input)?;
-    let rows = word(&mut input)?;
-    let bins = word(&mut input)?;
-    if precision != whisper_rs_sys::ggml_ftype_GGML_FTYPE_MOSTLY_F16 as usize
-        || bands == 0
-        || rows != bands
-        || bins != 1 + whisper_rs_sys::WHISPER_N_FFT as usize / 2
-    {
-        return None;
-    }
-    input = input.get(bands * bins * 4..)?;
-    let words = word(&mut input)?;
-    if words == 0 {
-        return None;
-    }
-    for _ in 0..words {
-        let len = word(&mut input)?;
-        input = input.get(len..)?;
-    }
-    let mut names = HashSet::new();
-    loop {
-        let dims = word(&mut input)?;
-        let name_bytes = word(&mut input)?;
-        if !(1..=whisper_rs_sys::GGML_MAX_DIMS as usize).contains(&dims) || name_bytes == 0 {
-            return None;
-        }
-        let mut len = match word(&mut input)? {
-            0 => 4usize, // F32
-            1 => 2,      // F16
-            _ => return None,
-        };
-        for _ in 0..dims {
-            len = len.checked_mul(word(&mut input)?)?;
-        }
-        let (name, data) = input.split_at_checked(name_bytes)?;
-        if !names.insert(name) {
-            return None;
-        }
-        input = data.get(len..)?;
-        if input.is_empty() {
-            return Some(words);
-        }
-    }
-}
-
 // Whisper guesses words in silent windows. Keep half a second beside every
 // detected frame, including quiet consonants at either edge of speech.
 fn speech(pcm: &[i16], model: &str, cancelled: impl Fn() -> bool) -> Vec<Vec<f32>> {
@@ -220,10 +177,10 @@ fn speech(pcm: &[i16], model: &str, cancelled: impl Fn() -> bool) -> Vec<Vec<f32
 fn metal_bytes() -> Result<usize> {
     // SAFETY: ggml owns registered devices. Both outputs are live during the call.
     unsafe {
-        let device = whisper_rs_sys::ggml_backend_dev_by_name(c"Metal".as_ptr());
+        let device = whisper_rs::whisper_rs_sys::ggml_backend_dev_by_name(c"Metal".as_ptr());
         ensure!(!device.is_null(), "Metal is unavailable");
         let (mut free, mut total) = (0, 0);
-        whisper_rs_sys::ggml_backend_dev_memory(device, &mut free, &mut total);
+        whisper_rs::whisper_rs_sys::ggml_backend_dev_memory(device, &mut free, &mut total);
         Ok(total.saturating_sub(free))
     }
 }
@@ -267,10 +224,10 @@ mod tests {
         // Base's 14-word header and 80 × 201 filters precede the vocabulary.
         // Remove the first word and lower the count so the tensor spans still fit.
         let vocab = (14 + 80 * 201) * 4;
-        let words = complete_ggml(&base).unwrap() - 1;
+        let words = ggml::scan(std::io::Cursor::new(&base), "base")?.0 - 1;
         assert_eq!(&base[vocab + 4..vocab + 9], b"\x01\0\0\0!");
         base.splice(vocab..vocab + 9, (words as u32).to_le_bytes());
-        assert_eq!(complete_ggml(&base), Some(words));
+        assert!(ggml::scan(std::io::Cursor::new(&base), "base").is_err());
         assert!(Recognizer::load(&base, 99).is_err());
         Ok(())
     }
@@ -282,7 +239,7 @@ mod tests {
         let value = b"decoder.blocks.0.attn.value.weight";
         let start = base.windows(value.len()).position(|s| s == value).unwrap();
         base[start..start + value.len()].copy_from_slice(b"decoder.blocks.0.attn.query.weight");
-        assert!(complete_ggml(&base).is_none());
+        assert!(ggml::scan(std::io::Cursor::new(&base), "base").is_err());
         Ok(())
     }
 }

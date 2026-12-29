@@ -22,7 +22,7 @@ fn closing_the_host_kills_its_worker_during_inference() -> Result<()> {
         // SAFETY: this worker owns the process handle during the query.
         let pid = unsafe { GetProcessId(worker.child.as_raw_handle()) };
         let pool = Pool::new(1);
-        let lease = pool.acquire(Model::Speech(&POCKET), 1, || Ok(worker))?;
+        let lease = pool.acquire(&Model::Speech(POCKET), 1, || Ok(worker))?;
         let mut job = Job::begin(lease, b"blocked", &|| Ok(()))?;
         assert_eq!(job.next(&mut [0; 2], false, &|| Ok(()))?, Some(2));
         writeln!(io::stdout(), "worker={pid}")?;

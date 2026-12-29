@@ -10,12 +10,12 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
     if fixture::responding()? || crate::test_support::passed_alone() {
         return Ok(());
     }
-    let model = Model::Speech(&POCKET);
+    let model = Model::Speech(POCKET);
     let pool = Pool::new(model.peak());
     let launches = std::cell::Cell::new(0);
     let begin = |text: &str| {
         let lease = pool.acquire_ready(
-            model,
+            &model,
             model.peak(),
             || Ok(()),
             |_| {
@@ -53,7 +53,7 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
             } else {
                 drop(reading);
             }
-            assert!(pool.loaded(model));
+            assert!(pool.loaded(&model));
             assert_eq!(launches.get(), 1);
             continue;
         }
@@ -72,7 +72,7 @@ fn only_a_complete_reading_with_an_idle_receipt_can_be_reused() -> Result<()> {
         } else {
             assert!(reading.next_pcm(&|| Ok(())).is_err(), "{text}");
         }
-        assert!(!pool.loaded(model), "{text}");
+        assert!(!pool.loaded(&model), "{text}");
     }
     Ok(())
 }
@@ -82,9 +82,9 @@ fn full_and_short_frames_reassemble_exactly_and_silence_is_a_failure() -> Result
     if fixture::responding()? || crate::test_support::passed_alone() {
         return Ok(());
     }
-    let model = Model::Speech(&POCKET);
+    let model = Model::Speech(POCKET);
     let pool = Pool::new(model.peak());
-    let lease = || pool.acquire(model, model.peak(), fixture::loaded);
+    let lease = || pool.acquire(&model, model.peak(), fixture::loaded);
     let mut reading = Reading::begin(lease()?, b"split", &|| Ok(()))?;
     let (mut sizes, mut bytes) = (Vec::new(), Vec::new());
     while let Some(frame) = reading.next_pcm(&|| Ok(()))? {
@@ -95,14 +95,14 @@ fn full_and_short_frames_reassemble_exactly_and_silence_is_a_failure() -> Result
     let expected: Vec<_> = (0..1921i16).flat_map(i16::to_le_bytes).collect();
     assert_eq!(bytes, expected);
     drop(reading);
-    assert!(pool.loaded(model));
+    assert!(pool.loaded(&model));
 
     let mut empty = Reading::begin(lease()?, b"no audio", &|| Ok(()))?;
     assert!(matches!(
         empty.next_pcm(&|| Ok(())).unwrap_err().downcast_ref(),
         Some(InferenceError::Failed)
     ));
-    assert!(!pool.loaded(model));
+    assert!(!pool.loaded(&model));
     Ok(())
 }
 
@@ -111,11 +111,11 @@ fn a_refused_request_keeps_only_a_previously_idle_worker() -> Result<()> {
     if fixture::responding()? || crate::test_support::passed_alone() {
         return Ok(());
     }
-    let model = Model::Speech(&POCKET);
+    let model = Model::Speech(POCKET);
     let pool = Pool::new(model.peak());
     let lease = || {
         pool.acquire_ready(
-            model,
+            &model,
             model.peak(),
             || Ok(()),
             |_| fixture::start(),
@@ -128,23 +128,23 @@ fn a_refused_request_keeps_only_a_previously_idle_worker() -> Result<()> {
         }
         let refused = Reading::begin(lease()?, b"clean", &|| Err(crate::Cancelled.into()));
         assert!(refused.err().unwrap().is::<crate::Cancelled>());
-        assert_eq!(pool.loaded(model), warm);
+        assert_eq!(pool.loaded(&model), warm);
 
         let mut rejected = Reading::begin(lease()?, b"reject", &|| Ok(()))?;
         assert!(matches!(
             rejected.next_pcm(&|| Ok(())).unwrap_err().downcast_ref(),
             Some(InferenceError::InvalidInput)
         ));
-        assert_eq!(pool.loaded(model), warm);
+        assert_eq!(pool.loaded(&model), warm);
     }
     let mut cancelled = Reading::begin(lease()?, b"reject cancelled", &|| Ok(()))?;
     let result = cancelled.next_pcm(&|| Err(crate::Cancelled.into()));
     assert!(result.unwrap_err().is::<crate::Cancelled>());
-    assert!(pool.loaded(model));
+    assert!(pool.loaded(&model));
 
     let mut dirty = Reading::begin(lease()?, b"reject dirty", &|| Ok(()))?;
     assert!(dirty.next_pcm(&|| Ok(())).is_err());
-    assert!(!pool.loaded(model));
+    assert!(!pool.loaded(&model));
 
     for input in ["failed cancelled", "exit cancelled"] {
         let mut failed = Reading::begin(lease()?, input.as_bytes(), &|| Ok(()))?;
@@ -155,7 +155,7 @@ fn a_refused_request_keeps_only_a_previously_idle_worker() -> Result<()> {
             matches!(error.downcast_ref(), Some(InferenceError::Timeout)),
             "{error}"
         );
-        assert!(!pool.loaded(model));
+        assert!(!pool.loaded(&model));
     }
     Ok(())
 }
@@ -167,7 +167,7 @@ fn reference_workers_retire_on_partial_dispatch_cancellation_and_clean_reset() -
     }
     let model = Model::Reference(crate::models::catalog::QWEN_BASE);
     let pool = Pool::new(model.peak());
-    let lease = || pool.acquire(model, model.peak(), fixture::loaded);
+    let lease = || pool.acquire(&model, model.peak(), fixture::loaded);
     // Stop after the frame header and before the body.
     let calls = std::cell::Cell::new(0);
     let partial = Reading::begin(lease()?, b"clean", &|| {
@@ -176,7 +176,7 @@ fn reference_workers_retire_on_partial_dispatch_cancellation_and_clean_reset() -
         Ok(())
     });
     assert!(partial.err().unwrap().is::<crate::Cancelled>());
-    assert!(!pool.loaded(model));
+    assert!(!pool.loaded(&model));
     for input in ["clean", "blocked", "drop"] {
         let mut reading = Reading::begin(lease()?, input.as_bytes(), &|| Ok(()))?;
         assert!(reading.next_pcm(&|| Ok(()))?.is_some());
@@ -193,7 +193,7 @@ fn reference_workers_retire_on_partial_dispatch_cancellation_and_clean_reset() -
             }
             _ => drop(reading),
         }
-        assert!(!pool.loaded(model));
+        assert!(!pool.loaded(&model));
     }
     Ok(())
 }
@@ -204,7 +204,7 @@ fn only_synthesis_is_active_while_loading_is_reported_separately() -> Result<()>
     if fixture::responding()? || crate::test_support::passed_alone() {
         return Ok(());
     }
-    let model = Model::Speech(&POCKET);
+    let model = Model::Speech(POCKET);
     let pool = Pool::new(model.peak());
     let activity = Activity::default();
     let operation = activity.admit(Source::Http, None).unwrap();
@@ -214,7 +214,7 @@ fn only_synthesis_is_active_while_loading_is_reported_separately() -> Result<()>
     };
     operation.run(|| -> Result<()> {
         let lease = pool.acquire_ready(
-            model,
+            &model,
             model.peak(),
             || Ok(()),
             |_| fixture::start(),

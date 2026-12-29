@@ -6,6 +6,7 @@ use crate::{
     models::{
         cache::{Access, Inventory, Missing, Recheck},
         catalog::Model,
+        pin::Record,
     },
     workers::{Executor, Mode},
 };
@@ -18,13 +19,27 @@ use std::{
 impl Runtime {
     /// A metadata hint for local startup, including copies in the other default cache.
     /// No files are fetched or copied. Opening still checks the worker and every digest.
-    pub fn can_reuse(&self, model: Model) -> bool {
-        self.executor.files.can_reuse(model)
+    pub fn can_reuse(&self, model: &Model) -> bool {
+        self.executor.files.can_reuse(model, true)
     }
 
     /// Verify a binding. Online may download, offline only inspects this cache.
     /// Desktop can import local files and returns Busy immediately on writer contention.
-    pub fn prepare(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    pub fn prepare(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        self.prepare_model(model, false, check)
+    }
+
+    /// Author a pin only after every declared speaker has passed verification.
+    pub fn prepare_bundle(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        self.prepare_model(model, true, check)
+    }
+
+    fn prepare_model(
+        &self,
+        model: &Model,
+        bundle: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let _preparing = Preparing;
         Executor::check_runner(model, check)?;
         let (access, wait) = match self.executor.mode {
@@ -32,7 +47,32 @@ impl Runtime {
             Mode::Offline => (Access::Inspect, Duration::from_secs(300)),
             Mode::Online => (Access::Download, Duration::from_secs(300)),
         };
-        self.executor.files.open(model, access, wait, check)?;
+        self.executor
+            .files
+            .stage(model, bundle, access, wait, check)
+    }
+
+    pub fn record(&self, id: &str) -> Result<Record> {
+        crate::models::cache::records::load(&self.executor.files.root, id)
+    }
+
+    /// Stored IDs, independent of model discovery and readiness.
+    pub fn record_ids(&self) -> Result<Vec<String>> {
+        crate::models::cache::records::ids(&self.executor.files.root)
+    }
+
+    /// Remove only the local ID mapping. Resolved selections retain their data.
+    pub fn forget(&self, id: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        crate::models::cache::records::forget(&self.executor.files.root, id, check)
+    }
+
+    /// Inspect this host without authorizing transfers, repairing cache entries
+    /// or retaining the loaded model.
+    pub fn verify(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        Executor::check_runner(model, check)?;
+        self.executor
+            .files
+            .open(model, Access::Inspect, Duration::ZERO, check)?;
         Ok(())
     }
 
@@ -45,8 +85,8 @@ impl Runtime {
     ) -> Result<()> {
         ensure!(self.is_desktop(), "Local download controls unavailable");
         let result = operation.run(|| {
-            for &model in models {
-                Executor::check_runner(model, check).context(model)?;
+            for model in models {
+                Executor::check_runner(model, check).with_context(|| model.clone())?;
             }
             prepare_files(&self.executor.files, models, operation, check)
         });
@@ -101,23 +141,7 @@ fn prepare_files(
             check()?;
             operation.check_ticket(ticket)
         };
-        let attempted = (|| -> Result<Option<Missing>> {
-            let Some(mut needed) = files.missing(models, &current)? else {
-                current()?;
-                return Ok(None);
-            };
-            if let Some(reason) = &retry {
-                needed.expand(reason);
-            }
-            if !grant.covers(&needed) {
-                return Ok(Some(needed));
-            }
-            files.prepare_files(models, &grant, &current)?;
-            current()?;
-            Ok(None)
-        })();
-
-        match attempted {
+        match files.prepare_files(models, &grant, retry.as_ref(), &current) {
             Ok(Some(needed)) => {
                 if operation.commit(ticket, Transition::Consent(needed.bytes()))? {
                     pending = Some(needed);

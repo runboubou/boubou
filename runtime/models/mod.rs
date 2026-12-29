@@ -7,3 +7,4 @@ pub const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
 pub mod cache;
 pub mod catalog;
 pub mod languages;
+pub mod pin;

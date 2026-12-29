@@ -2,7 +2,7 @@
 
 ```sh
 boubou list
-boubou run Qwen3.5-2B-Q4_K_M
+boubou run qwen3.5:2b
 boubou run pocket-tts:english_2026-10 "The last ferry leaves at sunset." --voice alba -o ferry.wav
 boubou run whisper-tiny ferry.wav
 boubou run earshot:1.2 speech-16k.wav --offline
@@ -10,7 +10,7 @@ boubou run earshot:1.2 speech-16k.wav --offline
 
 `boubou run MODEL [INPUT] [--backend ID] [--voice NAME] [--offline] [-o PATH]`
 
-Use a CLI build that includes `run` and keep the [matching workers](../engines/README.md#build-the-workers) beside it. Choose a model from `boubou list`. The model determines the task. Use `--backend` to require a specific backend. An online run downloads and verifies any missing model files. Use `--cache-dir PATH` or set `BOUBOU_HOME` to choose the cache. With `--offline`, missing files cause an error.
+Use a CLI build that includes `run` and keep the [matching workers](../engines/README.md#build-the-workers) beside it. Choose a model from `boubou list` or try a compatible Hub export. The model determines the task. Use `--backend` to require a specific backend. An online run downloads and verifies any missing model files. Use `--cache-dir PATH` or set `BOUBOU_HOME` to choose the cache. With `--offline`, missing files cause an error.
 
 | Task | Input | Standard output |
 | --- | --- | --- |
@@ -23,7 +23,50 @@ Audio inputs can be up to 25 MiB and 600 seconds long. Quote text and paths cont
 
 In a terminal, omit the chat prompt to start a conversation. Each line starts a turn. Pipe long prompts to avoid terminal line limits. The session retains history within the model’s context budget. A turn that exceeds the context or produces an incomplete answer returns to the prompt. Partial answers stay out of history. End input to leave, or press Ctrl-C to interrupt. A single question supplied as an argument or through stdin can use all the tokens left after counting the prompt.
 
-Only speech accepts `--voice` and `-o`. Use the default voice or name a built-in one. For a reference recording, use the [speech API](../server/README.md#voice-cloning). BouBou saves `boubou.wav` in the working directory, then `boubou-2.wav` and so on. Supply a new path with `-o`. On Windows, choose a volume that supports private access control lists (ACLs). BouBou never replaces an existing file or plays the audio. With redirected stdout, `-o -` emits the complete WAV alone. Prefer a path if your shell converts binary output to text.
+Only speech runs accept `--voice` and `-o`. Use the default voice or name a built-in one. For a reference recording, use the [speech API](../server/README.md#voice-cloning). BouBou saves `boubou.wav` in the working directory, then `boubou-2.wav` and so on. Supply a new path with `-o`. On Windows, choose a volume that supports private access control lists (ACLs). BouBou never replaces an existing file or plays the audio. With redirected stdout, `-o -` emits the complete WAV alone. Prefer a path if your shell converts binary output to text.
+
+## Try a Hugging Face model
+
+```sh
+boubou run hf.co/unsloth/Qwen3.5-2B-GGUF "Explain gravity"
+boubou run hf.co/unsloth/Qwen3.5-2B-GGUF:Q8_0 "Explain gravity"
+boubou run https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny-q8_0.bin sample.wav
+```
+
+Use a public repo, file or folder on Hugging Face. Paste its HTTPS page or type `hf.co/owner/repo[@commit][/path]`. For a fixed revision, use the full 40-character commit. Equivalent links to the same export and commit share one record. Offline, use a built-in name, a record or a saved ID.
+
+A single candidate runs directly. For several quantizations of the same GGUF, BouBou prefers a unique standard `Q4_K_M`. An explicit file, quantization, backend or voice must match exactly. When several choices remain, use the terminal menu or copy one of the commands printed to stderr. Scripts never have to answer a prompt. Only the selected files download.
+
+The [reader and device requirements](../runtime/models/README.md) cover Apple silicon and x86-64 Linux with worker isolation. A matching filename alone cannot guarantee compatibility. A trial prints its selection and a command to reproduce it even if the repository changes.
+
+## Save an exact version
+
+```sh
+boubou pin hf.co/ggerganov/whisper.cpp/ggml-tiny-q8_0.bin -o stt.json
+boubou doctor @stt.json
+boubou run @stt.json sample.wav --offline
+boubou pin hf.co/strangelab/silero-vad-v6.3-16k-onnx-fp16-storage > vad.json
+```
+
+`pin` checks the files locally. This can require the entire download. It writes one JSON record to a new file or to stdout. Ship that small record with the app. Repeating `run @stt.json` keeps using the same bytes. Run `pin` again to select a newer revision.
+
+For speech, select one or more English speakers. The first is the default. Kokoro uses the speaker ID from the same export. A separate Phonon voice needs the base and its own source. Quote labels with spaces.
+
+```sh
+boubou pin hf.co/onnx-community/Kokoro-82M-v1.0-ONNX/onnx/model_uint8.onnx \
+  --voice af_sky --voice "Second voice=am_michael" -o speech.json
+boubou run @speech.json "Time to leave" --voice "Second voice" -o line.wav
+boubou pin phonon:31m-en \
+  --voice Marlowe=hf.co/gradium/phonon-voices/voices/Bla6SbVMczYnOhfK.safetensors -o narrator.json
+```
+
+On another host, use `boubou pull @speech.json` to stage the default speaker. Repeat with `--voice "Second voice"` for each additional speaker you need offline. Verified shared files count once. Use `boubou doctor @speech.json` to check the selection locally.
+
+`boubou list --pins` prints saved IDs. Replace `ID` below with a complete `bd1.` ID.
+
+- `boubou pin ID -o copy.json` exports the saved record without contacting the Hub.
+- `boubou forget ID` removes only the mapping. Keep the original JSON to restore it with `boubou pull @file.json` or `boubou pull --offline @file.json` if the assets are still cached.
+- Use `boubou list --pins --desktop` and `boubou forget ID --desktop` for Desktop's separate store. Omit `--cache-dir` and unset `BOUBOU_HOME` when choosing Desktop.
 
 ## Run alongside apps
 

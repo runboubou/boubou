@@ -1,22 +1,93 @@
 use super::{
-    Asset, Reader, Reference, SPEECH, Speech, Synth, Unsupported, VOICES, resolve, voices,
+    Asset, Bound, Reader, Reference, SPEECH, Speech, Synth, Unsupported, VOICES, resolve, voices,
 };
 use crate::protocol::candle;
+
+impl Bound<Speech> {
+    pub fn id(&self) -> &str {
+        self.pin().map_or(self.model, |pin| &pin.id)
+    }
+
+    pub fn voice(&self) -> &str {
+        self.pin()
+            .map_or(self.voice, |pin| &pin.speakers[self.speaker].label)
+    }
+
+    pub(crate) fn worker_voice(&self) -> &str {
+        self.pin()
+            .map_or(self.voice, |pin| &pin.speakers[self.speaker].worker_voice)
+    }
+
+    fn builtins(&self) -> impl Iterator<Item = &'static Speech> + '_ {
+        SPEECH
+            .iter()
+            .chain(VOICES)
+            .take_while(|_| self.pin.is_none())
+            .filter(|b| b.model == self.model && b.backend == self.backend)
+    }
+
+    pub fn voices(&self) -> impl Iterator<Item = &str> {
+        self.pin()
+            .into_iter()
+            .flat_map(|pin| &pin.speakers)
+            .map(|s| s.label.as_str())
+            .chain(self.builtins().map(|b| b.voice))
+    }
+
+    pub fn variants(&self) -> impl Iterator<Item = Self> + '_ {
+        let speakers = self.pin().map_or(0, |pin| pin.speakers.len());
+        (0..speakers)
+            .map(|speaker| Self {
+                speaker,
+                ..self.clone()
+            })
+            .chain(self.builtins().map(Self::builtin))
+    }
+
+    /// Discovery lists the union. A concrete voice can narrow this set.
+    pub fn supported_languages(&self) -> impl Iterator<Item = &'static str> {
+        let mut seen = std::collections::HashSet::new();
+        self.variants()
+            .flat_map(|b| b.profile.languages())
+            .filter(move |code| seen.insert(*code))
+    }
+
+    /// Qwen selects the speaker per request from the same checkpoint.
+    pub(crate) fn worker_binding(&self) -> Self {
+        if self.reader == Synth::Qwen {
+            self.variants().next().unwrap()
+        } else {
+            self.clone()
+        }
+    }
+
+    pub fn with_voice(&self, voice: Option<&str>) -> Result<Self, Unsupported> {
+        match voice {
+            Some(id) if id != self.voice() => self
+                .variants()
+                .find(|b| b.voice() == id)
+                .ok_or(Unsupported::Voice),
+            _ => Ok(self.clone()),
+        }
+    }
+
+    pub(in crate::models) fn available(&self, present: impl Fn(Asset<&str>) -> bool) -> bool {
+        // A voice can require its own language processor as well as a speaker state.
+        let installed = |b: Self| {
+            let model = super::Model::Speech(b);
+            let assets = model.assets();
+            !assets.is_empty() && assets.into_iter().rev().all(&present)
+        };
+        installed(self.clone())
+            || self
+                .variants()
+                .any(|b| b.voice() != self.voice() && installed(b))
+    }
+}
 
 impl Speech {
     /// Use the voice's native speed.
     pub const SPEED: u8 = 1;
-
-    pub fn variants(&self) -> impl Iterator<Item = &'static Speech> + '_ {
-        SPEECH
-            .iter()
-            .chain(VOICES)
-            .filter(|b| b.model == self.model && b.backend == self.backend)
-    }
-
-    pub fn voices(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.variants().map(|b| b.voice)
-    }
 
     pub fn languages(&self) -> impl Iterator<Item = &'static str> {
         self.languages.iter().copied()
@@ -27,58 +98,13 @@ impl Speech {
             .any(|code| crate::models::languages::LANGUAGES.contains(&(code, language)))
     }
 
-    /// Discovery lists the union. A concrete voice can narrow this set.
-    pub fn supported_languages(&self) -> impl Iterator<Item = &'static str> {
-        let mut seen = std::collections::HashSet::new();
-        self.variants()
-            .flat_map(Self::languages)
-            .filter(move |code| seen.insert(*code))
-    }
-
-    /// Qwen selects the speaker per request from the same checkpoint.
-    /// Readers with voice-specific weights keep distinct worker keys.
-    pub(crate) fn worker_binding(&'static self) -> &'static Self {
-        if self.reader == Synth::Qwen {
-            self.variants().next().unwrap()
-        } else {
-            self
-        }
-    }
-
     pub fn incremental(&self) -> bool {
         matches!(self.reader, Synth::Pocket(_) | Synth::Phonon | Synth::Qwen)
     }
-
-    pub fn with_voice(&'static self, voice: Option<&str>) -> Result<&'static Self, Unsupported> {
-        match voice {
-            Some(id) if id != self.voice => self
-                .variants()
-                .find(|b| b.voice == id)
-                .ok_or(Unsupported::Voice),
-            _ => Ok(self),
-        }
-    }
-
-    pub(super) fn files(&self) -> impl Iterator<Item = &Asset> {
-        self.files.iter().chain(self.state.iter())
-    }
-
-    pub(in crate::models) fn available(&self, present: impl Fn(&Asset) -> bool) -> bool {
-        // A voice can require its own language processor as well as a speaker state.
-        let installed = |b: &Speech| {
-            b.state.as_ref().is_none_or(&present)
-                && !b.files.is_empty()
-                && b.files.iter().all(&present)
-        };
-        installed(self)
-            || self
-                .variants()
-                .any(|b| b.voice != self.voice && installed(b))
-    }
 }
 
-pub fn speech(model: &str, backend: Option<&str>) -> Result<&'static Speech, Unsupported> {
-    resolve(SPEECH, model, backend, |b| (b.model, b.backend))
+pub fn speech(model: &str, backend: Option<&str>) -> Result<Bound<Speech>, Unsupported> {
+    resolve(SPEECH, model, backend, |b| (b.model, b.backend)).map(Bound::builtin)
 }
 
 const BASE: Reference = Reference {

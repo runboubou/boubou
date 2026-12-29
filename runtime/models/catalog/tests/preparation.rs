@@ -25,7 +25,7 @@ fn withdrawing_an_offer_stops_hashing_a_new_candidate() -> anyhow::Result<()> {
         let op = host.activity.admit(Source::Game, None).unwrap();
         let offered = Cell::new(false);
         let stopped = Cell::new(false);
-        let result = host.prepare_for(&[Model::Recognition(&LARGE)], &op, &|| {
+        let result = host.prepare_for(&[Model::Recognition(Bound::builtin(&LARGE))], &op, &|| {
             assert!(!stopped.get(), "continued hashing after withdrawal");
             if let Phase::Consent(_) = op.phase() {
                 if !offered.replace(true) {
@@ -73,9 +73,9 @@ fn an_external_writer_satisfies_only_a_verified_offer() -> anyhow::Result<()> {
     fs::create_dir_all(file.parent().unwrap())?;
     fs::write(&file, b"badbad")?;
     let files = &host.executor.files;
-    let models = [Model::Recognition(&SIX)];
+    let models = [Model::Recognition(Bound::builtin(&SIX))];
     let missing = files.missing(&models, &|| Ok(()))?.unwrap();
-    assert!(!host.can_reuse(models[0]));
+    assert!(!host.can_reuse(&models[0]));
     assert!(!files.published_copy(&models, &missing, &|| {
         panic!("rehashed unchanged corrupt candidate")
     }));
@@ -103,7 +103,7 @@ fn an_external_writer_satisfies_only_a_verified_offer() -> anyhow::Result<()> {
         Ok(())
     })?;
     assert!(published.get());
-    assert!(host.can_reuse(models[0]));
+    assert!(host.can_reuse(&models[0]));
     assert!(
         !host
             .activity
@@ -123,7 +123,7 @@ fn a_publication_during_a_larger_prompt_keeps_the_remaining_download_controllabl
     let activity = &runtime.activity;
     let app = activity.admit(Source::Preparation, None).unwrap();
     let other = activity.admit(Source::Game, None).unwrap();
-    let first = Model::Recognition(&SIX);
+    let first = Model::Recognition(Bound::builtin(&SIX));
     const SECOND: Recognizer = Recognizer {
         files: &[tiny(&RECOGNIZERS[1].files[0])],
         ..STT
@@ -132,7 +132,8 @@ fn a_publication_during_a_larger_prompt_keeps_the_remaining_download_controllabl
     fs::create_dir_all(partial.parent().unwrap())?;
     fs::write(&partial, b"abc")?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let result = runtime.prepare_for(&[first, Model::Recognition(&SECOND)], &app, &|| {
+    let models = [first, Model::Recognition(Bound::builtin(&SECOND))];
+    let result = runtime.prepare_for(&models, &app, &|| {
         assert!(std::time::Instant::now() < until);
         let entry = &activity.snapshot().entries[0];
         match entry.phase {
@@ -143,7 +144,7 @@ fn a_publication_during_a_larger_prompt_keeps_the_remaining_download_controllabl
             Phase::Consent(7) => {
                 // A peer publishes the first file while the larger estimate is unanswered.
                 fs::write(&partial, b"abcdef")?;
-                runtime.prepare_for(&[first], &other, &|| Ok(()))?;
+                runtime.prepare_for(&models[..1], &other, &|| Ok(()))?;
             }
             Phase::Consent(amount) => panic!("Unnecessary approval for {amount}"),
             Phase::Downloading(_, _) => {
@@ -199,14 +200,18 @@ fn same_name_preparations_pause_cancel_and_reuse_another_publication() -> anyhow
         let [game, reader, waiting] = requests.each_ref().map(|operation| {
             let host = &runtime;
             scope.spawn(move || {
-                host.prepare_for(&[Model::Recognition(&SIX)], operation, &|| {
-                    anyhow::ensure!(Instant::now() < until, "Preparation stalled");
-                    anyhow::ensure!(
-                        !matches!(operation.phase(), Phase::Downloading(..)),
-                        "Unexpected fetch"
-                    );
-                    Ok(())
-                })
+                host.prepare_for(
+                    &[Model::Recognition(Bound::builtin(&SIX))],
+                    operation,
+                    &|| {
+                        anyhow::ensure!(Instant::now() < until, "Preparation stalled");
+                        anyhow::ensure!(
+                            !matches!(operation.phase(), Phase::Downloading(..)),
+                            "Unexpected fetch"
+                        );
+                        Ok(())
+                    },
+                )
             })
         });
         click(0, Command::Approve);
@@ -246,7 +251,7 @@ fn desktop_rechecks_the_approved_amount_and_never_parks_content_behind_a_writer(
         return Ok(());
     };
     let models = Selection {
-        stt: Some(&SIX),
+        stt: Some(Bound::builtin(&SIX)),
         ..Selection::resolve([("stt", SIX.model)]).unwrap()
     };
     let host = Runtime::desktop(&dir);
@@ -259,8 +264,9 @@ fn desktop_rechecks_the_approved_amount_and_never_parks_content_behind_a_writer(
     fs::write(&partial, b"abc")?;
     let op = host.activity.admit(Source::Preparation, None).unwrap();
     let first = Cell::new(None);
-    let prepare =
-        |check: &dyn Fn() -> Result<()>| host.prepare_for(&[Model::Recognition(&SIX)], &op, check);
+    let prepare = |check: &dyn Fn() -> Result<()>| {
+        host.prepare_for(&[Model::Recognition(Bound::builtin(&SIX))], &op, check)
+    };
     prepare(&|| {
         let entry = host.activity.snapshot().entries.pop().unwrap();
         assert!(!matches!(entry.phase, Phase::Downloading(..)));
@@ -272,7 +278,7 @@ fn desktop_rechecks_the_approved_amount_and_never_parks_content_behind_a_writer(
             if let Some(old) = first.get() {
                 assert_eq!(bytes, 6);
                 assert!(!host.activity.control(old, Command::Approve));
-                let error = host.open(models, &|| Ok(())).err().unwrap();
+                let error = host.open(models.clone(), &|| Ok(())).err().unwrap();
                 assert!(matches!(
                     error.downcast_ref(),
                     Some(InferenceError::MissingFiles)
@@ -296,7 +302,7 @@ fn desktop_rechecks_the_approved_amount_and_never_parks_content_behind_a_writer(
         assert!(!matches!(op.phase(), Phase::Consent(_)));
         Ok(())
     })?;
-    assert!(host.open(models, &|| Ok(())).is_err());
+    assert!(host.open(models.clone(), &|| Ok(())).is_err());
     Ok(())
 }
 
@@ -312,15 +318,15 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     let runtime = Runtime::desktop(&dir);
     const VOICE: Speech = Speech { peak: 1, ..POCKET };
     let models = Selection {
-        stt: Some(&STT),
-        tts: Some(&VOICE),
+        stt: Some(Bound::builtin(&STT)),
+        tts: Some(Bound::builtin(&VOICE)),
         ..Selection::resolve([("stt", STT.model)]).unwrap()
     };
     assert!(models.check_capacity().is_ok());
     // Any attempt to prepare the first stage would fail on this file.
     fs::write(dir.join("qwen"), b"not a directory")?;
     test_support::write_program(&dir.join("boubou-whisper"), "#!/bin/sh\nexit 1\n");
-    let open = || runtime.open(models, &|| Ok(())).err().unwrap();
+    let open = || runtime.open(models.clone(), &|| Ok(())).err().unwrap();
 
     let workers = dirs::data_local_dir().unwrap().join("boubou/workers");
     assert!(workers.starts_with(&dir));
@@ -331,7 +337,7 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     assert!(matches!(open().downcast_ref(), Some(Unavailable::Capacity)));
     assert!(matches!(
         runtime
-            .check_session_capacity(models, &|| Ok(()))
+            .check_session_capacity(&models, &|| Ok(()))
             .unwrap_err()
             .downcast_ref(),
         Some(Unavailable::Capacity)
@@ -344,10 +350,16 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     let err = runtime
         .prepare_for(&models.models().collect::<Vec<_>>(), &op, &|| Ok(()))
         .unwrap_err();
-    assert_eq!(err.downcast_ref(), Some(&Model::Speech(&VOICE)));
+    assert_eq!(
+        err.downcast_ref(),
+        Some(&Model::Speech(Bound::builtin(&VOICE)))
+    );
     assert!(runtime.activity.snapshot().entries[0].control.is_none());
     assert_eq!(op.phase(), crate::activity::Phase::Idle);
-    assert_eq!(open().downcast_ref(), Some(&Model::Speech(&VOICE)));
+    assert_eq!(
+        open().downcast_ref(),
+        Some(&Model::Speech(Bound::builtin(&VOICE)))
+    );
     assert!(runtime.is_desktop());
     Ok(())
 }

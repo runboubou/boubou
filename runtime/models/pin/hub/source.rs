@@ -1,0 +1,292 @@
+use super::{Invalid, Origin, Part, valid_path, valid_repo, valid_revision};
+use crate::digest::{hex, sha256};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
+
+pub(super) type Get<'a> = dyn Fn(&str, u64) -> Result<Vec<u8>> + 'a;
+
+#[derive(PartialEq)]
+enum Scope {
+    File,
+    Directory,
+    Either,
+}
+
+pub(super) struct Source {
+    pub repo: String,
+    revision: Option<String>,
+    pub path: String,
+    pub quant: Option<String>,
+    scope: Scope,
+}
+
+impl Source {
+    pub fn parse(input: &str) -> Result<Self, Invalid> {
+        Self::read(input).map_err(|e| Invalid(e.to_string()))
+    }
+
+    fn read(input: &str) -> Result<Self> {
+        const FORMAT: &str = "Use hf.co/owner/repo[@full-commit][/path], hf.co/owner/repo:QUANT or a Hugging Face HTTPS model page.";
+        let (name, web) = if let Some(name) = input.strip_prefix("hf.co/") {
+            (name, false)
+        } else {
+            let name = input
+                .strip_prefix("https://huggingface.co/")
+                .or_else(|| input.strip_prefix("https://hf.co/"))
+                .context(FORMAT)?;
+            (name, true)
+        };
+        let (owner, rest) = name.split_once('/').context(FORMAT)?;
+        let (repo, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let (repo, quant) = repo.split_once(':').map_or((repo, None), |(repo, q)| {
+            (repo, Some(q.to_ascii_uppercase()))
+        });
+        let (repo, mut revision) = repo
+            .split_once('@')
+            .map_or((repo, None), |(repo, r)| (repo, Some(r)));
+        let repo = format!("{owner}/{repo}");
+        ensure!(valid_repo(&repo), "{FORMAT}");
+        if let Some(q) = &quant {
+            ensure!(
+                matches!(
+                    q.as_str(),
+                    "Q4_K_M" | "Q5_K_M" | "Q8_0" | "Q5_0" | "Q5_1" | "F16"
+                ),
+                "Unsupported quantization. Select an exact supported file."
+            );
+            ensure!(
+                tail.is_empty(),
+                "Use a repository quantization or an exact path."
+            );
+        }
+        let (path, scope) = if web && !tail.is_empty() {
+            ensure!(revision.is_none(), "{FORMAT}");
+            let (page, tail) = tail.split_once('/').context(FORMAT)?;
+            let (rev, path) = tail.split_once('/').unwrap_or((tail, ""));
+            revision = (rev != "main").then_some(rev);
+            match page {
+                "tree" if path != "/" => (path.strip_suffix('/').unwrap_or(path), Scope::Directory),
+                "blob" if !path.is_empty() => (path, Scope::File),
+                "resolve" => {
+                    let file = path.strip_suffix("?download=true").unwrap_or(path);
+                    ensure!(!file.is_empty(), "{FORMAT}");
+                    (file, Scope::File)
+                }
+                _ => bail!("{FORMAT}"),
+            }
+        } else if let Some(path) = tail.strip_suffix('/') {
+            ensure!(!path.is_empty(), "{FORMAT}");
+            (path, Scope::Directory)
+        } else {
+            (tail, Scope::Either)
+        };
+        ensure!(
+            revision.is_none_or(valid_revision),
+            "Use a full lowercase commit hash or a Hugging Face page on main."
+        );
+        let path = path
+            .replace("%20", " ")
+            .replace("%2B", "+")
+            .replace("%2b", "+");
+        ensure!(
+            path.is_empty() || valid_path(&path),
+            "Invalid Hugging Face file or directory path."
+        );
+        Ok(Self {
+            repo,
+            revision: revision.map(str::to_owned),
+            path,
+            quant,
+            scope,
+        })
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        self.path.is_empty()
+            || (self.scope != Scope::Directory && self.path == path)
+            || (self.scope != Scope::File
+                && path
+                    .strip_prefix(&self.path)
+                    .is_some_and(|suffix| suffix.starts_with('/')))
+    }
+
+    pub fn same_commit(&mut self, other: &Self) -> Result<()> {
+        ensure!(
+            self.repo.eq_ignore_ascii_case(&other.repo),
+            Invalid("Use one repository for all Phonon speakers.".into())
+        );
+        if let Some(revision) = &other.revision {
+            ensure!(
+                self.revision.get_or_insert_with(|| revision.clone()) == revision,
+                Invalid("Use one exact commit per repository.".into())
+            );
+        }
+        Ok(())
+    }
+
+    pub fn open(&self, get: &Get<'_>) -> Result<Repo> {
+        let revision = self
+            .revision
+            .as_ref()
+            .map_or_else(String::new, |r| format!("/revision/{r}"));
+        let url = format!("api/models/{}{revision}?blobs=true", self.repo);
+        let bytes = get(&url, 4 << 20)
+            .with_context(|| format!("Cannot read public Hugging Face model {}.", self.repo))?;
+        let listing: Listing =
+            serde_json::from_slice(&bytes).context("Invalid Hugging Face file listing.")?;
+        ensure!(
+            !listing.private && listing.gated == false,
+            "Select a public, ungated model."
+        );
+        ensure!(
+            listing.id.eq_ignore_ascii_case(&self.repo)
+                && valid_revision(&listing.sha)
+                && self.revision.as_ref().is_none_or(|r| r == &listing.sha),
+            "Hugging Face returned an unexpected model or revision."
+        );
+        let mut files = BTreeMap::new();
+        for blob in listing.siblings {
+            if valid_path(&blob.rfilename) {
+                ensure!(
+                    files.insert(blob.rfilename.clone(), blob).is_none(),
+                    "Duplicate file in Hugging Face listing."
+                );
+            }
+        }
+        Ok(Repo {
+            origin: Origin {
+                repo: listing.id,
+                revision: listing.sha,
+            },
+            files,
+            gguf: listing.gguf,
+            tags: listing.tags,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Listing {
+    id: String,
+    sha: String,
+    private: bool,
+    gated: serde_json::Value,
+    gguf: Option<Gguf>,
+    #[serde(default)]
+    tags: Vec<String>,
+    siblings: Vec<Blob>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Gguf {
+    pub architecture: Option<String>,
+    pub total: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Blob {
+    rfilename: String,
+    #[serde(rename = "blobId")]
+    id: String,
+    size: u64,
+    lfs: Option<Lfs>,
+}
+
+#[derive(Deserialize)]
+struct Lfs {
+    size: u64,
+    sha256: String,
+}
+
+pub(super) struct Repo {
+    pub origin: Origin,
+    pub gguf: Option<Gguf>,
+    pub tags: Vec<String>,
+    files: BTreeMap<String, Blob>,
+}
+
+impl Repo {
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+
+    pub fn kokoro_voices(&self, root: &str) -> impl Iterator<Item = (&str, &str)> {
+        let dir = format!("{root}voices/");
+        let offset = dir.len();
+        self.files
+            .range(dir.clone()..)
+            .map(|(path, _)| path.as_str())
+            .take_while(move |path| path.starts_with(&dir))
+            .filter_map(move |path| {
+                let id = path[offset..].strip_suffix(".bin")?;
+                let (dialect, name) = id.split_once('_')?;
+                (matches!(dialect, "af" | "am" | "bf" | "bm")
+                    && !name.is_empty()
+                    && !name.contains('/'))
+                .then_some((id, path))
+            })
+    }
+
+    pub fn source(&self, path: &str) -> String {
+        format!("hf.co/{}@{}/{path}", self.origin.repo, self.origin.revision)
+    }
+
+    pub fn git(&self, path: &str, get: &Get<'_>) -> Result<Vec<u8>> {
+        let file = self
+            .files
+            .get(path)
+            .ok_or_else(|| Invalid(format!("Missing {path}.")))?;
+        let size = file.size;
+        ensure!(
+            file.lfs.is_none() && size <= 4 << 20 && valid_revision(&file.id),
+            "Invalid or oversized Git object for {path}."
+        );
+        let url = format!("{}/raw/{}/{path}", self.origin.repo, self.origin.revision);
+        let bytes = get(&url, size).with_context(|| format!("Cannot read {path}."))?;
+        let id = Sha1::new()
+            .chain_update(format!("blob {size}\0"))
+            .chain_update(&bytes)
+            .finalize();
+        ensure!(
+            bytes.len() as u64 == size && hex(&id) == file.id,
+            "Git verification failed for {path}."
+        );
+        Ok(bytes)
+    }
+
+    pub fn part(&self, source: usize, role: &str, path: &str, get: &Get<'_>) -> Result<Part> {
+        let file = self
+            .files
+            .get(path)
+            .ok_or_else(|| Invalid(format!("Missing {role} file {path}.")))?;
+        let size = file.size;
+        ensure!(size > 0, "Empty {role} file {path}.");
+        let sha256 = if let Some(lfs) = &file.lfs {
+            ensure!(
+                lfs.size == size
+                    && lfs.sha256.len() == 64
+                    && lfs
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "Invalid Git LFS metadata for {path}."
+            );
+            lfs.sha256.clone()
+        } else {
+            sha256(&self.git(path, get)?[..])?
+        };
+        Ok(Part {
+            role: role.into(),
+            source,
+            path: path.into(),
+            size,
+            sha256,
+        })
+    }
+}

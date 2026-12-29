@@ -94,6 +94,7 @@ impl Request<'_, '_> {
         let cancelled = AtomicBool::new(false);
         let runtime = &self.desk.runtime;
         let closing = &self.desk.closing;
+        let transcription = selection.stt.is_some();
         let opened = thread::scope(|scope| -> Result<_> {
             let load = thread::Builder::new().spawn_scoped(scope, || {
                 operation.run(|| {
@@ -132,7 +133,7 @@ impl Request<'_, '_> {
         let code = exchange(
             &mut page,
             early,
-            selection.stt.is_some(),
+            transcription,
             &self.desk.closing,
             operation,
             |input| session.send_sized(input.request, input.command, input.bytes),

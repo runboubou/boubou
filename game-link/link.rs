@@ -246,8 +246,8 @@ impl Game {
         })
     }
 
-    pub(crate) fn selection(&self) -> Option<Selection> {
-        Some(self.binding.as_ref()?.setup.as_ref().ok()?.models)
+    pub(crate) fn selection(&self) -> Option<&Selection> {
+        Some(&self.binding.as_ref()?.setup.as_ref().ok()?.models)
     }
 
     pub(crate) fn connected_app(&self) -> Option<&str> {

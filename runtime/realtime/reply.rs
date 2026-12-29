@@ -123,7 +123,7 @@ impl Reply {
                 }
             } else {
                 let Ok(ticket) = state.jobs.submit(Work::Speak(
-                    self.settings.voice.unwrap(),
+                    self.settings.voice.clone().unwrap(),
                     self.settings.reply_language.map(|(code, _)| code),
                     sentence.trim().into(),
                 )) else {
@@ -250,7 +250,7 @@ impl State {
         };
         if reply.settings.audio {
             let Ok(ticket) = self.jobs.submit(Work::Speak(
-                reply.settings.voice.unwrap(),
+                reply.settings.voice.clone().unwrap(),
                 reply.settings.reply_language.map(|(code, _)| code),
                 text.clone(),
             )) else {

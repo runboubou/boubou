@@ -5,6 +5,8 @@ mod english_normalization;
 #[path = "../frames.rs"]
 mod frames;
 mod graph;
+mod inspect;
+mod limit;
 mod mms;
 mod parakeet;
 mod protocol;
@@ -20,17 +22,37 @@ mod supertonic;
 mod worker;
 
 fn main() -> std::process::ExitCode {
-    use anyhow::ensure;
+    use anyhow::{Context, ensure};
     worker::main(|| {
         #[cfg(windows)]
         load_runtime()?;
-        let mut args = std::env::args().skip(1);
+        let mut args = worker::arguments();
+        if worker::pinned() {
+            let budget = args.next().context("Missing memory budget")?;
+            limit::memory(budget.parse()?)?;
+        }
         let family = args.next().unwrap_or_default();
+        // Pinned files are untrusted. Check each graph before it is parsed.
+        let roles: &[&str] = match family.as_str() {
+            _ if !worker::pinned() => &[],
+            "silero" => &["silero"],
+            "kokoro" => &["kokoro"],
+            "parakeet" => &["features", "encoder", "decoder"],
+            _ => anyhow::bail!("Unsupported pinned model family"),
+        };
+        let mut roles = roles.iter();
+        let mut load = |args: &mut _| {
+            let bytes = worker::asset(args, true)?.1;
+            if let Some(role) = roles.next() {
+                inspect::stream(std::io::Cursor::new(&bytes), role, &|| Ok(()))?;
+            }
+            Ok(bytes)
+        };
         if matches!(family.as_str(), "kitten" | "kokoro") {
             let speaker = args
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("Missing voice"))?;
-            let asset = || Ok(worker::asset(&mut args, true)?.1);
+            let asset = || load(&mut args);
             let (mut model, ready) = if family == "kitten" {
                 (
                     style_tts2::Synthesizer::kitten(asset, &speaker)?,
@@ -47,7 +69,7 @@ fn main() -> std::process::ExitCode {
                 model.synthesize(text, lang, || job.cancelled())
             });
         }
-        let asset = || Ok(worker::asset(&mut args, true)?.1);
+        let mut asset = || load(&mut args);
         if family == "chattts" {
             let mut model = chat_tts::Synthesizer::load(asset)?;
             ensure!(args.next().is_none(), "Unexpected ChatTTS resource");
@@ -72,7 +94,7 @@ fn main() -> std::process::ExitCode {
             );
         }
         if family == "silero" || family == "smart-turn" {
-            let bytes = worker::asset(&mut args, true)?.1;
+            let bytes = asset()?;
             ensure!(args.next().is_none(), "Unexpected detector resource");
             return detection(&family, &bytes);
         }
@@ -153,6 +175,7 @@ fn detection(family: &str, bytes: &[u8]) -> anyhow::Result<()> {
 
 // Preserve 50 ms before the first sound and 120 ms after the last.
 fn audible(audio: &[f32], rate: u32) -> anyhow::Result<&[f32]> {
+    anyhow::ensure!(audio.iter().all(|s| s.is_finite()), "Invalid audio samples");
     let heard = |x: &f32| x.abs() > 0.002;
     let start = audio
         .iter()
@@ -201,6 +224,11 @@ mod tests {
         assert_eq!(trimmed, &speech[800..43881]);
         assert_eq!(audible(trimmed, RATE).unwrap(), trimmed);
         assert!(audible(&[0.; 1024], RATE).is_err());
+        speech[0] = f32::NAN;
+        assert!(audible(&speech, RATE).is_err());
+        speech[0] = 0.;
+        speech[47999] = f32::INFINITY;
+        assert!(audible(&speech, RATE).is_err());
         assert_eq!(
             audible(&speech[40000..41001], RATE).unwrap().last(),
             Some(&-0.1)

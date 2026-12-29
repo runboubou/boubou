@@ -1,7 +1,11 @@
 //! Blocking model calls stay outside the ordered session. Each selected
 //! component serializes its own jobs, so cancellation can race a fresh turn.
 use super::*;
-use crate::{generation::Decoded, models::catalog::Model, workers::Executor};
+use crate::{
+    generation::Decoded,
+    models::catalog::{Model, Speech},
+    workers::Executor,
+};
 use anyhow::Context;
 use std::sync::{
     Arc, Mutex,
@@ -12,15 +16,11 @@ use std::thread::JoinHandle;
 
 #[derive(Debug)]
 pub enum Work {
-    Detect(&'static crate::models::catalog::Detector, Vec<u8>),
+    Detect(Bound<Detector>, Vec<u8>),
     Recognize(Vec<i16>, Option<String>),
     Count(Prompt),
     Generate(Prompt),
-    Speak(
-        &'static crate::models::catalog::Speech,
-        Option<&'static str>,
-        String,
-    ),
+    Speak(Bound<Speech>, Option<&'static str>, String),
 }
 
 #[derive(Debug)]
@@ -165,9 +165,9 @@ impl Jobs {
                     };
                     let run = || -> Result<()> {
                         check()?;
-                        match (model, work) {
+                        match (&model, work) {
                             (Model::Detector(_), Work::Detect(b, mut input)) => {
-                                let scores = executor.detect(b, &mut input, &check)?;
+                                let scores = executor.detect(&b, &mut input, &check)?;
                                 send(ResultPart::Scores(input, scores))
                             }
                             (Model::Recognition(b), Work::Recognize(pcm, lang)) => {
@@ -190,7 +190,7 @@ impl Jobs {
                             (Model::Speech(_), Work::Speak(b, language, text)) => {
                                 // Changing voices may require a download. File transfers
                                 // and locks have their own deadlines before inference.
-                                let mut reading = executor.speak(b, &text, language, &|| {
+                                let mut reading = executor.speak(&b, &text, language, &|| {
                                     crate::check_cancel(&cancelled)
                                 })?;
                                 progress.set(Instant::now());
@@ -262,7 +262,7 @@ impl Jobs {
         })
     }
 
-    pub(super) fn missing_voice(&self, voice: &'static crate::models::catalog::Speech) -> bool {
+    pub(super) fn missing_voice(&self, voice: &Bound<Speech>) -> bool {
         self.executor
             .as_ref()
             .is_some_and(|executor| executor.missing_voice(voice))
@@ -321,13 +321,13 @@ mod tests {
             return Ok(());
         }
         let runtime = Runtime::new(&std::env::temp_dir(), true);
-        let model = Model::Speech(&POCKET);
+        let model = Model::Speech(POCKET);
         let pool = runtime.executor.pool.clone();
-        pool.acquire(model, model.host_peak(0), test_support::loaded_reader)?
+        pool.acquire(&model, model.host_peak(0), test_support::loaded_reader)?
             .release();
         let executor = Arc::new(runtime.executor);
-        let mut selection = Selection::resolve([("tts", POCKET.model)])?;
-        selection.tts = Some(&POCKET);
+        let mut selection = Selection::resolve([("tts", POCKET.id())])?;
+        selection.tts = Some(POCKET);
 
         let activity = Activity::default();
         let operation = activity.admit(Source::Realtime, None).unwrap();
@@ -338,7 +338,7 @@ mod tests {
         assert!(activity.maintenance().is_err());
 
         // The worker sends one frame, then stalls until it is cancelled.
-        let ticket = jobs.submit(Work::Speak(&POCKET, None, "blocked".into()))?;
+        let ticket = jobs.submit(Work::Speak(POCKET, None, "blocked".into()))?;
         let (_, part) = jobs.results.recv_timeout(Duration::from_secs(30))?;
         assert!(matches!(part, ResultPart::Pcm(_)), "{part:?}");
         let wait = |expected: bool| {

@@ -9,8 +9,16 @@ fn unavailable_desktop_voice_keeps_the_current_session_settings() -> Result<()> 
     };
     let runtime = Runtime::desktop(&dir);
     let models = Selection::resolve([("tts", "pocket-tts:english_2026-10"), ("voice", "alba")])?;
-    let next = models.tts.unwrap().with_voice(Some("marius")).unwrap();
-    let session = Session::new(models, Jobs::start(Arc::new(runtime.executor), models)?);
+    let next = models
+        .tts
+        .as_ref()
+        .unwrap()
+        .with_voice(Some("marius"))
+        .unwrap();
+    let session = Session::new(
+        models.clone(),
+        Jobs::start(Arc::new(runtime.executor), models.clone())?,
+    );
     let _ = session.read()?;
     let before = session.position();
     let change = || -> Result<_> {
@@ -221,7 +229,7 @@ fn an_isolated_line_uses_the_selected_voice_without_the_dialogue_language() {
     let (_, Work::Speak(voice, None, text)) = d.job() else {
         panic!()
     };
-    assert_eq!(voice.voice, "marius");
+    assert_eq!(voice.voice(), "marius");
     assert_eq!(text, "Inventory full.");
     assert_eq!(before, d.session.position());
 }
@@ -341,7 +349,7 @@ fn missing_stages_are_checked_per_request_and_captions_have_no_speech_limit() {
     let (voice, Work::Speak(speaker, Some("en"), line)) = d.job() else {
         panic!()
     };
-    assert_eq!(speaker.voice, "marius");
+    assert_eq!(speaker.voice(), "marius");
     assert_eq!(line, text);
     done(
         &d.finish(&voice, ResultPart::MissingFiles),

@@ -48,6 +48,25 @@ snapshot!(
     "models--gradium--phonon-31m-en",
     "8c64b55ec301728e2d1695bfea87a08a267d0c2d"
 );
+// This immutable base also defines the phonon/31m-en contract in bb1.
+pub(in crate::models) const PHONON_31M_EN: [Asset; 3] = [
+    phonon!(
+        "config.json",
+        2851,
+        "7062ea376e6b158543c8abec8e5af67df171c49ad70eb7e2a0fb25c16f265e06"
+    ),
+    phonon!(
+        "tokenizer.json",
+        277967,
+        "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936"
+    ),
+    phonon!(
+        "model.safetensors",
+        102823920,
+        "8a04cf833cfe69b67c2ec968b2d31244655b9accc84ade9c0ebcc176f2074607"
+    ),
+];
+
 snapshot!(
     speaker,
     "models--gradium--phonon-voices",
@@ -1047,9 +1066,7 @@ readers! {
         "estelle" => Some(pocket!("languages/spanish_24l/embeddings/estelle.safetensors", 30285152, "8d231ad63a63c1a184046fd1e2547d02000dd501d9541bc6ea54bfb5c7d4bc89"))
     }
     PHONON: ("phonon:31m-en", "xn", Synth::Phonon, &["en"], 1) [
-        phonon!("config.json", 2851, "7062ea376e6b158543c8abec8e5af67df171c49ad70eb7e2a0fb25c16f265e06"),
-        phonon!("tokenizer.json", 277967, "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936"),
-        phonon!("model.safetensors", 102823920, "8a04cf833cfe69b67c2ec968b2d31244655b9accc84ade9c0ebcc176f2074607")
+        PHONON_31M_EN[0], PHONON_31M_EN[1], PHONON_31M_EN[2]
     ] {
         "Zoey" => Some(speaker!("voices/NbpkqMVS3CJeq2j8.safetensors", 256136, "97c7f8c253413574406ab80dd23f49c3ebb2517163b00a9bf86b9c4cf43e7e23")),
         "Juniper" => Some(speaker!("voices/NIWIOv5vTi5eRMj8.safetensors", 256136, "444378eb06b7c492b86e8fc7d13e4db1a3c0cf3e68891a960bf6f0a41a13ef35")),

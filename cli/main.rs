@@ -6,6 +6,7 @@
 compile_error!("Boubou supports macOS, Linux and Windows x64 MSVC.");
 
 mod models;
+mod pin;
 mod run;
 
 use anyhow::{Context, Result};
@@ -38,10 +39,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// List the model IDs available on this computer.
-    List,
+    /// List supported built-ins, or the IDs stored in this cache.
+    List {
+        /// Show saved model IDs, even if their files need repair.
+        #[arg(long)]
+        pins: bool,
+        /// Look in the Desktop cache.
+        #[arg(long, requires = "pins", conflicts_with = "cache_dir")]
+        desktop: bool,
+    },
     /// Run one model directly. Download missing files unless offline.
     Run(run::Run),
+    /// Pin a Hugging Face model or voice into a deterministic JSON record.
+    Pin(pin::Pin),
+    /// Forget a stored bd1. ID on this host. Keep shared model files.
+    Forget {
+        /// A local bd1. ID from boubou list --pins.
+        id: String,
+        /// Remove the ID from the Desktop cache.
+        #[arg(long, conflicts_with = "cache_dir")]
+        desktop: bool,
+    },
     /// Run the local server for apps.
     Serve(models::Serve),
     /// Download and verify the selected model and what runs it.
@@ -57,9 +75,6 @@ enum Action {
 }
 
 fn main() {
-    boubou_runtime::models::cache::listen(|label| {
-        let _ = run::stderr(format!("{label}\n"));
-    });
     let code = match run() {
         Ok(()) => 0,
         Err(error) if error.is::<Cancelled>() => 130,
@@ -82,6 +97,10 @@ fn main() {
 /// The command line, whose help and usage name what the user types to start Boubou.
 fn command_line() -> clap::Command {
     Cli::command().bin_name("boubou")
+}
+
+fn default_cache() -> Option<PathBuf> {
+    dirs::cache_dir().map(|p| p.join(if cfg!(windows) { "BouBou" } else { "boubou" }))
 }
 
 fn interrupted() -> Result<Arc<AtomicBool>> {
@@ -114,20 +133,62 @@ fn run() -> Result<()> {
         println!();
         return Ok(());
     };
-    let cache = cli
-        .cache_dir
-        .or_else(|| {
-            dirs::cache_dir().map(|p| p.join(if cfg!(windows) { "BouBou" } else { "boubou" }))
-        })
-        .context("Cannot find a cache directory. Set BOUBOU_HOME or --cache-dir.")?;
+    let cache = if matches!(
+        command,
+        Action::List { desktop: true, .. } | Action::Forget { desktop: true, .. }
+    ) {
+        #[cfg(windows)]
+        let dir = dirs::data_local_dir()
+            .context("Cannot locate LocalAppData.")?
+            .join("BouBou");
+        #[cfg(not(windows))]
+        let dir = boubou_runtime::models::cache::desktop_root()?
+            .parent()
+            .unwrap()
+            .to_owned();
+        dir
+    } else {
+        cli.cache_dir
+            .or_else(default_cache)
+            .context("Cannot find a cache directory. Set BOUBOU_HOME or --cache-dir.")?
+    };
+    boubou_runtime::models::cache::listen(|label| {
+        // A cache hit can check many voices from the same bundle.
+        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        if let Ok(mut last) = LAST.lock()
+            && *last != label
+        {
+            let _ = run::stderr(format!("{label}\n"));
+            label.clone_into(&mut last);
+        }
+    });
     match command {
-        Action::List => {
+        Action::List { pins: true, .. } => {
+            let runtime = boubou_runtime::Runtime::new(&cache, true);
+            let check = run::interruptible()?;
+            let write = run::writer(std::io::stdout(), &check)?;
+            for id in runtime.record_ids()? {
+                write(format!("{id}\n").into_bytes())?;
+            }
+            Ok(())
+        }
+        Action::List { .. } => {
             for model in models::supported() {
                 println!("{}", model.id());
             }
             Ok(())
         }
         Action::Run(model) => model.execute(&cache),
+        Action::Pin(pin) => pin.execute(&cache),
+        Action::Forget { id, .. } => {
+            anyhow::ensure!(
+                boubou_runtime::models::pin::valid_id(&id),
+                run::Usage::new("Use a stored model ID from `boubou list --pins`.")
+            );
+            let check = run::interruptible()?;
+            boubou_runtime::Runtime::new(&cache, true).forget(&id, &check)?;
+            run::stderr(format!("Forgot {id}. Kept shared files.\n"))
+        }
         Action::Serve(serve) => serve.run(&cache),
         Action::Pull { model, offline } => models::pull(model, &cache, offline),
         Action::Doctor(model) => models::doctor(model, &cache),
@@ -147,7 +208,7 @@ mod tests {
                 else {
                     unreachable!()
                 };
-                assert_eq!(model.resolve().unwrap().id(), listed.id());
+                assert_eq!(model.resolve(None).unwrap().id(), listed.id());
             }
             assert!(Cli::try_parse_from(["boubou", command]).is_err());
             assert!(Cli::try_parse_from(["boubou", command, "other"]).is_err());

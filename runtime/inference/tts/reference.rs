@@ -67,7 +67,7 @@ impl Runtime {
         request.extend_from_slice(&sample.wav);
         let lease = self
             .executor
-            .lease(Model::Reference(sample.binding), check)?;
+            .lease(&Model::Reference(sample.binding), check)?;
         Reading::begin(lease, &request, check)
     }
 }

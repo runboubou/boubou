@@ -2,7 +2,7 @@ use super::*;
 use boubou_runtime::tts::Sample;
 
 pub(super) enum Voice<'a> {
-    BuiltIn(&'static catalog::Speech, Option<&'a str>),
+    BuiltIn(&'a catalog::Bound<catalog::Speech>, Option<&'a str>),
     Reference(Sample<'a>),
 }
 
@@ -69,7 +69,7 @@ impl Request<'_, '_> {
             Ok(binding) => binding,
             Err(cause) => return self.unsupported(client, cause),
         };
-        let voices = discovery::voices(&self.desk.runtime, binding);
+        let voices = discovery::voices(&self.desk.runtime, &binding);
         self.complete(
             client,
             "application/json",
@@ -194,7 +194,7 @@ impl Request<'_, '_> {
         };
         self.native_speech(
             &mut client,
-            Voice::BuiltIn(binding, data["language"].as_str()),
+            Voice::BuiltIn(&binding, data["language"].as_str()),
             text,
             data["response_format"] != "pcm",
             data["stream"] == true,

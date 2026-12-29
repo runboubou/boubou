@@ -18,13 +18,13 @@ fn cold_and_offline_recognition() -> anyhow::Result<()> {
     let silence = vec![0; 42 * 16_000];
     let delayed = [&silence[..28 * 16_000], &pcm, &silence].concat();
     let binding = recognition("whisper-base", None).unwrap();
-    let model = Model::Recognition(binding);
+    let model = Model::Recognition(binding.clone());
 
     for offline in [false, true] {
         let runtime = Runtime::new(&cache, offline);
-        assert_eq!(runtime.state(model), (offline, false));
+        assert_eq!(runtime.state(&model), (offline, false));
         let read =
-            |samples: &[i16], language| runtime.recognize(binding, samples, language, &|| Ok(()));
+            |samples: &[i16], language| runtime.recognize(&binding, samples, language, &|| Ok(()));
         for (samples, language) in [(&pcm, None), (&delayed, Some("en"))] {
             let text = read(samples, language)?.to_ascii_lowercase();
             assert!(
@@ -35,10 +35,10 @@ fn cold_and_offline_recognition() -> anyhow::Result<()> {
             );
             assert!(read(&silence, language)?.is_empty());
         }
-        assert_eq!(runtime.state(model), (true, true));
-        for other in Model::supported().filter(|&other| other != model) {
-            let embedded = matches!(other, Model::Detector(d) if d.embedded());
-            assert_eq!(runtime.state(other), (embedded, embedded), "{other}");
+        assert_eq!(runtime.state(&model), (true, true));
+        for other in Model::supported().filter(|other| *other != model) {
+            let embedded = matches!(&other, Model::Detector(d) if d.embedded());
+            assert_eq!(runtime.state(&other), (embedded, embedded), "{other}");
         }
     }
     Ok(())

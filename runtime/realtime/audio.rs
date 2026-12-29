@@ -2,15 +2,15 @@
 use super::{Selection, Settings, settings::Detection};
 use crate::{
     audio::{MAX_TURN_SAMPLES, MIN_TURN_SAMPLES, Resampler},
-    models::catalog::{Detector, EARSHOT},
+    models::catalog::{Bound, Detector, EARSHOT},
 };
 use std::collections::VecDeque;
 
 // A pending format change can select either 16 or 24 kHz.
 pub(super) const MAX_QUEUED: usize = MAX_TURN_SAMPLES * 3 / 2;
 
-pub(super) fn frame_size(selection: Selection) -> usize {
-    selection.vad.unwrap_or(&EARSHOT).window_samples
+pub(super) fn frame_size(selection: &Selection) -> usize {
+    selection.vad.as_deref().unwrap_or(&EARSHOT).window_samples
 }
 
 /// A clip has its own converter. Sharing the stream's filter would leak
@@ -62,7 +62,7 @@ impl Downsample {
 }
 
 pub(super) enum Boundary {
-    Check(&'static Detector, Vec<u8>),
+    Check(Bound<Detector>, Vec<u8>),
     Start(u64),
     End(u64, Vec<i16>),
     Overflow(u64),
@@ -86,7 +86,7 @@ pub(super) struct Buffer {
 impl Buffer {
     // An idle detector needs at least a voiced frame and a quiet one
     // to commit a turn. Preserve that decision across a later reset.
-    pub fn may_end(&self, selection: Selection) -> bool {
+    pub fn may_end(&self, selection: &Selection) -> bool {
         self.active || self.tail.len() >= 2 * frame_size(selection)
     }
 
@@ -104,7 +104,7 @@ impl Buffer {
         &mut self,
         pcm: Vec<i16>,
         config: &Settings,
-        selection: Selection,
+        selection: &Selection,
     ) -> Option<Boundary> {
         // Once an unscored buffer is refused, none of its suffix can start
         // a new turn. Clear, commit or a format reset starts fresh.
@@ -150,10 +150,10 @@ impl Buffer {
 
     // The samples stay here until their scores arrive. A manual commit
     // can cancel either model without waiting for it or losing any PCM.
-    pub fn next(&mut self, selection: Selection, vad: &Detection) -> Option<Boundary> {
+    pub fn next(&mut self, selection: &Selection, vad: &Detection) -> Option<Boundary> {
         let size = frame_size(selection);
         while self.tail.len() >= size {
-            let score = if let Some(binding) = selection.vad.filter(|b| !b.embedded()) {
+            let score = if let Some(binding) = selection.vad.as_ref().filter(|b| !b.embedded()) {
                 let Some(score) = self.scores.next() else {
                     // Bound the work before the next possible interruption.
                     let count = (self.tail.len() / size).min(8) * size;
@@ -166,7 +166,7 @@ impl Buffer {
                             .copied()
                             .flat_map(i16::to_le_bytes),
                     );
-                    return Some(Boundary::Check(binding, input));
+                    return Some(Boundary::Check(binding.clone(), input));
                 };
                 score
             } else {
@@ -204,11 +204,11 @@ impl Buffer {
                     return Some(Boundary::Overflow(self.elapsed / 16));
                 }
             } else if pause && !self.deferred {
-                if let Some(binding) = selection.turn {
+                if let Some(binding) = &selection.turn {
                     let tail =
                         &self.samples[self.samples.len().saturating_sub(binding.window_samples)..];
                     let input = tail.iter().copied().flat_map(i16::to_le_bytes).collect();
-                    return Some(Boundary::Check(binding, input));
+                    return Some(Boundary::Check(binding.clone(), input));
                 }
                 return Some(self.end());
             }

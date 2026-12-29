@@ -1,7 +1,7 @@
 //! Decode app settings once. A patch stays independent of the live settings
 //! until its place in the queue, including resets and partial VAD edits.
 use super::*;
-use crate::models::catalog::{Speech, TokenBudget};
+use crate::models::catalog::{Bound, Speech, TokenBudget};
 use serde::{Serialize, Serializer};
 use serde_json::Map;
 
@@ -17,7 +17,7 @@ pub(super) struct Detection {
 }
 
 impl Detection {
-    fn defaults(models: Selection) -> Self {
+    fn defaults(models: &Selection) -> Self {
         Self {
             threshold: 0.5,
             prefix_padding_ms: 300,
@@ -27,14 +27,17 @@ impl Detection {
         }
     }
 
-    fn check(&self, models: Selection) -> Checked<()> {
+    fn check(&self, models: &Selection) -> Checked<()> {
         if !(0.0..=1.0).contains(&self.threshold) {
             return Err("audio.input.turn_detection.threshold");
         }
         let turn_ms = crate::audio::MAX_TURN_SAMPLES / 16;
         let frame_ms = audio::frame_size(models) / 16;
         // Leave one voiced frame before the rounded-up silence.
-        let window_ms = models.turn.map_or(turn_ms, |b| b.window_samples / 16);
+        let window_ms = models
+            .turn
+            .as_ref()
+            .map_or(turn_ms, |b| b.window_samples / 16);
         let max_quiet = (window_ms / frame_ms - 1) * frame_ms;
         if !(frame_ms..=max_quiet).contains(&self.silence_duration_ms) {
             return Err("audio.input.turn_detection.silence_duration_ms");
@@ -132,8 +135,8 @@ impl InputEdit {
         Ok(input)
     }
 
-    fn apply(&self, next: &mut Settings, models: Selection) -> Checked<()> {
-        let stt = models.stt.ok_or("audio.input")?;
+    fn apply(&self, next: &mut Settings, models: &Selection) -> Checked<()> {
+        let stt = models.stt.as_ref().ok_or("audio.input")?;
         if let Some(rate) = self.rate {
             next.input_rate = rate;
         }
@@ -349,9 +352,9 @@ impl Update {
         &self,
         field: &str,
         settings: &Settings,
-        models: Selection,
+        models: &Selection,
     ) -> Option<(u32, u32)> {
-        let binding = models.llm?;
+        let binding = models.llm.as_ref()?;
         match field {
             "context_budget.total_tokens" => {
                 let room = self
@@ -417,7 +420,7 @@ pub(super) struct Settings {
     pub trim: bool,
     pub input_rate: u32,
     pub output_rate: u32,
-    pub voice: Option<&'static Speech>,
+    pub voice: Option<Bound<Speech>>,
     pub detect: Option<Detection>,
     pub language: Option<String>,
     pub reply_language: Option<(&'static str, &'static str)>,
@@ -425,8 +428,12 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    pub fn new(models: Selection) -> Self {
-        let (temperature, top_p) = models.llm.map(|b| b.default_sampling()).unwrap_or_default();
+    pub fn new(models: &Selection) -> Self {
+        let (temperature, top_p) = models
+            .llm
+            .as_ref()
+            .map(|b| b.default_sampling())
+            .unwrap_or_default();
         Self {
             instructions: Arc::default(),
             stop_note: None,
@@ -438,8 +445,8 @@ impl Settings {
             trim: true,
             input_rate: 24000,
             output_rate: 24000,
-            voice: models.tts,
-            detect: models.stt.map(|_| Detection::defaults(models)),
+            voice: models.tts.clone(),
+            detect: models.stt.as_ref().map(|_| Detection::defaults(models)),
             language: None,
             reply_language: None,
             audio: models.tts.is_some(),
@@ -449,7 +456,7 @@ impl Settings {
     pub fn change(
         &self,
         update: &Update,
-        models: Selection,
+        models: &Selection,
         isolated_audio: Option<bool>,
     ) -> Result<Self, InvalidSetting> {
         let mut next = if let Some(audio) = isolated_audio {
@@ -457,7 +464,7 @@ impl Settings {
                 budget: self.budget,
                 temperature: self.temperature,
                 top_p: self.top_p,
-                voice: self.voice,
+                voice: self.voice.clone(),
                 output_rate: self.output_rate,
                 audio,
                 ..Self::new(models)
@@ -473,12 +480,12 @@ impl Settings {
         Ok(next)
     }
 
-    fn apply(&mut self, update: &Update, models: Selection) -> Checked<()> {
+    fn apply(&mut self, update: &Update, models: &Selection) -> Checked<()> {
         for option in &update.0 {
             match option {
                 Setting::Input(edit) => edit.apply(self, models)?,
                 Setting::Output { rate, voice } => {
-                    let binding = models.tts.ok_or("audio.output")?;
+                    let binding = models.tts.as_ref().ok_or("audio.output")?;
                     if let Some(rate) = rate {
                         self.output_rate = *rate;
                     }
@@ -513,11 +520,14 @@ impl Settings {
                 Setting::Tools(tools) => self.tools.clone_from(tools),
                 Setting::Choice(choice) => self.choice.clone_from(choice),
                 Setting::Limit(limit) => self.budget.output = *limit,
-                Setting::ResetLimit => self.budget.output = models.llm.unwrap().defaults.output,
+                Setting::ResetLimit => {
+                    self.budget.output = models.llm.as_ref().unwrap().defaults.output
+                }
                 Setting::Context(total) => {
                     let field = "context_budget.total_tokens";
                     let (min, max) = update.token_range(field, self, models).unwrap();
-                    self.budget.total = total.unwrap_or(models.llm.unwrap().defaults.total);
+                    self.budget.total =
+                        total.unwrap_or(models.llm.as_ref().unwrap().defaults.total);
                     if !(min..=max).contains(&self.budget.total) {
                         return Err(field);
                     }
@@ -527,7 +537,7 @@ impl Settings {
                 Setting::Trim(trim) => self.trim = *trim,
             }
         }
-        if let Some(binding) = models.llm {
+        if let Some(binding) = &models.llm {
             if self.budget.reserve() == 0 || self.budget.reserve() >= self.budget.total {
                 return Err("max_output_tokens");
             }
@@ -535,7 +545,7 @@ impl Settings {
         }
         if self.audio
             && let Some((_, language)) = self.reply_language
-            && self.voice.is_some_and(|b| !b.speaks(language))
+            && self.voice.as_ref().is_some_and(|b| !b.speaks(language))
         {
             return Err("reply_language");
         }
@@ -605,8 +615,8 @@ impl Description {
             }
             session["audio"]["input"] = json!({"format":{"type":"audio/pcm","rate":s.input_rate},"turn_detection":detect,"transcription":{"language":s.language}});
         }
-        if let Some(voice) = s.voice {
-            session["audio"]["output"] = json!({"format":{"type":"audio/pcm","rate":s.output_rate},"voice":voice.voice,"speed":Speech::SPEED});
+        if let Some(voice) = &s.voice {
+            session["audio"]["output"] = json!({"format":{"type":"audio/pcm","rate":s.output_rate},"voice":voice.voice(),"speed":Speech::SPEED});
         }
     }
 }

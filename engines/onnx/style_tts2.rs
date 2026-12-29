@@ -10,9 +10,9 @@
 //!   prior and returns a [n] waveform. English only.
 //! - Kokoro maps symbols with its `tokenizer.json` vocabulary, frames ids as
 //!   `0 … 0`, picks the style row by the id count within its 512-id context
-//!   and returns a [1, n] waveform whole.
-use crate::worker::InvalidInput;
-use anyhow::{Context, Result, bail, ensure};
+//!   and returns a [1, n] or [n] waveform whole.
+use crate::{graph::Io, worker::InvalidInput};
+use anyhow::{Context, Result, ensure};
 use kokoro_micro::{Lang, g2p};
 use ndarray_npy::ReadNpyExt;
 use ort::{
@@ -102,7 +102,7 @@ impl Synthesizer {
     /// Takes the graph, `config.json` and `voices.npz` in order. `voice` is
     /// an npz key such as `expr-voice-5-m` or an alias from the config.
     pub fn kitten(mut asset: impl FnMut() -> Result<Vec<u8>>, voice: &str) -> Result<Self> {
-        let session = graph(&asset()?, &[-1])?;
+        let session = graph(&asset()?, &[("waveform", Float32, &[-1])])?;
         let config: Value = serde_json::from_slice(&asset()?)?;
         ensure!(
             matches!(config["type"].as_str(), Some("ONNX1" | "ONNX2")),
@@ -149,7 +149,16 @@ impl Synthesizer {
     /// and the chosen speaker's style in that order.
     pub fn kokoro(mut asset: impl FnMut() -> Result<Vec<u8>>, speaker: &str) -> Result<Self> {
         let language = Lang::from_voice(speaker).context("Unknown Kokoro voice language")?;
-        let session = graph(&asset()?, &[1, -1])?;
+        ensure!(
+            !crate::worker::pinned()
+                || matches!(language, Lang::AmericanEnglish | Lang::BritishEnglish),
+            "Unsupported Kokoro voice language"
+        );
+        let waveforms: &[Io] = &[
+            ("waveform", Float32, &[1, -1]),
+            ("waveform", Float32, &[-1]),
+        ];
+        let session = graph(&asset()?, waveforms)?;
         let vocab = kokoro_vocab(&asset()?)?;
         let phonemes = if language == Lang::Hindi {
             // Keep vowel length, stress and the matra after a nukta (ज़ा).
@@ -157,23 +166,13 @@ impl Synthesizer {
         } else {
             Phonemes::Kokoro(language)
         };
-        let voice = asset()?;
-        ensure!(
-            !voice.is_empty() && voice.len() % (4 * STYLE) == 0,
-            "Incompatible Kokoro voice"
-        );
+        let styles = crate::inspect::styles(&asset()?)?;
         Ok(Self {
             phonemes,
             family: Family::Kokoro,
             session,
             vocab,
-            styles: voice
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(f32::from_le_bytes)
-                .collect(),
+            styles,
             speed: 1.0,
         })
     }
@@ -216,7 +215,12 @@ impl Synthesizer {
                 "style" => TensorRef::from_array_view(([1, STYLE], &self.styles[row * STYLE..][..STYLE]))?,
                 "speed" => TensorRef::from_array_view(([1usize], &[self.speed][..]))?,
             ])?;
-            let (_, wave) = out["waveform"].try_extract_tensor::<f32>()?;
+            let (shape, wave) = out["waveform"].try_extract_tensor::<f32>()?;
+            ensure!(
+                matches!(&shape[..], [_] | [1, _])
+                    && wave.len() <= SAMPLE_RATE as usize * 600 - audio.len(),
+                "Invalid StyleTTS waveform"
+            );
             // A fixed 5,000-sample cut removes voiced endings in early Kitten checkpoints.
             audio.extend_from_slice(crate::audible(wave, SAMPLE_RATE)?);
         }
@@ -266,7 +270,7 @@ impl Synthesizer {
     }
 }
 
-fn graph(bytes: &[u8], waveform: &'static [i64]) -> Result<Session> {
+fn graph(bytes: &[u8], waveforms: &[Io]) -> Result<Session> {
     crate::graph::graph(
         "StyleTTS",
         bytes,
@@ -276,30 +280,13 @@ fn graph(bytes: &[u8], waveform: &'static [i64]) -> Result<Session> {
                 ("style", Float32, &[1, STYLE as i64]),
                 ("speed", Float32, &[1]),
             ],
-            &[("waveform", Float32, waveform)],
+            waveforms,
         ],
     )
 }
 
 fn kokoro_vocab(json: &[u8]) -> Result<HashMap<char, i64>> {
-    let tokenizer: Value = serde_json::from_slice(json)?;
-    let vocab = tokenizer["model"]["vocab"]
-        .as_object()
-        .context("Missing Kokoro vocabulary")?
-        .iter()
-        .map(|(symbol, id)| {
-            let mut chars = symbol.chars();
-            match (chars.next(), chars.next(), id.as_i64()) {
-                (Some(c), None, Some(id)) => Ok((c, id)),
-                _ => bail!("Invalid Kokoro symbol {symbol:?}"),
-            }
-        })
-        .collect::<Result<HashMap<_, _>>>()?;
-    ensure!(
-        vocab.get(&'$') == Some(&0),
-        "Incompatible Kokoro vocabulary"
-    );
-    Ok(vocab)
+    crate::inspect::symbols(&serde_json::from_slice(json)?)
 }
 
 /// Split unknown symbols into canonical parts. Punctuation and unsupported

@@ -1,4 +1,4 @@
-use super::{Asset, Decoder, Recognizer, Unsupported, resolve};
+use super::{Asset, Bound, Decoder, Recognizer, Unsupported, resolve};
 
 pub(super) const RECOGNIZERS: &[Recognizer] = &[
     Recognizer {
@@ -64,20 +64,31 @@ pub(super) const RECOGNIZERS: &[Recognizer] = &[
     },
 ];
 
+impl Bound<Recognizer> {
+    pub fn id(&self) -> &str {
+        self.pin().map_or(self.model, |pin| &pin.id)
+    }
+}
+
 impl Recognizer {
     // The native Whisper binding runs greedy decoding without retries.
     pub const TEMPERATURE: f64 = 0.;
+}
 
+impl Bound<Recognizer> {
     /// Automatic language detection is separate from support for a language hint.
     pub fn languages(&self) -> impl Iterator<Item = &'static str> {
         let count = match self.decoder {
             Decoder::Whisper(n) => n,
             Decoder::Parakeet => 0,
         };
+        // A TDT export can have a different training language from the
+        // curated Parakeet model. Its decoder accepts no language hints.
+        let curated_tdt = count == 0 && self.pin().is_none();
         crate::models::languages::LANGUAGES[..count]
             .iter()
             .map(|pair| pair.0)
-            .chain(crate::models::languages::parakeet_languages().filter(move |_| count == 0))
+            .chain(crate::models::languages::parakeet_languages().filter(move |_| curated_tdt))
     }
 
     pub fn accepts_language(&self, language: &str) -> bool {
@@ -85,6 +96,6 @@ impl Recognizer {
     }
 }
 
-pub fn recognition(model: &str, backend: Option<&str>) -> Result<&'static Recognizer, Unsupported> {
-    resolve(RECOGNIZERS, model, backend, |b| (b.model, b.backend))
+pub fn recognition(model: &str, backend: Option<&str>) -> Result<Bound<Recognizer>, Unsupported> {
+    resolve(RECOGNIZERS, model, backend, |b| (b.model, b.backend)).map(Bound::builtin)
 }
