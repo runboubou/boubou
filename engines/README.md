@@ -89,6 +89,12 @@ For a curated default or a new reader, follow these steps. Name model-specific f
 
 ## Verify
 
+- Check pinned worker isolation outside an existing sandbox. Use an Apple silicon Mac or an x86-64 Linux host with Landlock ABI 3 and seccomp. [Native CLI acceptance](../.github/workflows/qwen-macos.yml) runs this check on fresh hosts. The shared worker test uses the Whisper binary without any model files.
+
+  ```sh
+  bash .github/scripts/check_worker_isolation.sh
+  ```
+
 - `python3 -B tests/smoke/smoke.py target/release/boubou` checks authentication, discovery, reference validation, Realtime selection and Earshot offline. Only the test client uses Python. The service starts with an empty `PATH` and a disposable cache.
 - [The file API check](../tests/smoke/smoke_speech_transcription_api.py) runs Pocket and Whisper together. It verifies backends, downloads, offline restart, streamed audio and transcription. Supply a private, empty cache and a synthetic recording of “Hello. Dinner is ready.”
 

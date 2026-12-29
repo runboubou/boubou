@@ -108,10 +108,7 @@ mod tests {
     };
 
     #[test]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "requires Landlock ABI 3 and seccomp on an unrestricted host"
-    )]
+    #[ignore = "requires a host outside a sandbox (Linux needs Landlock ABI 3 and seccomp)"]
     fn only_inherited_descriptors_survive() -> Result<()> {
         const CHILD: &str = "BOUBOU_TEST_ISOLATED";
         if let Some(dir) = env::var_os(CHILD) {
