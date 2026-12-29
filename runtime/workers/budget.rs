@@ -1,6 +1,9 @@
 //! Crash-released reservations across all hosts running as the same user.
 use super::pool::Unavailable;
-use crate::{models::catalog::Model, platform};
+use crate::{
+    models::catalog::{Model, Selection},
+    platform,
+};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 #[cfg(windows)]
@@ -42,13 +45,63 @@ pub(super) struct Peak {
 /// The CUDA decoder's weights and KV cache live on its device. Linux can
 /// reclaim the upload's file cache. WDDM charges system commit for device
 /// allocations plus driver and staging buffers.
-pub(crate) fn host_bytes(peak: u64, cuda: bool) -> u64 {
+fn host_bytes(peak: u64, cuda: bool) -> u64 {
     if cuda && cfg!(target_os = "linux") {
         peak.min(2 << 30)
     } else if cuda && cfg!(windows) && peak != 0 {
         peak.saturating_add(512 << 20)
     } else {
         peak
+    }
+}
+
+impl Model {
+    pub(crate) fn host_peak(self, context: u32) -> u64 {
+        host_bytes(self.peak_for(context), self.uses_vram())
+    }
+}
+
+impl Selection {
+    pub fn required_memory(self) -> u64 {
+        self.models()
+            .map(|model| model.host_peak(self.context_tokens()))
+            .sum()
+    }
+
+    fn check_host_memory(self, total: Option<u64>) -> Result<(), String> {
+        let bytes = self.required_memory();
+        #[cfg(windows)]
+        let bytes = bytes.saturating_add(windows_reserve(bytes, 0, None));
+        if total.is_none_or(|total| bytes > total) {
+            let gib = bytes.div_ceil(1 << 30);
+            return Err(format!(
+                "The selected models and context need at least {gib} GiB of memory."
+            ));
+        }
+        Ok(())
+    }
+
+    /// A selection that exceeds physical RAM cannot recover by waiting
+    /// for other sessions. Transient headroom is checked at admission.
+    pub fn check_capacity(self) -> Result<(), String> {
+        self.check_host_memory(platform::memory())?;
+        #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+        if let Some(llm) = self.llm.filter(|model| model.cuda) {
+            let card = platform::device().ok();
+            #[cfg(target_os = "linux")]
+            let card = card.flatten();
+            let needed = llm.peak_for(self.context_tokens());
+            let (total, _) = card
+                .and_then(|gpu| gpu.memory().ok())
+                .ok_or("Cannot measure video memory.")?;
+            if total < needed {
+                let gib = needed.div_ceil(1 << 30);
+                return Err(format!(
+                    "The selected model and context need at least {gib} GiB of video memory."
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

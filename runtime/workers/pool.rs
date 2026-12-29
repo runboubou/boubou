@@ -217,22 +217,37 @@ impl Pool {
         self.acquire_ready(model, bytes, || Ok(()), |_| launch(), |_| Ok(()))
     }
 
+    // A session keeps one reservation across a voice switch. The old
+    // process can still be idle or exiting while its replacement prepares.
+    fn charged<'a>(&self, entries: impl Iterator<Item = (&'a Model, &'a Entry)>) -> u64 {
+        let mut stages = 0;
+        let mut speech = 0;
+        for (&model, entry) in entries {
+            if self.speech_slot(model).is_some() {
+                speech = speech.max(entry.bytes);
+            } else {
+                stages += entry.bytes;
+            }
+        }
+        stages + speech
+    }
+
     // Claim before slow preparation. Idle workers remain usable until the
     // replacement is pinned, but new requests must fit alongside this claim.
     fn claim(&self, model: Model, bytes: u64) -> Result<Option<Server>> {
         self.reap();
         let mut entries = self.entries.lock().unwrap();
-        let used: u64 = entries.values().map(|e| e.bytes).sum();
+        let used = self.charged(entries.iter());
         let exclusive = self.speech_slot(model).is_some()
             || !entries.contains_key(&model) && self.capacity.saturating_sub(used) < bytes;
-        let mut busy = 0;
-        for (&id, entry) in entries.iter().filter(|(_, e)| e.idle.is_none()) {
-            if id == model || (exclusive && same_binding(id, model)) {
-                bail!(Unavailable::Busy)
-            }
-            busy += entry.bytes;
+        let busy = entries.iter().filter(|(_, e)| e.idle.is_none());
+        if busy
+            .clone()
+            .any(|(&id, _)| id == model || (exclusive && same_binding(id, model)))
+        {
+            bail!(Unavailable::Busy)
         }
-        if self.capacity.saturating_sub(busy) < bytes {
+        if self.capacity.saturating_sub(self.charged(busy)) < bytes {
             bail!(Unavailable::Capacity)
         }
         let entry = entries.entry(model).or_default();
@@ -244,7 +259,7 @@ impl Pool {
         loop {
             self.reap();
             let mut entries = self.entries.lock().unwrap();
-            let used: u64 = entries.values().map(|e| e.bytes).sum();
+            let used = self.charged(entries.iter());
             // A voice may still be exiting after a failed stop or a concurrent
             // reap. A session cannot lend that slot to another process.
             if (self.speech_slot(model).is_some() || used > self.capacity)
@@ -404,6 +419,74 @@ mod tests {
         voice.release();
         let reused = pool.acquire(alternate, 1, || panic!("must reuse"))?;
         assert!(!reused.fresh);
+        Ok(())
+    }
+
+    #[test]
+    fn restarting_a_detector_during_a_voice_switch_preserves_the_recognizer() -> Result<()> {
+        use crate::{models::catalog, test_support};
+        if test_support::responding_to_speech()? {
+            return Ok(());
+        }
+        let recognizer = Model::Recognition(catalog::recognition("whisper-base", None).unwrap());
+        let detector = Model::Detector(catalog::detection("silero-vad:5", None).unwrap());
+        let next = Model::Speech(catalog::POCKET.with_voice(Some("eve")).unwrap());
+        for retiring in [false, true] {
+            let mut pool = Pool::new(3);
+            pool.voice = Some((SPEECH, File::open(std::env::current_exe()?)?));
+            let reader = pool.acquire(recognizer, 1, test_support::loaded_reader)?;
+            // Either the oldest idle stage, or a stage still processing input.
+            let _busy = if retiring {
+                Some(reader)
+            } else {
+                reader.release();
+                None
+            };
+            pool.acquire(SPEECH, 1, test_support::loaded_reader)?
+                .release();
+            let replacement = pool.acquire_ready(
+                next,
+                1,
+                || {
+                    // The detector needs a fresh process while the next voice
+                    // is claimed but cannot yet use the shared reservation.
+                    if retiring {
+                        let old = pool
+                            .entries
+                            .lock()
+                            .unwrap()
+                            .get_mut(&SPEECH)
+                            .unwrap()
+                            .idle
+                            .take();
+                        drop(old);
+                        pool.defer(SPEECH, Box::new(|| false));
+                    }
+                    pool.acquire(detector, 1, test_support::loaded_reader)?
+                        .release();
+                    assert!(pool.loaded(recognizer));
+                    Ok(())
+                },
+                |()| {
+                    assert!(!retiring, "previous voice is still exiting");
+                    test_support::loaded_reader()
+                },
+                |_| Ok(()),
+            );
+            if retiring {
+                assert!(matches!(
+                    replacement.err().unwrap().downcast_ref(),
+                    Some(Unavailable::Busy)
+                ));
+                pool.defer(SPEECH, Box::new(|| true));
+                pool.acquire(next, 1, test_support::loaded_reader)?
+                    .release();
+            } else {
+                replacement?.release();
+            }
+            assert!(pool.loaded(detector));
+            assert!(pool.loaded(next));
+        }
         Ok(())
     }
 
