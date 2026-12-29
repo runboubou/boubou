@@ -9,6 +9,8 @@ pub mod windows;
 /// the rows that were drawn, even if the host has since sent a different set.
 pub trait App {
     fn rows(&self) -> Vec<Row>;
+    #[cfg(target_os = "macos")]
+    fn more(&self) -> Vec<Row>;
     fn activate(&mut self, action: Action);
     fn closed(&self) -> bool;
     fn back(&mut self) -> bool;
@@ -109,7 +111,6 @@ pub enum Activity {
     Active,
     Disconnected,
     Checking,
-    Loading,
     WaitingForMemory,
     Permission(u64),
     Transfer { done: u64, total: u64, paused: bool },
@@ -150,8 +151,7 @@ impl Client {
             Connected => Row::new(Kind::Connected, name, ""),
             Active => Row::new(Kind::Active, name, ""),
             Disconnected => Row::new(Kind::Reconnect, name, "Reconnect").on(Action::Reconnect(id)),
-            Checking => Row::new(Kind::Item, name, "Preparing…").on(Action::Pause(id)),
-            Loading => Row::new(Kind::Text, name, "Preparing…"),
+            Checking => Row::new(Kind::Text, name, "Preparing…"),
             WaitingForMemory => Row::new(Kind::Text, name, "Waiting for memory"),
             Permission(bytes) => Row::new(Kind::Item, name, &format!("Download {}…", size(bytes)))
                 .on(Action::Show(Page::Consent(id))),
@@ -167,15 +167,19 @@ impl Client {
                         "Pause".into()
                     }
                 } else {
-                    let done = size(done.min(total));
-                    let total = size(total);
-                    let left = done
-                        .strip_suffix(if total.ends_with(" GB") { " GB" } else { " MB" })
-                        .unwrap_or(&done);
-                    format!("{left} / {total}")
+                    let done = done.min(total);
+                    if total < 1_000_000_000 {
+                        format!("{} / {} MB", done / 1_000_000, total.div_ceil(1_000_000))
+                    } else {
+                        format!("{:.1} / {:.1} GB", done as f64 / 1e9, total as f64 / 1e9)
+                    }
                 };
-                let percent = ((u128::from(done.min(total)) * 100 + u128::from(total) / 2)
-                    / u128::from(total.max(1))) as u8;
+                let percent = if done >= total {
+                    100
+                } else {
+                    ((u128::from(done) * 100 + u128::from(total) / 2) / u128::from(total)).min(99)
+                        as u8
+                };
                 let kind = if total == 0 {
                     Kind::Item
                 } else {
@@ -251,7 +255,7 @@ impl Default for Menu {
 }
 
 impl Menu {
-    pub fn client(&self, id: Id) -> Option<&Client> {
+    fn client(&self, id: Id) -> Option<&Client> {
         self.clients.iter().find(|c| c.id == id)
     }
 
@@ -283,6 +287,10 @@ impl Menu {
     }
 
     pub fn rows(&self) -> Vec<Row> {
+        self.rows_on(self.page)
+    }
+
+    pub fn rows_on(&self, page: Page) -> Vec<Row> {
         use Action::Show;
         use Kind::*;
         use Page::*;
@@ -294,7 +302,7 @@ impl Menu {
         } else {
             "PC"
         };
-        match self.page {
+        match page {
             Home => {
                 let mut rows = vec![Row::new(Header, "BouBou", self.status), Row::separator()];
                 rows.extend(self.clients.iter().map(Client::row));
@@ -376,6 +384,9 @@ impl Menu {
                 rows
             }
             ConfirmRemoval => {
+                if self.selected_bytes() == 0 {
+                    return vec![Row::item("Back", Show(Storage))];
+                }
                 let names = self
                     .downloads
                     .iter()
@@ -459,9 +470,7 @@ impl Menu {
             .map(|d| d.bytes)
             .sum()
     }
-}
 
-impl Menu {
     /// Only offer actions the current desktop can perform. Its Game Link channel
     /// controls a single preparation and cannot cancel or remove a consumer.
     pub fn desktop(page: Page, login: bool) -> Self {
@@ -477,6 +486,11 @@ impl Menu {
             confirm_quit: true,
             ..Self::default()
         }
+    }
+
+    pub fn preparing(&mut self, activity: Activity) {
+        self.clients.push(Client::new(0, "", activity));
+        self.details.push(Row::item("Pause", Action::Pause(0)));
     }
 
     pub fn problem(&mut self, cause: &str, advice: &str, retry: Option<&str>) {

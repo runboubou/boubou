@@ -86,14 +86,12 @@ impl Preview {
             "disk" => menu.clients.push(reader(LowSpace)),
             "memory" => menu.clients.push(reader(WaitingForMemory)),
             "interrupted" | "failed" => {
-                menu.status = "Needs attention";
                 let reason = if scene == "interrupted" {
                     "The conversation stopped."
                 } else {
                     "Could not prepare the selected models. Try again."
                 };
-                menu.details.push(Row::new(Kind::Text, reason, ""));
-                menu.details.push(Row::item("Retry", Action::Retry(1)));
+                menu.problem(reason, "", Some("Retry"));
             }
             "unknown" => {
                 menu.status = "Local service";
@@ -149,6 +147,11 @@ impl App for Preview {
         self.menu.rows()
     }
 
+    #[cfg(target_os = "macos")]
+    fn more(&self) -> Vec<Row> {
+        self.menu.rows_on(Page::More)
+    }
+
     fn closed(&self) -> bool {
         self.closed
     }
@@ -182,9 +185,9 @@ impl App for Preview {
                 m.clients.retain(|c| c.id != id);
                 m.page = Page::Home;
             }
-            Retry(_) if m.status == "Needs attention" => {
+            Retry(id) if m.status == "Needs attention" => {
                 m.details.clear();
-                m.clients.clear();
+                m.clients.retain(|c| c.id != id);
                 m.status = "Ready";
             }
             Pause(id) | Resume(id) | Download(id) | Reconnect(id) | Retry(id) => {
@@ -197,7 +200,6 @@ impl App for Preview {
                         total,
                         paused: matches!(action, Pause(_)),
                     },
-                    (Pause(_), _) => Paused,
                     (Resume(_), _) => Checking,
                     (Reconnect(_), _) => Connected,
                     _ => TRANSFER,

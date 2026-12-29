@@ -50,7 +50,7 @@ pub fn main() -> ExitCode {
     }
     // Setup holds the claim. It only wants to know whether this version starts.
     if std::env::args_os().skip(1).eq([owner::CHECK]) {
-        return match tray::run(true, true) {
+        return match tray::run(true, true, false) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
@@ -88,9 +88,9 @@ pub fn main() -> ExitCode {
     let _log = log::open(&folder.join("logs"));
     // A registry failure must not keep BouBou out of the notification area.
     let keys = startup::Keys::user();
-    if let Ok(command) = startup::command() {
-        let _ = startup::launch(&keys, &command);
-    }
+    let first = startup::command()
+        .and_then(|command| startup::launch(&keys, &command))
+        .unwrap_or(false);
     let (send, receive) = mpsc::channel();
     if pause::stored(&keys) {
         let _ = send.send(Action::Pause);
@@ -141,7 +141,7 @@ pub fn main() -> ExitCode {
                 boubou_runtime::trace::trace("local_server_failed", format_args!(""));
             }
         });
-    let result = tray::run(false, background);
+    let result = tray::run(false, background, first);
     let deadline = Instant::now() + QUIT_WAIT;
     stop.store(true, Ordering::Release);
     tray::send(Action::Quit);

@@ -52,6 +52,7 @@ mod menu {
     };
 
     unsafe extern "C" {
+        fn bou_prepare();
         fn bou_installed() -> bool;
         fn bou_paused() -> bool;
         fn bou_pause(paused: bool);
@@ -72,9 +73,15 @@ mod menu {
                 menu.clients.push(Client::new(0, name, Activity::Connected));
                 return menu;
             }
-            Ok(Status::Checking) => Activity::Checking,
-            Ok(Status::Loading) => Activity::Loading,
-            Ok(Status::WaitingForMemory) => Activity::WaitingForMemory,
+            Ok(Status::Checking | Status::WaitingForMemory) => {
+                menu.preparing(if matches!(display, Ok(Status::Checking)) {
+                    Activity::Checking
+                } else {
+                    Activity::WaitingForMemory
+                });
+                return menu;
+            }
+            Ok(Status::Loading) => Activity::Checking,
             Ok(Status::Paused) => {
                 menu.details.push(Row::item("Resume", Action::Resume(0)));
                 return menu;
@@ -185,14 +192,20 @@ mod menu {
             if self.background.is_none()
                 && let Err(message) = *display
             {
-                let mut menu = Menu {
-                    page: self.page,
-                    ..Menu::default()
-                };
-                menu.problem(message, "", None);
-                return menu.rows();
+                return vec![
+                    Row::new(boubou_desktop::Kind::Header, "BouBou", "Needs attention"),
+                    Row::separator(),
+                    Row::new(boubou_desktop::Kind::Text, message, ""),
+                    Row::separator(),
+                    Row::new(boubou_desktop::Kind::Item, "Quit BouBou", "⌘Q").on(Action::Quit),
+                ];
             }
             snapshot(&display, self.page, login).rows()
+        }
+
+        fn more(&self) -> Vec<Row> {
+            // SAFETY: the login item belongs to the AppKit main thread.
+            Menu::desktop(Page::More, unsafe { bou_login() }).rows()
         }
 
         fn activate(&mut self, action: Action) {
@@ -253,6 +266,8 @@ mod menu {
     }
 
     pub fn main() -> ExitCode {
+        // SAFETY: run once before launching any threads.
+        unsafe { bou_prepare() };
         let (commands, receive) = mpsc::channel();
         let mut app = Desktop {
             page: Page::Home,

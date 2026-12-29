@@ -185,3 +185,29 @@ fn recovery_stays_with_the_affected_app() {
     click(&mut app, "Audiobook Reader");
     assert_eq!(app.menu.clients[0].activity, TRANSFER);
 }
+
+#[test]
+fn progress_is_not_readiness_and_a_late_pause_cannot_replace_a_retry() {
+    let mut app = Preview::new("download").unwrap();
+    let pause = app.rows()[2].action.unwrap();
+    let transfer = |done, total| Activity::Transfer {
+        done,
+        total,
+        paused: false,
+    };
+    for (done, total, percent) in [(999, 1000, 99), (1000, 1000, 100), (u64::MAX, 1, 100)] {
+        app.menu.clients[0].activity = transfer(done, total);
+        assert_eq!(
+            app.rows()[2].kind,
+            Kind::Transfer {
+                percent,
+                paused: false
+            }
+        );
+    }
+    app.menu.clients[0].activity = transfer(20, 0);
+    assert_eq!(app.rows()[2].detail, "Pause");
+    app.menu.clients[0].activity = Activity::Failed("Retry");
+    app.activate(pause);
+    assert_eq!(app.rows()[2].detail, "Retry");
+}

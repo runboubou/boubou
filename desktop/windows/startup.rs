@@ -89,7 +89,8 @@ pub(super) fn command() -> io::Result<String> {
 
 /// Turns Start with Windows on at this user's first launch. Later, while it stays registered,
 /// points it at `command`, so a moved or updated copy still starts.
-pub(super) fn launch(keys: &Keys, command: &str) -> io::Result<()> {
+/// Returns whether to introduce the tray icon on this launch.
+pub(super) fn launch(keys: &Keys, command: &str) -> io::Result<bool> {
     let _lock = keys.lock_run()?;
     let first = read(&keys.own, OFFERED, RRF_RT_ANY)?.is_none();
     if first {
@@ -99,7 +100,7 @@ pub(super) fn launch(keys: &Keys, command: &str) -> io::Result<()> {
     if first || read(&keys.run, NAME, RRF_RT_REG_SZ)?.is_some() {
         set_run(keys, command)?;
     }
-    Ok(())
+    Ok(first)
 }
 
 pub(super) fn state(keys: &Keys) -> io::Result<Startup> {
@@ -418,9 +419,9 @@ pub(super) mod tests {
         let scratch = Scratch::new("first");
         let keys = &scratch.keys;
         assert_eq!(state(keys).unwrap(), Startup::Off);
-        launch(keys, r#""C:\one\boubou-desktop.exe""#).unwrap();
+        assert!(launch(keys, r#""C:\one\boubou-desktop.exe""#).unwrap());
         assert_eq!(state(keys).unwrap(), Startup::On);
-        launch(keys, r#""C:\two\boubou-desktop.exe""#).unwrap();
+        assert!(!launch(keys, r#""C:\two\boubou-desktop.exe""#).unwrap());
         assert_eq!(
             scratch.command().as_deref(),
             Some(r#""C:\two\boubou-desktop.exe""#)

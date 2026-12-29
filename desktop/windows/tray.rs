@@ -37,8 +37,9 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext},
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETFOCUS,
-            NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_NOSOUND,
+            NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION,
+            NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
             NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
             ShellExecuteW,
         },
@@ -138,7 +139,7 @@ pub(super) fn explain(trouble: Trouble) {
 
 /// Shows the icon and runs the message loop until Quit or the end of the session. A `check` quits
 /// at once. A background launch keeps the setup window hidden.
-pub(super) fn run(check: bool, background: bool) -> io::Result<()> {
+pub(super) fn run(check: bool, background: bool, first: bool) -> io::Result<()> {
     let class = wide(CLASS);
     // SAFETY: every pointer passed below refers to a live, NUL-terminated buffer or a zeroed
     // structure of the declared size, and the window procedure matches WNDPROC.
@@ -186,6 +187,14 @@ pub(super) fn run(check: bool, background: bool) -> io::Result<()> {
         add_icon(window);
         if check {
             PostMessageW(window, WM_CLOSE, 0, 0);
+        }
+        if first && !background {
+            notify(window, NIM_MODIFY, |data| {
+                data.uFlags = NIF_INFO;
+                data.dwInfoFlags = NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+                let message = wide("BouBou is running.");
+                data.szInfo[..message.len()].copy_from_slice(&message);
+            });
         }
         window::start(background);
         let mut message: MSG = mem::zeroed();
@@ -238,7 +247,9 @@ unsafe extern "system" fn procedure(
             ICON_EVENT => {
                 // Version 4 puts the event in the low word and the anchor point in `wparam`.
                 let event = (lparam as u32) & 0xffff;
-                if matches!(event, WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT) {
+                if event == NIN_BALLOONUSERCLICK {
+                    show_menu(window, anchor(window), From::Icon);
+                } else if matches!(event, WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT) {
                     let at = POINT {
                         x: (wparam & 0xffff) as i16 as i32,
                         y: ((wparam >> 16) & 0xffff) as i16 as i32,
@@ -352,7 +363,7 @@ fn snapshot(
                 );
             }
         }
-        Some(State::Preparing) => menu.clients.push(Client::new(0, "", Activity::Loading)),
+        Some(State::Preparing) => menu.clients.push(Client::new(0, "", Activity::Checking)),
         None => match setup {
             Some(Setup::Downloading { done, total }) => menu.clients.push(Client::new(
                 0,
@@ -364,11 +375,8 @@ fn snapshot(
                 },
             )),
             Some(Setup::Paused) => menu.details.push(Row::item("Resume", Choice::Resume(0))),
-            Some(Setup::Checking) => menu.clients.push(Client::new(0, "", Activity::Checking)),
-            Some(Setup::WaitingForMemory) => {
-                menu.clients
-                    .push(Client::new(0, "", Activity::WaitingForMemory))
-            }
+            Some(Setup::Checking) => menu.preparing(Activity::Checking),
+            Some(Setup::WaitingForMemory) => menu.preparing(Activity::WaitingForMemory),
             _ => {}
         },
     }
@@ -544,11 +552,14 @@ fn change_voice(window: HWND, state: Option<State>, from: From, previous: HWND) 
 /// The menu shows the result the next time it opens. Windows settings keep a choice made there,
 /// so BouBou opens them instead. `true` if they come to the front.
 pub(super) fn toggle_startup(window: HWND, keys: &Keys, current: Startup) -> bool {
-    let _ = match current {
+    let result = match current {
         Startup::On => startup::turn_off(keys),
         Startup::Off => startup::command().and_then(|command| startup::turn_on(keys, &command)),
         Startup::Disabled => return open_settings(window, "ms-settings:startupapps"),
     };
+    if result.is_err() {
+        warn("BouBou could not change Windows startup settings.".into());
+    }
     false
 }
 
