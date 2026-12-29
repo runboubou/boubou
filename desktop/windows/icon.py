@@ -2,7 +2,7 @@
 transparent, the toucan keeps its white body and gets a thin light rim so its dark outline still
 reads on a dark taskbar, and each size is a PNG inside one .ico.
 
-    python -I desktop/windows/icon.py assets/boubou-logo.png desktop/windows/boubou.ico
+    python -I desktop/windows/icon.py assets/boubou-logo.png assets/boubou.ico
 """
 
 import struct

@@ -2,6 +2,7 @@
 //! for one. BouBou adds to them only after a choice in that dialog.
 
 use super::startup::{Keys, delete, texts, wide, write_text};
+use super::view::program_rule;
 use boubou_game_link::windows::{self as console, Approvals};
 use std::{
     ffi::OsString,
@@ -104,7 +105,7 @@ fn approve(
     app_id: &str,
     program: &Path,
 ) -> Result<(), &'static str> {
-    let real = console::choose(approvals, app_id, program).map_err(|refused| refused.rule())?;
+    let real = console::choose(approvals, app_id, program).map_err(program_rule)?;
     // If Windows does not keep the choice, it still holds until BouBou ends.
     let _ = store(keys, app_id, Some(&real));
     Ok(())

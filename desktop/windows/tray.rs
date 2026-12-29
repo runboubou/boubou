@@ -12,7 +12,7 @@ use super::{
 use boubou_desktop::{Action as Choice, Activity, App, DOCS, Kind, Menu, Page, Row};
 use boubou_game_link::{
     reports_folder,
-    windows::{Action, Approvals, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff},
+    windows::{Action, Approvals, Setup, State, Status, Switch, Trouble, VoiceOff},
 };
 use boubou_runtime::activity::{Activity as Host, Busy, Snapshot};
 use std::{
@@ -389,7 +389,7 @@ fn snapshot(
     }
     if let Some(State::Connected(_, voice, sound)) = state {
         if !sound {
-            for message in SILENT {
+            for message in view::SILENT {
                 menu.details.push(Row::new(Kind::Text, message, ""));
             }
         }
@@ -399,16 +399,17 @@ fn snapshot(
         {
             menu.settings.insert(
                 0,
-                Row::new(Kind::Check(voice.on), &voice.label(), "").on(Choice::Voice),
+                Row::new(Kind::Check(voice.on), &view::switch_label(voice), "").on(Choice::Voice),
             );
         }
     }
     if let Some(why) = voice_off {
-        if why.opens_settings() {
+        if view::opens_settings(why) {
             menu.details.push(Row::microphone());
         } else {
-            menu.details.push(Row::new(Kind::Text, why.cause(), ""));
-            menu.details.push(Row::new(Kind::Text, why.advice(), ""));
+            for message in view::voice_guidance(why) {
+                menu.details.push(Row::new(Kind::Text, message, ""));
+            }
         }
     }
     menu
@@ -870,23 +871,21 @@ mod tests {
             let rows = menu(None);
             assert_eq!(rows[2].kind, Kind::Connected);
             assert_eq!(rows[2].title, "Game");
-            assert_eq!(rows[3].title, SILENT[0]);
-            assert_eq!(rows[4].title, SILENT[1]);
+            assert_eq!(rows[3].title, view::SILENT[0]);
+            assert_eq!(rows[4].title, view::SILENT[1]);
             if why == VoiceOff::Denied {
                 assert_eq!(rows[5].title, "Microphone");
                 assert_eq!(rows[5].detail, "Settings…");
                 assert_eq!(rows[5].action, Some(Choice::Microphone));
             } else {
-                assert_eq!(rows[5].title, why.cause());
-                assert_eq!(rows[6].title, why.advice());
+                assert_eq!(rows[5].title, view::voice_guidance(why)[0]);
+                assert_eq!(rows[6].title, view::voice_guidance(why)[1]);
                 assert!(!rows.iter().any(|r| r.action == Some(Choice::Microphone)));
             }
             let failed = menu(Some(Trouble::Model));
-            assert!(
-                failed
-                    .iter()
-                    .all(|row| row.title != why.cause() && row.title != SILENT[0])
-            );
+            assert!(failed.iter().all(
+                |row| row.title != view::voice_guidance(why)[0] && row.title != view::SILENT[0]
+            ));
         }
     }
 

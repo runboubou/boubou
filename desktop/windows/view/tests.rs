@@ -187,3 +187,70 @@ fn each_problem_has_distinct_menu_safe_guidance_and_an_applicable_action() {
         assert_eq!(retry(problem).is_none(), options);
     }
 }
+
+#[test]
+fn a_switch_names_its_app_and_says_whether_a_dialog_follows() {
+    let long = "x".repeat(64);
+    let cut = "x".repeat(47);
+    for (app_id, on, label) in [
+        ("com.example.reader", false, "Voice in com.example.reader…"),
+        ("com.example.reader", true, "Voice in com.example.reader"),
+        (&long, false, &*format!("Voice in {cut}…")),
+        (&long, true, &*format!("Voice in {cut}…")),
+    ] {
+        let switch = Switch {
+            app_id: app_id.into(),
+            on,
+            fixed: false,
+        };
+        assert_eq!(switch_label(&switch), label);
+    }
+}
+
+const VOICE_OFF: [VoiceOff; 6] = [
+    VoiceOff::Denied,
+    VoiceOff::Missing,
+    VoiceOff::Format,
+    VoiceOff::Unopened,
+    VoiceOff::Stopped,
+    VoiceOff::Failed,
+];
+
+#[test]
+fn every_reason_is_a_short_cause_and_a_short_action() {
+    let mut reasons = VOICE_OFF.map(voice_guidance).to_vec();
+    reasons.push(SILENT);
+    for reason in &reasons {
+        for line in reason {
+            assert!(line.ends_with('.') && line.len() <= 60, "{line}");
+            // A menu starts a column at a tab and underlines the letter after an `&`.
+            assert!(!line.contains(['\t', '\n', '&']), "{line}");
+        }
+    }
+    // The menu tells them apart.
+    let causes: std::collections::HashSet<_> = reasons.iter().map(|[cause, _]| cause).collect();
+    assert_eq!(causes.len(), reasons.len());
+}
+
+#[test]
+fn only_a_denial_leads_to_the_microphone_settings() {
+    for why in VOICE_OFF {
+        assert_eq!(opens_settings(why), why == VoiceOff::Denied);
+    }
+}
+
+#[test]
+fn a_refused_program_names_the_rule_it_breaks() {
+    let rules = [
+        ProgramRefusal::File,
+        ProgramRefusal::Runtime,
+        ProgramRefusal::System,
+    ]
+    .map(program_rule);
+    for (rule, names) in rules
+        .iter()
+        .zip([".exe file", "java.exe", "Windows folder"])
+    {
+        assert!(rule.contains(names) && rule.ends_with('.'), "{rule}");
+    }
+}

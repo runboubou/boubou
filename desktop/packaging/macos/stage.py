@@ -53,7 +53,7 @@ def stage(output):
                            stdout=subprocess.DEVNULL)
     subprocess.run(["iconutil", "-c", "icns", icons, "-o", resources / "BouBou.icns"], check=True)
     shutil.rmtree(icons)
-    shutil.copyfile(ROOT / "desktop/windows/boubou.ico", resources / "Menu.ico")
+    shutil.copyfile(ROOT / "assets/boubou.ico", resources / "Menu.ico")
 
     binary = package["build"]("boubou-desktop", "darwin-arm64")
     shutil.copy2(binary, app / "MacOS/BouBou")

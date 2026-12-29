@@ -13,7 +13,6 @@ pub mod trace;
 pub mod tts;
 pub mod vad;
 pub mod workers;
-pub use audio::gaps;
 pub use trace::trace;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

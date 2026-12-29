@@ -7,7 +7,7 @@ use std::{
 
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     #[cfg(windows)]
-    if let Err(error) = super::windows::local(path) {
+    if let Err(error) = crate::platform::files::local(path) {
         return match error.downcast_ref::<std::io::Error>() {
             Some(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             _ => Err(error),
@@ -50,7 +50,7 @@ pub fn safe_destination(root: &Path, relative: &Path) -> Result<()> {
             );
             #[cfg(windows)]
             if path != destination {
-                super::windows::validate(&fs::File::open(path)?)?;
+                crate::platform::files::validate(&fs::File::open(path)?)?;
             }
             #[cfg(unix)]
             if path != destination {

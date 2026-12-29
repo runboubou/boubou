@@ -9,7 +9,6 @@ use super::{
     voice,
 };
 use crate::data::{models, remove};
-use boubou_runtime::models::windows::size;
 use std::{
     ffi::OsString,
     io::{self, ErrorKind, Write},
@@ -191,6 +190,16 @@ fn forget(keys: &Keys) {
     for key in [&voice::key(keys), &keys.own] {
         let _ = delete_empty(key);
     }
+}
+
+/// Rounded up, so that a small file is not "0 MB" and enough space is freed.
+fn size(bytes: u64) -> String {
+    let megabytes = bytes.div_ceil(1_000_000);
+    if megabytes < 1000 {
+        return format!("{megabytes} MB");
+    }
+    let tenths = megabytes.div_ceil(100);
+    format!("{}.{} GB", tenths / 10, tenths % 10)
 }
 
 /// Whether to keep the models, or `None` to change nothing.

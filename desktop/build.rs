@@ -26,8 +26,8 @@ fn main() {
             println!("cargo:rustc-link-arg={option}");
         }
         // The icon Explorer, the Start menu and Installed apps show.
-        println!("cargo:rerun-if-changed=windows/boubou.ico");
-        let ico = fs::read("windows/boubou.ico").expect("The icon is readable");
+        println!("cargo:rerun-if-changed=../assets/boubou.ico");
+        let ico = fs::read("../assets/boubou.ico").expect("The icon is readable");
         let icon = output.join("boubou.res");
         fs::write(&icon, icon_resource(&ico)).expect("OUT_DIR is writable");
         println!("cargo:rustc-link-arg={}", icon.display());

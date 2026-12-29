@@ -543,7 +543,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "shlex 2.0.1",
- "socket2",
  "symphonia",
  "symphonia-codec-aac",
  "symphonia-format-isomp4",
@@ -574,6 +573,7 @@ dependencies = [
  "sha2",
  "socket2",
  "tungstenite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

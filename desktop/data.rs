@@ -2,9 +2,9 @@
 //! BouBou itself makes, by name, so everything else in the folder stays. Of a link it removes the
 //! link, never what that leads to. Nothing here needs Windows, so every platform runs its tests.
 
-use boubou_runtime::models::{
-    install::{installed_bytes, remove_models},
-    windows::{is_folder, ordinary},
+use boubou_runtime::{
+    models::install::{installed_bytes, remove_models},
+    platform::files::{is_folder, ordinary},
 };
 use std::{
     fs::{self, File},

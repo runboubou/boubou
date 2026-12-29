@@ -93,7 +93,7 @@ fn writable(path: &Path) -> Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        super::windows::local(path.parent().context("Missing cache parent")?)?;
+        crate::platform::files::local(path.parent().context("Missing cache parent")?)?;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options
@@ -103,7 +103,7 @@ fn writable(path: &Path) -> Result<File> {
         .write(true)
         .open(path)?;
     #[cfg(windows)]
-    super::windows::validate(&file)?;
+    crate::platform::files::validate(&file)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -164,7 +164,7 @@ pub(super) fn open(path: &Path) -> Result<File> {
             .map_err(anyhow::Error::from)
     }
     #[cfg(windows)]
-    super::windows::open(path)
+    crate::platform::files::open(path)
 }
 
 /// Hand the worker the same open file that passed the digest check.
