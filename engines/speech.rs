@@ -2,18 +2,25 @@
 //! continuous across decoder callbacks, including the final resampler tail.
 use crate::{resample, worker::Job};
 use anyhow::{Result, ensure};
+#[path = "pcm.rs"]
+mod pcm;
 #[path = "sentence.rs"]
 pub(crate) mod sentence;
 
 pub fn pcm(job: &Job, samples: &[i16]) -> Result<()> {
-    for frame in samples.chunks(1920) {
+    for frame in frames(samples) {
         if job.cancelled() {
             break;
         }
-        let bytes: Vec<_> = frame.iter().copied().flat_map(i16::to_le_bytes).collect();
-        job.send(&bytes)?;
+        job.send(&frame)?;
     }
     Ok(())
+}
+
+fn frames(samples: &[i16]) -> impl Iterator<Item = Vec<u8>> {
+    samples
+        .chunks(pcm::FRAME_SAMPLES)
+        .map(|frame| frame.iter().copied().flat_map(i16::to_le_bytes).collect())
 }
 
 pub fn send(job: &Job, samples: &[f32], rate: u32) -> Result<()> {
@@ -81,6 +88,27 @@ pub fn pieces(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_splits_at_the_transport_limit_and_rounds_to_nearest() {
+        assert!(frames(&[]).next().is_none());
+        assert_eq!(
+            frames(&[1; 1920]).map(|f| f.len()).collect::<Vec<_>>(),
+            [3840]
+        );
+        let mut samples = vec![0.; 1919];
+        samples.extend([0.5, -0.5, 1.5, -1.5, 1.5 / 32768.]);
+        let samples: Vec<_> = samples.into_iter().map(resample::float_to_i16).collect();
+        let split: Vec<_> = frames(&samples[..1921]).collect();
+        assert_eq!(split.iter().map(Vec::len).collect::<Vec<_>>(), [3840, 2]);
+        let bytes: Vec<_> = frames(&samples).flatten().collect();
+        assert_eq!(split.concat(), &bytes[..3842]);
+        assert!(bytes[..3838].iter().all(|&b| b == 0));
+        assert_eq!(
+            bytes[3838..],
+            [0x00, 0x40, 0x00, 0xc0, 0xff, 0x7f, 0x00, 0x80, 2, 0]
+        );
+    }
 
     #[test]
     fn a_bounded_passage_keeps_titles_and_list_markers_with_their_words() {

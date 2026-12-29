@@ -561,7 +561,7 @@
         "summary": "Open a Realtime session over WebSocket",
         "description": "Use a WebSocket upgrade on loopback or WSS over the LAN. Name any nonempty combination of stt, llm and tts. Only the named stages are prepared. With stt, choose vad for speech spans and turn for completion checks. Earshot is the default vad. Omit turn to end on silence alone. Manual input bypasses both detectors. Use input_audio.transcribe for a single clip without changing the conversation or the streaming buffer. Use response.create to generate a reply or deliver a supplied line. Send each field once. The server authenticates and validates the selection before upgrading. Check session.created for the selected models and backends. Reconnect to change them. Read completed function_call proposals only in response.output of response.done. If speech fails, status_details.error.param can be tts and the verified batch can still arrive. The app decides whether to act.",
         "externalDocs": {
-          "url": "https://github.com/runboubou/boubou/blob/main/engines/README.md#realtime"
+          "url": "https://github.com/runboubou/boubou/blob/main/server/README.md#realtime"
         },
         "tags": [
           "Realtime"

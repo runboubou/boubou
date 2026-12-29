@@ -12,12 +12,15 @@ use std::io::{Read, Write};
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
+#[path = "../../engines/pcm.rs"]
+mod pcm;
 #[path = "../../engines/pocket/protocol.rs"]
 pub(crate) mod protocol;
+use protocol::MAX_TEXT_BYTES;
 #[cfg(any(test, feature = "test-support"))]
 use protocol::READY;
-use protocol::{FRAME_BYTES, MAX_TEXT_BYTES};
 
+const FRAME_BYTES: usize = pcm::FRAME_SAMPLES * size_of::<i16>();
 const _: () = assert!(crate::models::MAX_INPUT_CHARS * 4 <= MAX_TEXT_BYTES);
 pub const MAX_AUDIO_SECONDS: usize = 600;
 

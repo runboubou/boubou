@@ -13,11 +13,11 @@ license.
 ## Development
 
 Use stable Rust (minimum 1.91), CMake, Clang and the C++ toolchain for your platform.
-See the [worker build instructions](engines/README.md#start-a-local-server) for details.
+See the [worker build instructions](engines/README.md#build-the-workers) for details.
 
 - **Mac** with Apple silicon, macOS 15 or later, the Xcode Command Line Tools
 - **Linux** on x86-64 with `libasound2-dev`, `libssl-dev` and `pkg-config` on Ubuntu
-- **Windows** on x64 with the [Windows build tools](engines/windows/README.md)
+- **Windows** on x64 with the [Windows build tools](engines/README.md#windows)
 
 Each one compiles only its own parts, so CI may find a problem that your
 computer does not show. Run the same checks as CI before you push:
