@@ -1,8 +1,8 @@
 //! One WebSocket drives one Rust session. Audio is base64 only on this wire.
 use super::*;
 use boubou_runtime::{
-    models::catalog::Selection,
-    realtime::{AssetAccess, Command, Event, Output},
+    models::catalog::{Selection, SelectionError},
+    realtime::{Command, Event, Output},
 };
 mod wire;
 use std::collections::VecDeque;
@@ -23,6 +23,25 @@ const MAX_UNSENT: usize = 4 << 20;
 const MAX_EARLY: usize = 64;
 
 impl Request<'_, '_> {
+    /// Names the stage field to correct.
+    pub(super) fn unselected(&self, client: &mut impl Write, error: SelectionError) -> Result<()> {
+        if let Some(reason) = error.hardware {
+            return self.unsupported(client, Unsupported::Hardware(reason));
+        }
+        let reason = match error.code {
+            "unsupported_model" => MODEL_ERROR,
+            "unsupported_backend" => BACKEND_ERROR,
+            _ if error.field == "voice" => {
+                "Specify one built-in voice offered by the selected tts backend."
+            }
+            _ if matches!(error.field, "vad" | "turn") => {
+                "Name one detector per stage with a transcription model (stt)."
+            }
+            _ => "Name each stage once and specify a backend only with its model.",
+        };
+        self.option_error(client, error.field, error.code, reason)
+    }
+
     pub(super) fn realtime(
         &self,
         mut client: impl Stream,
@@ -33,23 +52,7 @@ impl Request<'_, '_> {
             .filter(|(key, _)| key != "key" && key != "app_name");
         let selection = match Selection::resolve(fields) {
             Ok(selection) => selection,
-            Err(error) => {
-                if let Some(reason) = error.hardware {
-                    return self.unsupported(&mut client, Unsupported::Hardware(reason));
-                }
-                let reason = match error.code {
-                    "unsupported_model" => MODEL_ERROR,
-                    "unsupported_backend" => BACKEND_ERROR,
-                    _ if error.field == "voice" => {
-                        "Specify one built-in voice offered by the selected tts backend."
-                    }
-                    _ if matches!(error.field, "vad" | "turn") => {
-                        "Name one detector per stage with a transcription model (stt)."
-                    }
-                    _ => "Name each stage once and specify a backend only with its model.",
-                };
-                return self.option_error(&mut client, error.field, error.code, reason);
-            }
+            Err(error) => return self.unselected(&mut client, error),
         };
         let Some(_working) = self.begin() else {
             return Refusal::ShuttingDown.send(&mut client, self.cors, false);
@@ -94,7 +97,7 @@ impl Request<'_, '_> {
         let opened = thread::scope(|scope| -> Result<_> {
             let load = thread::Builder::new().spawn_scoped(scope, || {
                 operation.run(|| {
-                    runtime.open(selection, AssetAccess::Host, &|| {
+                    runtime.open(selection, &|| {
                         boubou_runtime::check_cancel(closing)?;
                         boubou_runtime::check_cancel(&cancelled)
                     })

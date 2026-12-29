@@ -44,7 +44,7 @@ mod menu {
     use super::Background;
     use boubou_game_link::macos::{self as host, Action, Status};
     use boubou_runtime::{
-        activity::{Activity, Listener},
+        activity::{Activity, Command, Listener},
         trace::trace,
     };
     use std::{
@@ -64,22 +64,47 @@ mod menu {
     /// The current host's activity. It never keeps the Runtime alive.
     static ACTIVITY: Mutex<Option<Activity>> = Mutex::new(None);
 
+    /// The codes `menu.m` uses for a row's controls.
+    const COMMANDS: [(u8, Command); 4] = [
+        (b'a', Command::Approve),
+        (b'p', Command::Pause),
+        (b'r', Command::Resume),
+        (b'c', Command::Cancel),
+    ];
+
+    type AddRow = unsafe extern "C" fn(*mut c_void, *const c_char, u64, u8);
+
     /// Calls `add` with `rows` once per status row, before returning.
+    /// A row without a control has action 0.
     #[unsafe(no_mangle)]
-    extern "C" fn bou_activity(
-        rows: *mut c_void,
-        add: unsafe extern "C" fn(*mut c_void, *const c_char),
-    ) -> bool {
+    extern "C" fn bou_activity(rows: *mut c_void, add: AddRow) -> bool {
         let Some(activity) = ACTIVITY.lock().unwrap().clone() else {
             return false;
         };
         let snapshot = activity.snapshot();
         for row in crate::activity::rows(&snapshot) {
-            let row = CString::new(row).unwrap_or_default();
+            let text = CString::new(row.text).unwrap_or_default();
+            let (token, action) = row
+                .control
+                .and_then(|control| {
+                    let (code, _) = COMMANDS.iter().find(|(_, c)| *c == control.action)?;
+                    Some((control.token, *code))
+                })
+                .unwrap_or_default();
             // SAFETY: `rows` belongs to the caller's `add`, which copies the string.
-            unsafe { add(rows, row.as_ptr()) };
+            unsafe { add(rows, text.as_ptr(), token, action) };
         }
         snapshot.listener == Listener::Listening
+    }
+
+    /// Applies one row's control. The current host refuses a stale token.
+    #[unsafe(no_mangle)]
+    extern "C" fn bou_control(token: u64, action: u8) -> bool {
+        let Some((_, command)) = COMMANDS.iter().find(|(code, _)| *code == action) else {
+            return false;
+        };
+        let current = ACTIVITY.lock().unwrap().clone();
+        current.is_some_and(|host| host.control(token, *command))
     }
 
     // A refusal leaves the listener running. If the command cannot be delivered,
@@ -119,13 +144,19 @@ mod menu {
             Status::Download(done, total) => (c"Preparing", "", done, total),
             Status::Standby => (
                 c"Standby",
-                "Open an app that uses BouBou. The download starts then.",
+                "Approve or resume app downloads from the BouBou menu.",
                 0,
                 0,
             ),
             Status::WaitingForMemory => (
                 c"Waiting for memory",
                 "BouBou will continue when another session finishes.",
+                0,
+                0,
+            ),
+            Status::MissingFiles => (
+                c"Game files needed",
+                "The game needs files to connect.",
                 0,
                 0,
             ),
@@ -184,7 +215,7 @@ mod menu {
         };
         let background = Background::start(move |stopped| {
             loop {
-                let runtime = Arc::new(boubou_runtime::Runtime::new(root.parent().unwrap(), false));
+                let runtime = Arc::new(boubou_runtime::Runtime::desktop(root.parent().unwrap()));
                 *ACTIVITY.lock().unwrap() = Some(runtime.activity.clone());
                 let remove = std::thread::scope(|scope| {
                     let api = runtime.clone();
@@ -242,12 +273,13 @@ mod menu {
 
     #[test]
     fn the_menu_lists_only_the_current_hosts_activity() {
-        unsafe extern "C" fn add(rows: *mut c_void, row: *const c_char) {
+        type Listed = Vec<(String, u64, u8)>;
+        unsafe extern "C" fn add(rows: *mut c_void, text: *const c_char, token: u64, action: u8) {
             // SAFETY: `listed` passes its own vector and `bou_activity` a C string.
-            let (rows, row) = unsafe { (&mut *rows.cast::<Vec<String>>(), CStr::from_ptr(row)) };
-            rows.push(row.to_str().unwrap().to_owned());
+            let (rows, text) = unsafe { (&mut *rows.cast::<Listed>(), CStr::from_ptr(text)) };
+            rows.push((text.to_str().unwrap().to_owned(), token, action));
         }
-        fn listed() -> Vec<String> {
+        fn listed() -> Listed {
             let mut rows = Vec::new();
             bou_activity((&raw mut rows).cast(), add);
             rows
@@ -264,11 +296,17 @@ mod menu {
         call.set_active(true);
         *ACTIVITY.lock().unwrap() = Some(activity.clone());
         let rows = listed();
-        assert!(rows.iter().any(|row| row.contains("Reader")), "{rows:?}");
-        assert_eq!(rows, crate::activity::rows(&activity.snapshot()));
+        let [(text, 0, 0)] = rows.as_slice() else {
+            panic!("a call without a download has no control: {rows:?}");
+        };
+        assert!(text.contains("Reader"), "{text}");
+        for (code, _) in COMMANDS {
+            assert!(!bou_control(u64::MAX, code));
+        }
 
         *ACTIVITY.lock().unwrap() = None;
         assert!(listed().is_empty());
+        assert!(!bou_control(u64::MAX, b'c'));
     }
 
     #[test]

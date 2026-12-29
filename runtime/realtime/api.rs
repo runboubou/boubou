@@ -4,13 +4,6 @@ use super::{Description, Item, Response, Update};
 use serde::Serialize;
 use serde_json::Value;
 
-/// Initial preparation only. Subsequent operations use the host policy.
-#[derive(Clone, Copy, Debug)]
-pub enum AssetAccess {
-    Host,
-    AllowDownload,
-}
-
 #[derive(Debug)]
 pub struct InvalidSetting {
     pub code: &'static str,

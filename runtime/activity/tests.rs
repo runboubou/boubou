@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn buttons_expire_when_the_operation_prompt_or_host_changes() {
+    for name in [None, Some("Reader".to_string())] {
+        let host = Activity::default();
+        let writer = host.admit(Source::Preparation, name.clone()).unwrap();
+        let other = host.admit(Source::Preparation, name).unwrap();
+        let ask = |op: &Operation, bytes| {
+            let mut work = op.0.lock().unwrap();
+            work.offer(Phase::Consent(bytes), Command::Approve);
+            work.entry.control.unwrap().token
+        };
+        let first = ask(&writer, 3);
+        let second = ask(&other, 3);
+        assert!(!Activity::default().control(first, Command::Approve));
+        assert!(!host.control(first, Command::Resume));
+        assert!(host.control(first, Command::Approve));
+        let full = ask(&writer, 6);
+        assert!(!host.control(first, Command::Approve));
+        assert!(host.control(full, Command::Approve));
+        let button = || host.snapshot().entries[0].control.unwrap().token;
+        let pause = button();
+        writer.set_phase(Phase::Downloading(3, 6));
+        assert!(host.control(pause, Command::Pause));
+        writer.set_phase(Phase::Verifying);
+        assert_eq!(writer.phase(), Phase::Paused);
+        assert!(host.control(button(), Command::Resume));
+        assert!(!host.control(pause, Command::Cancel));
+        assert!(host.control(second, Command::Cancel));
+        other.set_phase(Phase::Downloading(6, 6));
+        assert_eq!(other.phase(), Phase::Waiting);
+        assert!(other.cancelled() && !writer.cancelled());
+        let late = button();
+        writer.retire();
+        assert!(!host.control(late, Command::Pause));
+        assert!(host.maintenance().is_err());
+    }
+}
+
+#[test]
 fn work_and_maintenance_exclude_each_other_until_the_last_owner_leaves() {
     let host = Activity::default();
     let game = host.admit(Source::Game, None).unwrap();

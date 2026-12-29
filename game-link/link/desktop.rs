@@ -192,11 +192,9 @@ impl DesktopGroup {
         }
     }
 
-    /// Pass no `activity` after a terminal failure. Its reservations then stop
-    /// blocking maintenance until a retry admits them again.
     pub(crate) fn poll(
         &mut self,
-        activity: Option<&Activity>,
+        activity: &Activity,
         waiting: Waiting,
         started: bool,
         mut tick: impl FnMut(&mut Game) -> Result<()>,
@@ -205,7 +203,9 @@ impl DesktopGroup {
         find_games(&mut self.mailboxes, &mut self.games, pinned);
         for (index, game) in self.games.iter_mut().enumerate() {
             let owns = pinned == Some(index);
-            game.waiting = if pinned.is_some() && !owns {
+            game.waiting = if let Some(reason) = game.binding.as_ref().and_then(|b| b.halted) {
+                reason
+            } else if pinned.is_some() && !owns {
                 Waiting::Busy
             } else {
                 waiting
@@ -248,6 +248,24 @@ impl DesktopGroup {
 
     pub(crate) fn active(&mut self) -> Option<&mut Game> {
         Some(&mut self.games[self.selected.as_ref()?.0])
+    }
+
+    pub(crate) fn halted(&self) -> bool {
+        self.games
+            .iter()
+            .any(|g| g.binding.as_ref().is_some_and(|b| b.halted.is_some()))
+    }
+
+    /// An explicit retry releases one waiting binding, never another live game.
+    pub(crate) fn retry(&mut self) {
+        if let Some(binding) = self
+            .games
+            .iter_mut()
+            .filter_map(|g| g.binding.as_mut())
+            .find(|b| b.halted.is_some())
+        {
+            binding.halted = None;
+        }
     }
 
     #[cfg(any(windows, test))]

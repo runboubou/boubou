@@ -1,6 +1,6 @@
 //! Bound each upload independently of the model's inference deadline.
-use super::Refusal;
 use super::form::{Content, content_type};
+use super::{PREPARE, Refusal};
 use crate::{MAX_HTTP_HEAD, Stream, receive};
 use std::{
     net::TcpStream,
@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The most JSON a reading takes.
+/// The most JSON a reading or a preparation takes.
 const MAX_JSON: u64 = 64 * 1024;
 /// A 25 MiB recording and its multipart framing.
 const MAX_MULTIPART: u64 = 26 * 1024 * 1024;
@@ -99,9 +99,9 @@ pub(super) fn collect<'a>(
         .and_then(content_type)
         .ok_or(Refusal::ContentType)?;
     let limit = match kind {
-        Content::Json if path == SPEECH => MAX_JSON,
-        Content::Json => return Err(Refusal::ContentType),
-        Content::Multipart(_) => MAX_MULTIPART,
+        Content::Json if matches!(path, SPEECH | PREPARE) => MAX_JSON,
+        Content::Multipart(_) if path != PREPARE => MAX_MULTIPART,
+        _ => return Err(Refusal::ContentType),
     };
     let mut body = Body::new(limit, remaining, next);
     if body.too_large() {
@@ -118,6 +118,10 @@ pub(super) fn collect<'a>(
         .set_read_timeout(Some(Duration::from_millis(5)))
         .map_err(lost)?;
     if expect_continue {
+        // Never invite a body that shutdown would then refuse.
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(Refusal::ShuttingDown);
+        }
         stream
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .and_then(|()| stream.flush())
@@ -352,8 +356,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stopping_service_never_invites_a_body() {
+        let (mut client, socket) = connected();
+        let fields = "Content-Length: 2\r\nExpect: 100-continue\r\n";
+        let end = with_head(SPEECH, fields, |request| {
+            let mut stream = socket.try_clone().unwrap();
+            let stopping = AtomicBool::new(true);
+            collect(SPEECH, request, &mut stream, &socket, b"", &stopping).map(|_| ())
+        });
+        assert_eq!(end, Err(Refusal::ShuttingDown));
+        drop(socket);
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert!(reply.is_empty());
+    }
+
+    #[test]
     fn collect_refuses_what_it_cannot_complete() {
         for (path, fields, early, cancelled, expected) in [
+            // A preparation takes no media.
+            (PREPARE, "", "", false, Refusal::ContentType),
             (
                 SPEECH,
                 "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n",

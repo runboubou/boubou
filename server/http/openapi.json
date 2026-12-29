@@ -147,6 +147,131 @@
         }
       }
     },
+    "/models/prepare": {
+      "post": {
+        "operationId": "prepareModels",
+        "summary": "Prepare model files for a selection",
+        "description": "Desktop loopback only. Checks local files and streams newline-delimited status records while awaiting local approval, downloading or verifying. Active approval, pause, resume and cancel controls stay local to Desktop. Operation must be enabled in --apis. Reserves no worker, capacity or session.",
+        "tags": [
+          "Discovery"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AppName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "At most 64 KiB of UTF-8 JSON with flat string fields. Rejects content, unknown fields, URLs and paths.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrepareRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Streamed newline-delimited JSON status updates ending in prepared, cancelled or failed. Only prepared confirms verified files.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrepareEvent"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadSelection"
+          },
+          "401": {
+            "$ref": "#/components/responses/Authentication"
+          },
+          "403": {
+            "$ref": "#/components/responses/Transport"
+          },
+          "404": {
+            "$ref": "#/components/responses/UnavailableRoute"
+          },
+          "405": {
+            "$ref": "#/components/responses/WrongMethod"
+          },
+          "408": {
+            "$ref": "#/components/responses/UploadTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Busy"
+          },
+          "413": {
+            "$ref": "#/components/responses/ExcessBody"
+          },
+          "503": {
+            "description": "The service is stopping or the requested backend cannot run on this host.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "shutting_down",
+                            "runner_unavailable"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "options": {
+        "operationId": "prepareModelsPreflight",
+        "summary": "CORS preflight for POST /models/prepare",
+        "tags": [
+          "Discovery"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "$ref": "#/components/responses/PreflightWrite"
+          }
+        }
+      }
+    },
     "/audio/voices": {
       "get": {
         "operationId": "listVoices",
@@ -1009,6 +1134,10 @@
           "models": {
             "const": "/v1/models"
           },
+          "prepare": {
+            "const": "/v1/models/prepare",
+            "description": "Present on a Desktop loopback listener with local approval controls."
+          },
           "detection": {
             "type": [
               "object",
@@ -1165,6 +1294,187 @@
           }
         },
         "additionalProperties": false
+      },
+      "PrepareRequest": {
+        "type": "object",
+        "description": "Flat UTF-8 JSON object with operation and the existing selection fields. Rejects content, unknown fields, URLs and paths.",
+        "oneOf": [
+          {
+            "required": [
+              "operation",
+              "model"
+            ],
+            "properties": {
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "detection",
+                  "transcription"
+                ]
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "backend": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "required": [
+              "operation",
+              "model"
+            ],
+            "properties": {
+              "operation": {
+                "const": "speech"
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "backend": {
+                "type": "string",
+                "minLength": 1
+              },
+              "voice": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional built-in voice ID. Reference speech needs no recording here."
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "required": [
+              "operation"
+            ],
+            "anyOf": [
+              {
+                "required": [
+                  "stt"
+                ]
+              },
+              {
+                "required": [
+                  "llm"
+                ]
+              },
+              {
+                "required": [
+                  "tts"
+                ]
+              }
+            ],
+            "properties": {
+              "operation": {
+                "const": "realtime"
+              },
+              "stt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "stt_backend": {
+                "type": "string",
+                "minLength": 1
+              },
+              "llm": {
+                "type": "string",
+                "minLength": 1
+              },
+              "llm_backend": {
+                "type": "string",
+                "minLength": 1
+              },
+              "tts": {
+                "type": "string",
+                "minLength": 1
+              },
+              "tts_backend": {
+                "type": "string",
+                "minLength": 1
+              },
+              "voice": {
+                "type": "string",
+                "minLength": 1
+              },
+              "vad": {
+                "type": "string",
+                "minLength": 1
+              },
+              "vad_backend": {
+                "type": "string",
+                "minLength": 1
+              },
+              "turn": {
+                "type": "string",
+                "minLength": 1
+              },
+              "turn_backend": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      "PrepareEvent": {
+        "type": "object",
+        "description": "One newline-delimited JSON record streamed by POST /models/prepare. Progress states repeat during long waits. Only prepared confirms verified files.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "downloading",
+              "paused",
+              "verifying",
+              "prepared",
+              "cancelled",
+              "failed"
+            ]
+          },
+          "code": {
+            "enum": [
+              "cancelled",
+              "insufficient_space",
+              "runner_unavailable",
+              "verification_failed",
+              "download_failed",
+              "shutting_down"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "state": {
+              "enum": [
+                "failed",
+                "cancelled"
+              ]
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "code"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "code"
+            ]
+          }
+        }
       },
       "Model": {
         "type": "object",
@@ -2214,7 +2524,7 @@
         }
       },
       "ExcessBody": {
-        "description": "The multipart body exceeds 26 MiB.",
+        "description": "The request body exceeds the route limit (64 KiB for JSON or 26 MiB for multipart).",
         "headers": {
           "Cache-Control": {
             "$ref": "#/components/headers/CacheControlNoStore"

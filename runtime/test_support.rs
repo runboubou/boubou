@@ -10,6 +10,56 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// Run the test beside its own isolated worker files.
+pub fn isolated_host() -> anyhow::Result<Option<std::path::PathBuf>> {
+    use std::{env, fs, process};
+    let exe = env::current_exe()?;
+    let name = format!("test-host{}", env::consts::EXE_SUFFIX);
+    if !exe.ends_with(&name) {
+        let dir = env::temp_dir().join(format!(
+            "boubou-assets-{}-{:?}",
+            process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&dir)?;
+        let test = dir.join(name);
+        #[cfg(windows)]
+        fs::copy(&exe, &test)?;
+        // Never let parallel forks inherit a writable handle to the executable.
+        #[cfg(unix)]
+        assert!(
+            process::Command::new("/bin/cp")
+                .arg(exe)
+                .arg(&test)
+                .status()?
+                .success()
+        );
+        let output = process::Command::new(test)
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("HOME", &dir)
+            .env("XDG_DATA_HOME", &dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .output()?;
+        fs::remove_dir_all(dir)?;
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return Ok(None);
+    }
+    Ok(Some(exe.parent().unwrap().to_owned()))
+}
+
+/// A preparation checks for a local worker, but must never start it.
+pub fn isolated_whisper() -> anyhow::Result<Option<std::path::PathBuf>> {
+    let Some(dir) = isolated_host()? else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    write_program(&dir.join("boubou-whisper"), "#!/bin/sh\nexit 1\n");
+    #[cfg(windows)]
+    std::fs::write(dir.join("boubou-whisper.exe"), b"unused")?;
+    Ok(Some(dir))
+}
+
 /// Write a program that a test then runs.
 ///
 /// A child process writes the file, so the test process never holds it open

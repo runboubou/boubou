@@ -55,6 +55,10 @@ const LEAVING: Duration = Duration::from_secs(1);
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(DRAIN.as_secs() + LEAVING.as_secs() + 1);
 /// Time for active uploads and model jobs to finish before cancellation.
 const DRAIN: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+/// Prepares files with local approval. Only the desktop host offers it.
+const PREPARE: &str = "/v1/models/prepare";
+/// Preparations can wait for a long time. Keep most connections for other requests.
+const MAX_PREPARATIONS: usize = MAX_REQUESTS / 4;
 
 struct Desk {
     key: String,
@@ -68,12 +72,23 @@ struct Desk {
     connections: AtomicUsize,
     /// Only jobs already dispatched may drain during shutdown.
     working: AtomicUsize,
+    /// At most [`MAX_PREPARATIONS`], including their uploads.
+    preparing: AtomicUsize,
     cancelled: AtomicBool,
 }
 
 impl Desk {
     fn closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Someone at this computer must be able to approve a download asked for from it.
+    fn prepares(&self) -> bool {
+        #[cfg(unix)]
+        let local = self.identity.is_none();
+        #[cfg(windows)]
+        let local = true;
+        local && self.runtime.is_desktop()
     }
 }
 
@@ -309,6 +324,7 @@ impl Door {
             closing: Arc::default(),
             connections: AtomicUsize::new(0),
             working: AtomicUsize::new(0),
+            preparing: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
         });
         Self::listen(
@@ -479,10 +495,11 @@ fn accept_from(stream: TcpStream, peer: IpAddr, local: SocketAddr, desk: &Arc<De
     Ok(())
 }
 
-/// Operations offered by every host.
+/// Every API operation. [`Route::at`] lists those that every host offers.
 enum Route {
     Capabilities,
     Models,
+    Prepare,
     Voices,
     Speech,
     Transcriptions,
@@ -696,7 +713,7 @@ impl Refusal {
             Self::ContentType => (
                 "400 Bad Request",
                 "invalid_request",
-                "Use multipart/form-data with a valid boundary or application/json for built-in speech.",
+                "Use multipart/form-data with a valid boundary or application/json for built-in speech and preparation.",
             ),
             Self::Framing => (
                 "400 Bad Request",
@@ -868,10 +885,10 @@ fn answer(
         if cfg!(windows) && !access::local_address(parsed.headers, &transport) {
             return refuse(Refusal::LocalOnly, &mut stream);
         }
-        let selected = if path == "/v1/audio/detections" && desk.apis.detection {
-            Some(("POST", Route::Detections))
-        } else {
-            Route::at(path)
+        let selected = match path {
+            "/v1/audio/detections" if desk.apis.detection => Some(("POST", Route::Detections)),
+            PREPARE if desk.prepares() => Some(("POST", Route::Prepare)),
+            _ => Route::at(path),
         };
         let Some((expected, route)) = selected else {
             return refuse(Refusal::NotFound, &mut stream);
@@ -922,9 +939,13 @@ fn answer(
 
 /// A client may finish sending before it reads the refusal. Send EOF immediately and
 /// discard in-flight bytes without parsing them. Bound both idle and total drain time.
-fn finish_refused_upload(mut socket: &TcpStream) -> io::Result<()> {
+fn finish_refused_upload(socket: &TcpStream) -> io::Result<()> {
+    discard_upload(socket, Duration::from_secs(30))
+}
+
+fn discard_upload(mut socket: &TcpStream, limit: Duration) -> io::Result<()> {
     socket.shutdown(Shutdown::Write)?;
-    let until = Instant::now() + Duration::from_secs(30);
+    let until = Instant::now() + limit;
     let mut discard = [0; 16 * 1024];
     while let Some(left) = until.checked_duration_since(Instant::now()) {
         socket.set_read_timeout(Some(left.min(Duration::from_secs(2))))?;

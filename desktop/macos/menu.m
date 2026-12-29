@@ -5,10 +5,35 @@
 extern void bou_start(bool paused);
 extern void bou_action(unsigned char command);
 extern bool bou_remove(void);
-extern bool bou_activity(void *rows, void (*add)(void *rows, const char *row));
+extern bool bou_activity(void *rows, void (*add)(void *rows, const char *text, uint64_t token, unsigned char action));
+extern bool bou_control(uint64_t token, unsigned char action);
 
-static void addRow(void *rows, const char *row) {
-    [(__bridge NSMutableArray<NSString *> *)rows addObject:@(row)];
+// One status row. A nonzero action names the control that its token allows.
+@interface BouRow : NSObject
+@property(copy) NSString *text;
+@property uint64_t token;
+@property unsigned char action;
+@end
+
+@implementation BouRow
+// A controlled row stays the same one while its progress changes.
+- (BOOL)isEqual:(id)object {
+    if (![object isKindOfClass:BouRow.class]) return NO;
+    BouRow *other = object;
+    return _token == other.token && _action == other.action && (_action || [_text isEqual:other.text]);
+}
+
+- (NSUInteger)hash {
+    return _token;
+}
+@end
+
+static void addRow(void *rows, const char *text, uint64_t token, unsigned char action) {
+    BouRow *row = [BouRow new];
+    row.text = @(text);
+    row.token = token;
+    row.action = action;
+    [(__bridge NSMutableArray<BouRow *> *)rows addObject:row];
 }
 
 static NSURL *dataFolder(void) {
@@ -43,6 +68,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     NSButton *_preference, *_retry, *_action;
     NSString *_state;
     NSMutableArray<NSMenuItem *> *_activity;
+    NSTimer *_refresh;
     BOOL _initial, _installed, _started;
 }
 
@@ -59,6 +85,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     bird.size = NSMakeSize(17, 17);
     _icon.button.image = bird ?: NSApp.applicationIconImage;
     [_icon.button setAccessibilityLabel:@"BouBou menu"];
+    _activity = [NSMutableArray new];
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"BouBou"];
     menu.minimumWidth = 260;
     menu.delegate = self;
@@ -177,9 +204,9 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
         if (!_progress.hidden) [_progress startAnimation:nil];
     }
     _preference.hidden = !_started;
-    _retry.hidden = !waiting;
-    _action.hidden = !(preparing || waiting || checking || paused || [state isEqual:@"Needs attention"] || !_started);
-    _action.title = !_started ? @"Quit" : paused ? @"Resume" : (preparing || waiting || checking) ? @"Pause" : @"Retry";
+    _retry.hidden = !(waiting || [state isEqual:@"Game files needed"]);
+    _action.hidden = !(waiting || paused || [state isEqual:@"Needs attention"] || !_started);
+    _action.title = !_started ? @"Quit" : paused ? @"Resume" : waiting ? @"Pause" : @"Retry";
     [self menuNeedsUpdate:_icon.menu];
     // At login nobody sees the window.
     if (changed && (_window.visible || ![state isEqual:@"Standby"])) {
@@ -203,7 +230,8 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     BOOL connected = [_state isEqual:@"Connected"];
     BOOL listening = [self showActivity:menu];
-    BOOL ready = connected || [_state isEqual:@"Ready"] || (listening && [_state isEqual:@"Standby"]);
+    BOOL ready = connected || [_state isEqual:@"Ready"] || (listening &&
+        ![_state isEqual:@"Needs attention"] && ![_state isEqual:@"Paused"]);
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
     style.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:219 options:@{}]];
     NSMutableAttributedString *title = [[NSMutableAttributedString alloc]
@@ -222,22 +250,85 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
     _remove.hidden = ![self canRemove];
 }
 
+- (void)menuWillOpen:(NSMenu *)menu {
+    [_refresh invalidate];
+    _refresh = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+        [self showActivity:menu];
+    }];
+    // The default mode does not run while a menu is open.
+    [NSRunLoop.mainRunLoop addTimer:_refresh forMode:NSRunLoopCommonModes];
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    [_refresh invalidate];
+    _refresh = nil;
+}
+
 - (BOOL)showActivity:(NSMenu *)menu {
-    NSMutableArray<NSString *> *rows = [NSMutableArray new];
+    NSMutableArray<BouRow *> *rows = [NSMutableArray new];
     BOOL listening = bou_activity((__bridge void *)rows, addRow);
-    // Status updates also arrive while the menu is open. Leave unchanged rows in place.
-    if ([rows isEqual:[_activity valueForKey:@"title"]]) return listening;
-    for (NSMenuItem *row in _activity) [menu removeItem:row];
-    _activity = [NSMutableArray new];
-    NSInteger index = [menu indexOfItem:_header];
-    for (NSString *row in rows) {
-        [_activity addObject:[menu insertItemWithTitle:row action:nil keyEquivalent:@"" atIndex:++index]];
+    // Keep the target under the pointer until the person leaves its submenu.
+    if (_refresh && menu.highlightedItem.submenu) return listening;
+    // Keep surviving rows in place while their progress changes.
+    for (NSMenuItem *entry in [_activity copy]) {
+        if ([rows containsObject:entry.representedObject]) continue;
+        [menu removeItem:entry];
+        [_activity removeObject:entry];
+    }
+    NSInteger first = [menu indexOfItem:_header] + 1;
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        BouRow *current = i < _activity.count ? _activity[i].representedObject : nil;
+        if ([rows[i] isEqual:current]) {
+            _activity[i].title = current.text = rows[i].text;
+            continue;
+        }
+        NSMenuItem *entry = [menu insertItemWithTitle:rows[i].text action:nil keyEquivalent:@"" atIndex:first + i];
+        entry.representedObject = rows[i];
+        entry.submenu = [self choices:rows[i]];
+        [_activity insertObject:entry atIndex:i];
+    }
+    while (_activity.count > rows.count) {
+        [menu removeItem:_activity.lastObject];
+        [_activity removeLastObject];
     }
     return listening;
 }
 
+- (NSMenu *)choices:(BouRow *)row {
+    if (!row.action) return nil;
+    NSMenu *choices = [NSMenu new];
+    NSMenuItem *primary = item(choices, row.action == 'a' ? @"Download…" :
+        row.action == 'p' ? @"Pause Download" : @"Resume Download", @selector(control:));
+    primary.tag = row.action;
+    NSMenuItem *cancel = item(choices, @"Cancel Download…", @selector(control:));
+    cancel.tag = 'c';
+    primary.representedObject = cancel.representedObject = row;
+    return choices;
+}
+
+// The token was issued with the row. If the request has moved on, the host refuses it.
+- (void)control:(NSMenuItem *)sender {
+    BouRow *row = sender.representedObject;
+    unsigned char action = sender.tag;
+    if (action == 'a' || action == 'c') {
+        BOOL approve = action == 'a';
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = approve ? @"Download files for this app?" : @"Cancel this download?";
+        alert.informativeText = row.text;
+        [alert addButtonWithTitle:approve ? @"Download" : @"Cancel Download"];
+        [alert addButtonWithTitle:approve ? @"Don’t Download" : @"Don’t Cancel"].keyEquivalent = @"\033";
+        [NSApp activate];
+        NSModalResponse answer = [alert runModal];
+        if (approve && answer == NSAlertSecondButtonReturn) action = 'c';
+        else if (answer != NSAlertFirstButtonReturn) return;
+    }
+    bou_control(row.token, action);
+    [self menuNeedsUpdate:_icon.menu];
+}
+
 - (BOOL)canRemove {
-    if (!_started || !([_state isEqual:@"Ready"] || [_state isEqual:@"Standby"])) return NO;
+    if (!_started || !([_state isEqual:@"Ready"] || [_state isEqual:@"Standby"] ||
+        [_state isEqual:@"Game files needed"] || [_state isEqual:@"Needs attention"])) return NO;
     for (NSString *entry in [NSFileManager.defaultManager contentsOfDirectoryAtPath:downloads().path error:nil]) {
         if (![entry isEqual:@"install.lock"]) return YES;
     }
@@ -246,7 +337,7 @@ static NSMenuItem *item(NSMenu *menu, NSString *title, SEL action) {
 
 - (void)action:(id)sender {
     if (!_started) { [NSApp terminate:nil]; return; }
-    BOOL pause = [_state isEqual:@"Preparing"] || [_state isEqual:@"Waiting for memory"] || [_state isEqual:@"Checking"];
+    BOOL pause = [_state isEqual:@"Waiting for memory"];
     [NSUserDefaults.standardUserDefaults setBool:pause forKey:@"Paused"];
     bou_action(pause ? 'p' : 's');
 }
