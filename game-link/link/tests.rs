@@ -5,6 +5,7 @@ use boubou_runtime::realtime::test_support::{
     Controller, Decoded, Job, ResultPart, Work, controlled,
 };
 
+mod activity;
 mod capture;
 mod delivery;
 mod discovery;
@@ -336,6 +337,7 @@ impl Client {
         let mut live = crate::session::Live {
             audio: crate::windows::Audio::new(true),
             session: c.player.session,
+            operation: Activity::default().admit(Source::Game, None).unwrap(),
         };
         voice.send(ResultPart::Pcm(pcm));
         voice.send(ResultPart::Spoken);

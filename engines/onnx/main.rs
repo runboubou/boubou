@@ -1,20 +1,20 @@
 //! Isolate one CPU graph family in each inference worker.
-#[path = "../recognition.rs"]
-mod audio;
-mod chat;
+mod chat_tts;
 mod detectors;
-mod english;
+mod english_normalization;
 #[path = "../frames.rs"]
 mod frames;
 mod graph;
 mod mms;
+mod parakeet;
 mod protocol;
-mod recognition;
+#[path = "../recognition_io.rs"]
+mod recognition_io;
 #[path = "../resample.rs"]
 mod resample;
 #[path = "../speech.rs"]
 mod speech;
-mod style;
+mod style_tts2;
 mod supertonic;
 #[path = "../worker.rs"]
 mod worker;
@@ -33,25 +33,25 @@ fn main() -> std::process::ExitCode {
             let asset = || Ok(worker::asset(&mut args, true)?.1);
             let (mut model, ready) = if family == "kitten" {
                 (
-                    style::Synthesizer::kitten(asset, &speaker)?,
+                    style_tts2::Synthesizer::kitten(asset, &speaker)?,
                     protocol::KITTEN,
                 )
             } else {
                 (
-                    style::Synthesizer::kokoro(asset, &speaker)?,
+                    style_tts2::Synthesizer::kokoro(asset, &speaker)?,
                     protocol::KOKORO,
                 )
             };
             ensure!(args.next().is_none(), "Unexpected voice resource");
-            return speech(ready, style::SAMPLE_RATE, |text, lang, job| {
+            return speech(ready, style_tts2::SAMPLE_RATE, |text, lang, job| {
                 model.synthesize(text, lang, || job.cancelled())
             });
         }
         let asset = || Ok(worker::asset(&mut args, true)?.1);
         if family == "chattts" {
-            let mut model = chat::Synthesizer::load(asset)?;
+            let mut model = chat_tts::Synthesizer::load(asset)?;
             ensure!(args.next().is_none(), "Unexpected ChatTTS resource");
-            return speech(protocol::CHAT, chat::SAMPLE_RATE, |text, lang, job| {
+            return speech(protocol::CHAT, chat_tts::SAMPLE_RATE, |text, lang, job| {
                 model.synthesize(text, lang, || job.cancelled())
             });
         }
@@ -78,9 +78,9 @@ fn main() -> std::process::ExitCode {
         }
         ensure!(family == "parakeet", "Unknown ONNX model family");
         // nemo128.onnx, encoder-model.int8.onnx, decoder_joint-model.int8.onnx, vocab.txt
-        let mut recognizer = recognition::Recognizer::load(asset)?;
+        let mut recognizer = parakeet::Recognizer::load(asset)?;
         ensure!(args.next().is_none(), "Unexpected recognition resource");
-        audio::serve(protocol::PARAKEET, |pcm, hint, job| {
+        recognition_io::serve(protocol::PARAKEET, |pcm, hint, job| {
             ensure!(
                 hint.is_none(),
                 "Parakeet detects the language automatically"

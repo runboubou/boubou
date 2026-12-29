@@ -1,7 +1,7 @@
 //! Both the menu and the CLI listen through the same gateway.
 use crate::http::{DEFAULT_PORT, Door, Options};
 use anyhow::Result;
-use boubou_runtime::Runtime;
+use boubou_runtime::{Runtime, activity::Listener};
 #[cfg(unix)]
 use std::net::{Ipv4Addr, TcpStream};
 use std::{
@@ -39,12 +39,18 @@ fn claim(
     let mut reported = false;
     while !stopped.load(Ordering::SeqCst) {
         match Door::open(&Options::loopback(port), cache, runtime.clone()) {
-            Ok(door) => return Some(door),
-            Err(error) if !reported && !taken(&error) => {
-                boubou_runtime::trace::trace("local_server_failed", format_args!(""));
-                reported = true;
+            Ok(door) => {
+                runtime.activity.set_listener(Listener::Listening);
+                return Some(door);
             }
-            Err(_) => {}
+            Err(error) if taken(&error) => runtime.activity.set_listener(Listener::Occupied),
+            Err(_) => {
+                runtime.activity.set_listener(Listener::Failed);
+                if !reported {
+                    boubou_runtime::trace::trace("local_server_failed", format_args!(""));
+                    reported = true;
+                }
+            }
         }
         // Game Link can own sessions even when the local API cannot start.
         runtime.expire(Instant::now());
@@ -155,8 +161,10 @@ mod tests {
         let door = claim(&cache, &runtime, port, &AtomicBool::new(false), || {
             #[cfg(unix)]
             assert!(running(port));
+            assert_eq!(runtime.activity.snapshot().listener, Listener::Occupied);
             drop(other.take().expect("the port is free after one wait"));
         });
+        assert_eq!(runtime.activity.snapshot().listener, Listener::Listening);
         assert!(other.is_none(), "the desktop did not wait");
         #[cfg(unix)]
         assert!(running(port));
@@ -170,9 +178,11 @@ mod tests {
         let runtime = Arc::new(Runtime::new(&cache, true));
         std::fs::write(&cache, []).unwrap();
         let door = claim(&cache, &runtime, 0, &AtomicBool::new(false), || {
+            assert_eq!(runtime.activity.snapshot().listener, Listener::Failed);
             std::fs::remove_file(&cache).expect("only one failed start");
         })
         .unwrap();
+        assert_eq!(runtime.activity.snapshot().listener, Listener::Listening);
         #[cfg(unix)]
         assert!(running(port(&door)));
         drop(door);

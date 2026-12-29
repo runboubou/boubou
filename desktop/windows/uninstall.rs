@@ -43,6 +43,8 @@ enum Ended {
     Program,
     /// The person changed nothing.
     Cancelled,
+    /// The owner declined to quit or is still closing.
+    Busy,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -115,6 +117,9 @@ pub(super) fn run(request: Result<Request, ()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(ended) => {
             let text = match ended {
+                Ended::Busy => Some(
+                    "BouBou is busy. Wait a moment, then uninstall BouBou again.\n\nNothing was changed.",
+                ),
                 Ended::Game => Some(
                     "A game is using BouBou. Close the game, then uninstall BouBou again.\n\nNothing was changed.",
                 ),
@@ -143,7 +148,8 @@ fn uninstall(request: Request) -> Result<(), Ended> {
         .ok_or(Ended::Cancelled)?;
     let owner = Owner::take(&data).map_err(|taken| match taken {
         Taken::Game => Ended::Game,
-        Taken::Busy | Taken::Failed => Ended::Unchanged,
+        Taken::Busy => Ended::Busy,
+        Taken::Failed => Ended::Unchanged,
     })?;
     let keys = Keys::user();
     // Without these, the program must not go either, or Windows would look for it at each sign-in.

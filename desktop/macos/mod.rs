@@ -42,9 +42,12 @@ impl Background {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod menu {
     use super::Background;
-    use boubou_desktop::{Action, Activity, App, Client, DOCS, Menu, Page, Row, macos};
+    use boubou_desktop::{Action, Activity, App, DOCS, Kind, Menu, Page, Row, macos};
     use boubou_game_link::macos::{self as host, Action as Command, Status};
-    use boubou_runtime::trace::trace;
+    use boubou_runtime::{
+        activity::{Activity as Host, Listener, Snapshot},
+        trace::trace,
+    };
     use std::{
         ffi::{CString, c_char},
         process::ExitCode,
@@ -65,58 +68,23 @@ mod menu {
     // Only the latest display value crosses threads. Game Link owns preparation.
     type Display = Result<Status, &'static str>;
 
-    fn snapshot(display: &Display, page: Page, login: bool) -> Menu {
-        let mut menu = Menu::desktop(page, login);
-        let activity = match display {
-            Ok(Status::Ready | Status::Standby | Status::Removed) => return menu,
-            Ok(Status::Connected(name)) => {
-                menu.clients.push(Client::new(0, name, Activity::Connected));
-                return menu;
-            }
-            Ok(Status::Checking | Status::WaitingForMemory) => {
-                menu.preparing(if matches!(display, Ok(Status::Checking)) {
-                    Activity::Checking
-                } else {
-                    Activity::WaitingForMemory
-                });
-                return menu;
-            }
-            Ok(Status::Loading) => Activity::Checking,
-            Ok(Status::Paused) => {
-                menu.details.push(Row::item("Resume", Action::Resume(0)));
-                return menu;
-            }
-            Ok(Status::Download(done, total)) => Activity::Transfer {
-                done: *done,
-                total: *total,
-                paused: false,
-            },
-            Ok(Status::DiskSpace(space)) => {
-                let message = space.map_or_else(
-                    || "Free up disk space, then try again.".to_owned(),
-                    |space| space.to_string(),
-                );
-                menu.problem(&message, "", Some("Retry"));
-                return menu;
-            }
-            Ok(Status::ModelFailed) => {
-                menu.problem(
-                    "Could not prepare the selected models. Try again.",
-                    "",
-                    Some("Retry"),
-                );
-                return menu;
-            }
-            Ok(Status::Interrupted) => {
-                menu.problem("The conversation stopped. Try again.", "", Some("Retry"));
-                return menu;
-            }
-            Err(reason) => {
-                menu.problem(reason, "", Some("Retry"));
-                return menu;
-            }
+    fn snapshot(host: Snapshot, display: &Display, page: Page, login: bool) -> Menu {
+        let setup = match display {
+            Ok(Status::Checking | Status::Download(..)) => Some(Activity::Checking),
+            Ok(Status::WaitingForMemory) => Some(Activity::WaitingForMemory),
+            Ok(Status::Paused) => Some(Activity::Paused),
+            _ => None,
         };
-        menu.clients.push(Client::new(0, "", activity));
+        let mut menu = crate::activity::menu(host, page, login, setup);
+        let problem = match display {
+            Ok(Status::DiskSpace(Some(space))) => space.to_string(),
+            Ok(Status::DiskSpace(None)) => "Free up disk space, then try again.".into(),
+            Ok(Status::ModelFailed) => "Could not prepare the selected models. Try again.".into(),
+            Ok(Status::Interrupted) => "The conversation stopped. Try again.".into(),
+            Err(reason) => reason.to_string(),
+            _ => return menu,
+        };
+        menu.problem(&problem, "", Some("Retry"));
         menu
     }
 
@@ -133,6 +101,7 @@ mod menu {
     struct Desktop {
         page: Page,
         display: Arc<Mutex<Display>>,
+        activity: Host,
         commands: mpsc::Sender<Command>,
         background: Option<Background>,
         closed: bool,
@@ -161,14 +130,18 @@ mod menu {
                 let _ = self.commands.send(Command::Pause);
                 publish(Ok(Status::Paused));
             }
+            let runtime = Arc::new(boubou_runtime::Runtime::new(root.parent().unwrap(), false));
+            self.activity = runtime.activity.clone();
             self.background = Some(Background::start(move |stopped| {
-                let runtime = Arc::new(boubou_runtime::Runtime::new(root.parent().unwrap(), false));
                 std::thread::scope(|scope| {
                     let api = runtime.clone();
                     scope.spawn(move || {
-                        if let Err(error) =
-                            boubou_server::local::desktop(&cache.join("boubou"), api, stopped)
-                        {
+                        if let Err(error) = boubou_server::local::desktop(
+                            &cache.join("boubou"),
+                            api.clone(),
+                            stopped,
+                        ) {
+                            api.activity.set_listener(Listener::Failed);
                             trace("local_server_failed", format_args!("{error:#}"));
                         }
                     });
@@ -193,14 +166,14 @@ mod menu {
                 && let Err(message) = *display
             {
                 return vec![
-                    Row::new(boubou_desktop::Kind::Header, "BouBou", "Needs attention"),
+                    Row::new(Kind::Header, "BouBou", "Needs attention"),
                     Row::separator(),
-                    Row::new(boubou_desktop::Kind::Text, message, ""),
+                    Row::new(Kind::Text, message, ""),
                     Row::separator(),
-                    Row::new(boubou_desktop::Kind::Item, "Quit BouBou", "⌘Q").on(Action::Quit),
+                    Row::new(Kind::Item, "Quit BouBou", "⌘Q").on(Action::Quit),
                 ];
             }
-            snapshot(&display, self.page, login).rows()
+            snapshot(self.activity.snapshot(), &display, self.page, login).rows()
         }
 
         fn more(&self) -> Vec<Row> {
@@ -246,10 +219,10 @@ mod menu {
         }
 
         fn quit(&mut self) {
-            if self.background.is_some() {
-                self.page = Page::Quit;
-            } else {
+            if self.activity.snapshot().entries.is_empty() {
                 self.closed = true;
+            } else {
+                self.page = Page::Quit;
             }
         }
 
@@ -272,6 +245,7 @@ mod menu {
         let mut app = Desktop {
             page: Page::Home,
             display: Arc::new(Mutex::new(Ok(Status::Standby))),
+            activity: Host::default(),
             commands,
             background: None,
             closed: false,
@@ -284,16 +258,21 @@ mod menu {
 
     #[test]
     fn link_rows_keep_typed_failures_and_drop_expired_controls() {
-        use boubou_desktop::Kind;
-        let rows = |status| snapshot(&Ok(status), Page::Home, false).rows();
+        use boubou_runtime::activity::{Phase, Source};
+        let host = Host::default();
+        host.set_listener(Listener::Listening);
+        let rows = |status| snapshot(host.snapshot(), &Ok(status), Page::Home, false).rows();
         assert_eq!(rows(Status::Ready)[2].kind, Kind::More);
-        assert_eq!(
-            rows(Status::Connected(" A\tTest\0App ".into()))[2].title,
-            "A Test App"
-        );
+        let game = host.admit(Source::Game, None).unwrap();
+        game.set_phase(Phase::Downloading(12, 30));
         let progress = rows(Status::Download(12, 30));
         assert_eq!(progress[2].title, "Local App");
-        assert_eq!(progress[2].action, Some(Action::Pause(0)));
+        assert_eq!(
+            progress[2].action,
+            Some(Action::Pause(host.snapshot().entries[0].id))
+        );
+        game.retire();
+        assert_eq!(rows(Status::Connected("old".into()))[2].kind, Kind::More);
         let full = boubou_runtime::assets::NoSpace::fixture(1_000_001);
         for (status, cause) in [
             (Status::DiskSpace(Some(full)), "2 MB"),
@@ -308,7 +287,13 @@ mod menu {
         }
         let home = rows(Status::Standby);
         assert!(!home.iter().any(|row| row.action == progress[2].action));
-        let more = snapshot(&Ok(Status::Download(12, 30)), Page::More, true).rows();
+        let more = snapshot(
+            host.snapshot(),
+            &Ok(Status::Download(12, 30)),
+            Page::More,
+            true,
+        )
+        .rows();
         assert!(!more.iter().any(|row| matches!(
             row.action,
             Some(Action::Show(Page::Cancel(_) | Page::Storage))

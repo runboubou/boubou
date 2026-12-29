@@ -112,6 +112,7 @@ pub enum Activity {
     Disconnected,
     Checking,
     WaitingForMemory,
+    Waiting,
     Permission(u64),
     Transfer { done: u64, total: u64, paused: bool },
     Paused,
@@ -123,6 +124,7 @@ pub struct Client {
     pub id: Id,
     pub name: String,
     pub activity: Activity,
+    pub can_pause: bool,
 }
 
 impl Client {
@@ -140,6 +142,7 @@ impl Client {
                 name
             },
             activity,
+            can_pause: true,
         }
     }
 
@@ -152,6 +155,7 @@ impl Client {
             Active => Row::new(Kind::Active, name, ""),
             Disconnected => Row::new(Kind::Reconnect, name, "Reconnect").on(Action::Reconnect(id)),
             Checking => Row::new(Kind::Text, name, "Preparing…"),
+            Waiting => Row::new(Kind::Text, name, ""),
             WaitingForMemory => Row::new(Kind::Text, name, "Waiting for memory"),
             Permission(bytes) => Row::new(Kind::Item, name, &format!("Download {}…", size(bytes)))
                 .on(Action::Show(Page::Consent(id))),
@@ -185,7 +189,11 @@ impl Client {
                 } else {
                     Kind::Transfer { percent, paused }
                 };
-                Row::new(kind, name, &progress).on(if paused {
+                let row = Row::new(kind, name, &progress);
+                if !self.can_pause {
+                    return row;
+                }
+                row.on(if paused {
                     Action::Resume(id)
                 } else {
                     Action::Pause(id)
@@ -481,16 +489,8 @@ impl Menu {
                 Row::item("Open reports folder", Action::Reports),
                 Row::item("Licenses", Action::Licenses),
             ],
-            // The current server has no activity feed. Empty Game Link rows
-            // alone cannot tell us that quitting will leave callers unaffected.
-            confirm_quit: true,
             ..Self::default()
         }
-    }
-
-    pub fn preparing(&mut self, activity: Activity) {
-        self.clients.push(Client::new(0, "", activity));
-        self.details.push(Row::item("Pause", Action::Pause(0)));
     }
 
     pub fn problem(&mut self, cause: &str, advice: &str, retry: Option<&str>) {

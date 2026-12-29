@@ -2,7 +2,7 @@
 use super::*;
 use boubou_runtime::{
     models::catalog::Selection,
-    realtime::{AssetAccess, Command, Event},
+    realtime::{AssetAccess, Command, Event, Output},
 };
 mod wire;
 use std::collections::VecDeque;
@@ -23,8 +23,14 @@ const MAX_UNSENT: usize = 4 << 20;
 const MAX_EARLY: usize = 64;
 
 impl Request<'_, '_> {
-    pub(super) fn realtime(&self, mut client: impl Stream, query: &str) -> Result<()> {
-        let fields = form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key != "key");
+    pub(super) fn realtime(
+        &self,
+        mut client: impl Stream,
+        query: &str,
+        operation: &Operation,
+    ) -> Result<()> {
+        let fields = form_urlencoded::parse(query.as_bytes())
+            .filter(|(key, _)| key != "key" && key != "app_name");
         let selection = match Selection::resolve(fields) {
             Ok(selection) => selection,
             Err(error) => {
@@ -87,13 +93,17 @@ impl Request<'_, '_> {
         let closing = &self.desk.closing;
         let opened = thread::scope(|scope| -> Result<_> {
             let load = thread::Builder::new().spawn_scoped(scope, || {
-                runtime.open(selection, AssetAccess::Host, &|| {
-                    boubou_runtime::check_cancel(closing)?;
-                    boubou_runtime::check_cancel(&cancelled)
+                operation.run(|| {
+                    runtime.open(selection, AssetAccess::Host, &|| {
+                        boubou_runtime::check_cancel(closing)?;
+                        boubou_runtime::check_cancel(&cancelled)
+                    })
                 })
             })?;
             if let Err(code) = preparing(&mut page, &mut early, closing, || load.is_finished()) {
                 cancelled.store(true, Ordering::Release);
+                // A failed opening stays protected during teardown, without a row.
+                operation.retire();
                 if let Some(code) = code {
                     let _ = leave(&mut page, self.socket, code);
                 }
@@ -108,22 +118,24 @@ impl Request<'_, '_> {
             Ok(Some(session)) => session,
             Ok(None) => return Ok(()),
             Err(error) => {
+                operation.retire();
                 let (_, detail) = self.problem(&error);
                 sent(page.send(error_event(detail)))?;
                 return leave(&mut page, self.socket, CloseCode::Error);
             }
         };
-        if let Some(created) = session.read()? {
-            sent(page.send(wire::opened(created)?))?;
-        }
+        let created = session.read()?.context("Missing session opening")?;
+        sent(page.send(wire::opened(created)?))?;
         let code = exchange(
             &mut page,
             early,
             selection.stt.is_some(),
             &self.desk.closing,
+            operation,
             |input| session.send_sized(input.request, input.command, input.bytes),
             |ready| session.poll(ready),
         );
+        operation.retire();
         drop(session);
         if let Some(code) = code {
             let _ = leave(&mut page, self.socket, code);
@@ -193,12 +205,14 @@ fn preparing<S: Read + Write>(
 
 /// Carries events both ways over a nonblocking socket. Returns the code to close with, or none if
 /// the client is gone. An event waits in the session until the one before it has left, while the
-/// client's own events still get through, so a slow reader can interrupt.
+/// client's own events still get through, so a slow reader can interrupt. The operation is
+/// connected once everything written before this call has left, and active while a result leaves.
 fn exchange<S: Read + Write>(
     page: &mut WebSocket<S>,
     mut early: VecDeque<Message>,
     accepts_audio: bool,
     closing: &AtomicBool,
+    operation: &Operation,
     mut accept: impl FnMut(Input) -> Result<()>,
     mut next: impl FnMut(bool) -> Result<Option<Event>>,
 ) -> Option<CloseCode> {
@@ -211,6 +225,8 @@ fn exchange<S: Read + Write>(
     let mut outgoing = VecDeque::new();
     let mut blocked = None;
     let mut refusal_bytes = 0;
+    let mut connected = false;
+    let mut delivering = false;
     while !closing.load(Ordering::SeqCst) {
         // Handle interruption before taking another frame from the session.
         let message = early
@@ -246,8 +262,29 @@ fn exchange<S: Read + Write>(
         } else if blocked.get_or_insert_with(Instant::now).elapsed() > STALLED {
             return None;
         }
-        match next(ready && outgoing.is_empty()) {
+        if ready && !connected {
+            connected = true;
+            operation.set_connected(true);
+        }
+        let drained = ready && outgoing.is_empty();
+        if delivering && drained {
+            operation.set_active(false);
+            delivering = false;
+        }
+        match next(drained) {
             Ok(Some(event)) => {
+                if !delivering
+                    && matches!(
+                        event.kind,
+                        Output::Transcript { .. }
+                            | Output::Delta { .. }
+                            | Output::Audio { .. }
+                            | Output::Done { .. }
+                    )
+                {
+                    operation.set_active(true);
+                    delivering = true;
+                }
                 encode(event, &mut outgoing);
                 idle = false;
             }

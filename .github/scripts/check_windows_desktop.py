@@ -40,7 +40,7 @@ REPORTS, LICENSES = "Open reports folder", "Licenses"
 
 
 def menu_with(status, *said):
-    return ["BouBou", status, "", *said, *([""] if said else []), "More", "Quit BouBou…"]
+    return ["BouBou", status, "", *said, *([""] if said else []), "More", "Quit BouBou"]
 
 
 QUIET = menu_with("Ready")

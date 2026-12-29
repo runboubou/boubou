@@ -15,7 +15,7 @@ use boubou_game_link::{
     log,
     windows::{self as console, Action, Approvals, Options, Trouble},
 };
-use boubou_runtime::Runtime;
+use boubou_runtime::{Runtime, activity::Listener};
 use clap::Parser;
 use owner::{Owner, data_folder};
 use std::{
@@ -98,6 +98,7 @@ pub fn main() -> ExitCode {
     let _ = tray::COMMANDS.set(send);
     let stop = Arc::new(AtomicBool::new(false));
     let runtime = Arc::new(Runtime::new(&folder, true));
+    let _ = tray::ACTIVITY.set(runtime.activity.clone());
     let game = match options {
         Ok(game) => {
             let runtime = runtime.clone();
@@ -139,8 +140,12 @@ pub fn main() -> ExitCode {
         .spawn(move || {
             if boubou_server::local::desktop(&folder, runtime, &flag).is_err() {
                 boubou_runtime::trace::trace("local_server_failed", format_args!(""));
+                tray::activity().set_listener(Listener::Failed);
             }
         });
+    if api.is_err() {
+        tray::activity().set_listener(Listener::Failed);
+    }
     let result = tray::run(false, background, first);
     let deadline = Instant::now() + QUIT_WAIT;
     stop.store(true, Ordering::Release);

@@ -371,7 +371,7 @@ fn sentences(text: &str, chinese: bool, homophones: &HashMap<char, char>) -> Res
             let normalized = if zh {
                 mandarin(part, homophones)
             } else {
-                crate::english::normalize(part)
+                crate::english_normalization::normalize(part)
             };
             let part = clean(&normalized, zh)?;
             if !part.contains(char::is_alphabetic) {

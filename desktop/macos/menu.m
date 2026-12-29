@@ -90,10 +90,11 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
         bar.controlSize = NSControlSizeMini;
         bar.indeterminate = NO;
         bar.doubleValue = percent;
-        bar.frame = NSMakeRect(Inset, 11, Width - 2*Inset - 26, 8);
+        bar.frame = NSMakeRect(Inset, 11, Width - 2*Inset - (target ? 26 : 0), 8);
         bar.autoresizingMask = NSViewWidthSizable;
         bar.accessibilityLabel = title;
         [view addSubview:bar];
+        if (!target) return view;
         NSImage *image = [NSImage imageWithSystemSymbolName:paused ? @"play.circle" : @"pause.circle"
                                   accessibilityDescription:nil];
         NSButton *control = [NSButton buttonWithImage:image target:target action:@selector(transfer:)];
@@ -240,8 +241,8 @@ void menu_row(void *view, int kind, const char *name, const char *info, int valu
         host.more.autoenablesItems = NO;
         item.submenu = host.more;
     } else if (kind <= KindText) {
-        item.view = Status(kind,title,detail,value,paused,host);
-        if (kind == KindTransfer) {
+        item.view = Status(kind,title,detail,value,paused,action >= 0 ? host : nil);
+        if (kind == KindTransfer && action >= 0) {
             item.accessibilityLabel = [NSString stringWithFormat:@"%@, %@, %@",title,detail,paused ? @"Resume" : @"Pause"];
         }
     } else {

@@ -200,3 +200,47 @@ fn reference_workers_retire_on_partial_dispatch_cancellation_and_clean_reset() -
     }
     Ok(())
 }
+
+#[test]
+fn only_synthesis_is_active_while_loading_is_reported_separately() -> Result<()> {
+    use crate::activity::{Activity, Phase, Source};
+    if fixture::responding()? || crate::test_support::passed_alone() {
+        return Ok(());
+    }
+    let model = Model::Speech(&POCKET);
+    let pool = Pool::new(model.peak());
+    let activity = Activity::default();
+    let operation = activity.admit(Source::Http, None).unwrap();
+    let state = || {
+        let snapshot = activity.snapshot();
+        (snapshot.entries[0].active, snapshot.entries[0].phase)
+    };
+    operation.run(|| -> Result<()> {
+        let lease = pool.acquire_ready(
+            model,
+            model.peak(),
+            || Ok(()),
+            |_| fixture::start(),
+            |s| {
+                ready(s, &|| {
+                    assert_eq!(state(), (false, Phase::Loading));
+                    Ok(())
+                })
+            },
+        )?;
+        assert_eq!(state(), (false, Phase::Idle));
+        let seen = std::cell::Cell::new(false);
+        let check = || {
+            seen.set(seen.get() || state().0);
+            Ok(())
+        };
+        let mut reading = Reading::begin(lease, b"clean", &check)?;
+        assert!(seen.take());
+        assert!(reading.next_pcm(&check)?.is_some());
+        assert!(seen.take());
+        assert!(reading.next_pcm(&check)?.is_none());
+        assert!(seen.take());
+        assert_eq!(state(), (false, Phase::Idle));
+        Ok(())
+    })
+}

@@ -15,9 +15,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// Tests, Setup and a second launch find the owner by this window class.
 pub(super) const CLASS: &str = "BouBou.Desktop";
-/// Setup asks the owner to quit. It answers `LEAVING`, or stays because a game holds it.
+/// Setup asks the owner to quit. It answers `LEAVING`, or stays: `BUSY` for other work, 0 for a
+/// game. An older Setup takes every answer but `LEAVING` for a game.
 pub(super) const LEAVE: u32 = WM_APP + 3;
 pub(super) const LEAVING: isize = 1;
+pub(super) const BUSY: isize = 2;
 /// Setup starts a new version with this alone. It shows the icon once and exits.
 pub(super) const CHECK: &str = "--setup-check";
 /// Finishes a switch that Setup could not, as after a power cut.
@@ -53,6 +55,7 @@ pub(super) struct Owner {
 pub(super) enum Taken {
     /// A game uses BouBou.
     Game,
+    /// Other work uses it, or it did not end in time.
     Busy,
     Failed,
 }
@@ -76,37 +79,59 @@ impl Owner {
         }
     }
 
-    /// Claims it once a running desktop without a game has quit, which this asks it to do.
+    /// Claims it once a running desktop without work has quit, which this asks it to do.
     pub(super) fn take(folder: &Path) -> Result<Self, Taken> {
         let deadline = Instant::now() + CLAIM_WAIT;
         loop {
             match Self::claim(folder) {
                 Ok(Some(owner)) => return Ok(owner),
-                Ok(None) if stays() => return Err(Taken::Game),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
-                Ok(None) => return Err(Taken::Busy),
+                Ok(None) => {
+                    if let Some(taken) = ask_to_leave().and_then(refusal) {
+                        return Err(taken);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(Taken::Busy);
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
                 Err(_) => return Err(Taken::Failed),
             }
         }
     }
 }
 
-/// Asks a running desktop to quit. `true` if a game keeps it.
-fn stays() -> bool {
+/// Asks a running desktop to quit. `None` if none answers.
+fn ask_to_leave() -> Option<isize> {
     let class = wide(CLASS);
     let mut answer = 0;
     // SAFETY: the class name is NUL-terminated, and `answer` is writable. Both outlive the calls.
-    unsafe {
+    let answered = unsafe {
         let window = FindWindowW(class.as_ptr(), ptr::null());
         !window.is_null()
             && SendMessageTimeoutW(window, LEAVE, 0, 0, SMTO_ABORTIFHUNG, 5000, &mut answer) != 0
-            && answer as isize != LEAVING
+    };
+    answered.then_some(answer as isize)
+}
+
+/// Why the desktop stays, or `None` if it is leaving.
+fn refusal(answer: isize) -> Option<Taken> {
+    match answer {
+        LEAVING => None,
+        BUSY => Some(Taken::Busy),
+        _ => Some(Taken::Game),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_distinguishes_a_game_from_other_work() {
+        assert!(refusal(LEAVING).is_none());
+        assert!(matches!(refusal(BUSY), Some(Taken::Busy)));
+        assert!(matches!(refusal(0), Some(Taken::Game)));
+    }
 
     #[test]
     fn one_owner_per_folder_and_the_next_claims_after_it_ends() {

@@ -11,6 +11,7 @@ use std::{
 };
 
 pub struct Runtime {
+    pub activity: crate::activity::Activity,
     pub(crate) ops: Operations,
     sessions: Mutex<Vec<Weak<Operations>>>,
 }
@@ -24,6 +25,7 @@ pub(crate) struct Operations {
 impl Runtime {
     pub fn new(cache: &Path, offline: bool) -> Self {
         Self {
+            activity: Default::default(),
             sessions: Mutex::default(),
             ops: Operations {
                 standalone: None,

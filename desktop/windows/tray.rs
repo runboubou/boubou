@@ -3,19 +3,18 @@
 
 use super::{
     icon,
-    owner::{CLASS, LEAVE, LEAVING},
+    owner::{BUSY, CLASS, LEAVE, LEAVING},
     pause,
     startup::{self, Keys, Startup},
     view::{self, Action as SetupAction},
     voice, window,
 };
-use boubou_desktop::{Action as Choice, Activity, App, Client, DOCS, Kind, Menu, Page, Row};
+use boubou_desktop::{Action as Choice, Activity, App, DOCS, Kind, Menu, Page, Row};
 use boubou_game_link::{
     reports_folder,
-    windows::{
-        Action, Approvals, RESERVED, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff,
-    },
+    windows::{Action, Approvals, SILENT, Setup, State, Status, Switch, Trouble, VoiceOff},
 };
+use boubou_runtime::activity::{Activity as Host, Busy, Snapshot};
 use std::{
     ffi::OsStr,
     io, mem,
@@ -81,6 +80,14 @@ pub(super) static VOICE_OFF: Mutex<Option<VoiceOff>> = Mutex::new(None);
 pub(super) static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Preparation progress for the models requested by the game.
 pub(super) static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
+
+/// The work of the one Runtime, which must end before Setup may replace BouBou.
+pub(super) static ACTIVITY: OnceLock<Host> = OnceLock::new();
+
+/// Without a Runtime, as in Setup's check, nothing is at work.
+pub(super) fn activity() -> &'static Host {
+    ACTIVITY.get_or_init(Host::default)
+}
 
 pub(super) fn unfinished() -> bool {
     SETUP
@@ -266,13 +273,10 @@ unsafe extern "system" fn procedure(
                 0
             }
             LEAVE => {
-                // While games get no answer, none of them holds BouBou.
-                let trouble = TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
-                if trouble.is_none() && RESERVED.load(Ordering::Acquire) {
-                    return 0;
-                }
-                PostMessageW(window, WM_CLOSE, 0, 0);
-                LEAVING
+                static CLOSING: AtomicBool = AtomicBool::new(false);
+                leave(activity(), &CLOSING, || {
+                    PostMessageW(window, WM_CLOSE, 0, 0) != 0
+                })
             }
             WM_CLOSE => {
                 DestroyWindow(window);
@@ -296,6 +300,25 @@ unsafe extern "system" fn procedure(
             _ => DefWindowProcW(window, message, wparam, lparam),
         }
     }
+}
+
+/// Answers `LEAVE`. The claim refuses new work, and ends if `close` fails. Setup asks until the
+/// window is gone, so `closing` keeps the answer.
+fn leave(activity: &Host, closing: &AtomicBool, close: impl FnOnce() -> bool) -> LRESULT {
+    if closing.load(Ordering::Relaxed) {
+        return LEAVING;
+    }
+    let maintenance = match activity.maintenance() {
+        Ok(maintenance) => maintenance,
+        Err(Busy::Game) => return 0,
+        Err(Busy::Other) => return BUSY,
+    };
+    if !close() {
+        return BUSY;
+    }
+    maintenance.commit();
+    closing.store(true, Ordering::Relaxed);
+    LEAVING
 }
 
 /// Opens the compact menu. Escape or a click elsewhere dismisses it.
@@ -328,6 +351,7 @@ fn switch(state: &Option<State>) -> Option<&Switch> {
 }
 
 fn snapshot(
+    host: Snapshot,
     page: Page,
     trouble: Option<Trouble>,
     setup: Option<Setup>,
@@ -335,50 +359,33 @@ fn snapshot(
     voice_off: Option<VoiceOff>,
     startup: Startup,
 ) -> Menu {
-    let mut menu = Menu::desktop(page, startup == Startup::On);
+    let preparation = match (trouble, state, setup) {
+        (None, None, Some(Setup::Downloading { .. } | Setup::Checking)) => Some(Activity::Checking),
+        (None, None, Some(Setup::Paused)) => Some(Activity::Paused),
+        (None, None, Some(Setup::WaitingForMemory)) => Some(Activity::WaitingForMemory),
+        _ => None,
+    };
+    let mut menu = crate::activity::menu(host, page, startup == Startup::On, preparation);
     if let Some(trouble) = trouble {
         let (cause, advice) = view::guidance(trouble);
         menu.problem(cause, advice, view::retry(trouble));
         return menu;
     }
-    match state {
-        Some(State::Connected(app, voice, sound)) => {
-            menu.clients.push(Client::new(
-                0,
-                app.as_deref().unwrap_or_default(),
-                Activity::Connected,
-            ));
-            if !sound {
-                for message in SILENT {
-                    menu.details.push(Row::new(Kind::Text, message, ""));
-                }
-            }
-            if let Some(voice) = voice
-                && !voice.fixed
-                && (voice.on || !voice::choosing())
-            {
-                menu.settings.insert(
-                    0,
-                    Row::new(Kind::Check(voice.on), &voice.label(), "").on(Choice::Voice),
-                );
+    if let Some(State::Connected(_, voice, sound)) = state {
+        if !sound {
+            for message in SILENT {
+                menu.details.push(Row::new(Kind::Text, message, ""));
             }
         }
-        Some(State::Preparing) => menu.clients.push(Client::new(0, "", Activity::Checking)),
-        None => match setup {
-            Some(Setup::Downloading { done, total }) => menu.clients.push(Client::new(
+        if let Some(voice) = voice
+            && !voice.fixed
+            && (voice.on || !voice::choosing())
+        {
+            menu.settings.insert(
                 0,
-                "",
-                Activity::Transfer {
-                    done,
-                    total,
-                    paused: false,
-                },
-            )),
-            Some(Setup::Paused) => menu.details.push(Row::item("Resume", Choice::Resume(0))),
-            Some(Setup::Checking) => menu.preparing(Activity::Checking),
-            Some(Setup::WaitingForMemory) => menu.preparing(Activity::WaitingForMemory),
-            _ => {}
-        },
+                Row::new(Kind::Check(voice.on), &voice.label(), "").on(Choice::Voice),
+            );
+        }
     }
     if let Some(why) = voice_off {
         menu.details.push(Row::new(Kind::Text, why.cause(), ""));
@@ -403,6 +410,7 @@ impl App for Desktop {
         };
         let state = game();
         let mut menu = snapshot(
+            activity().snapshot(),
             self.page,
             trouble,
             setup,
@@ -704,6 +712,7 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boubou_runtime::activity::{Listener, Phase, Source};
     #[test]
     fn session_recovery_is_shared_by_the_menu_and_setup_window() {
         let _ui = TEST_UI.lock().unwrap();
@@ -719,7 +728,16 @@ mod tests {
             show(status);
             assert_eq!(problem(), Some(expected));
             let (cause, advice) = view::guidance(expected);
-            let rows = snapshot(Page::Home, problem(), setup(), None, None, Startup::Off).rows();
+            let rows = snapshot(
+                Host::default().snapshot(),
+                Page::Home,
+                problem(),
+                setup(),
+                None,
+                None,
+                Startup::Off,
+            )
+            .rows();
             assert_eq!(rows[2].title, cause);
             assert_eq!(rows[3].title, advice);
             assert_eq!(rows[4].action, Some(Choice::Retry(0)));
@@ -742,11 +760,7 @@ mod tests {
         assert_eq!(problem(), None);
         show(Status::Interrupted);
         show(Status::Connected("Game".into()));
-        RESERVED.store(true, Ordering::Release);
-        // SAFETY: a reserved game declines LEAVE without using the window.
-        assert_eq!(unsafe { procedure(ptr::null_mut(), LEAVE, 0, 0) }, 0);
-        RESERVED.store(false, Ordering::Release);
-
+        assert_eq!(problem(), None);
         for cause in [Trouble::Options, Trouble::VoiceProgram, Trouble::Failed] {
             explain(cause);
             show(Status::Checking);
@@ -757,9 +771,58 @@ mod tests {
     }
 
     #[test]
+    fn setup_waits_for_work_and_new_work_is_refused_once_the_desktop_leaves() {
+        let (activity, closing) = (Host::default(), AtomicBool::new(false));
+        let stays = || -> bool { panic!("the window must not be asked to close") };
+        for (source, answer) in [
+            (Source::Game, 0),
+            (Source::Http, BUSY),
+            (Source::Realtime, BUSY),
+        ] {
+            let _work = activity.admit(source, None).unwrap();
+            assert_eq!(leave(&activity, &closing, stays), answer);
+        }
+        // The window could not be asked to close, so BouBou goes on.
+        assert_eq!(leave(&activity, &closing, || false), BUSY);
+        assert!(activity.admit(Source::Http, None).is_some());
+
+        let close = || {
+            assert!(activity.admit(Source::Http, None).is_none());
+            true
+        };
+        assert_eq!(leave(&activity, &closing, close), LEAVING);
+        assert!(activity.admit(Source::Game, None).is_none());
+        // Setup asks again while the window closes.
+        assert_eq!(leave(&activity, &closing, stays), LEAVING);
+    }
+
+    #[test]
+    fn a_game_trouble_never_hides_the_activity_of_other_apps() {
+        let host = Host::default();
+        let _reader = host
+            .admit(Source::Http, Some("Read & Write".into()))
+            .unwrap();
+        for trouble in [None, Some(Trouble::Failed)] {
+            let menu = snapshot(
+                host.snapshot(),
+                Page::Home,
+                trouble,
+                None,
+                None,
+                None,
+                Startup::Off,
+            );
+            assert_eq!(menu.rows()[2].title, "Read & Write");
+        }
+    }
+
+    #[test]
     fn recovery_and_sound_guidance_follow_the_connected_app() {
         let _ui = TEST_UI.lock().unwrap();
         let game = State::Connected(Some("Game".into()), None, false);
+        let host = Host::default();
+        let operation = host.admit(Source::Game, Some("Game".into())).unwrap();
+        operation.set_connected(true);
         for why in [
             VoiceOff::Denied,
             VoiceOff::Missing,
@@ -770,6 +833,7 @@ mod tests {
         ] {
             let menu = |trouble| {
                 snapshot(
+                    host.snapshot(),
                     Page::Home,
                     trouble,
                     Some(Setup::Checking),
@@ -794,14 +858,29 @@ mod tests {
             assert!(
                 failed
                     .iter()
-                    .all(|row| row.title != why.cause() && row.title != "Game")
+                    .all(|row| row.title != why.cause() && row.title != SILENT[0])
             );
         }
     }
 
     #[test]
     fn the_tray_tracks_setup_and_does_not_offer_unavailable_actions() {
-        let show = |setup| snapshot(Page::Home, None, Some(setup), None, None, Startup::Off).rows();
+        let host = Host::default();
+        host.set_listener(Listener::Listening);
+        let show = |setup| {
+            snapshot(
+                host.snapshot(),
+                Page::Home,
+                None,
+                Some(setup),
+                None,
+                None,
+                Startup::Off,
+            )
+            .rows()
+        };
+        let game = host.admit(Source::Game, None).unwrap();
+        game.set_phase(Phase::Downloading(3, 10));
         let rows = show(Setup::Downloading { done: 3, total: 10 });
         assert_eq!(
             rows[2].kind,
@@ -810,16 +889,22 @@ mod tests {
                 paused: false
             }
         );
-        assert_eq!(rows[2].action, Some(Choice::Pause(0)));
-        assert_eq!(show(Setup::Paused)[2].action, Some(Choice::Resume(0)));
+        assert_eq!(
+            rows[2].action,
+            Some(Choice::Pause(host.snapshot().entries[0].id))
+        );
+        game.set_phase(Phase::Waiting);
         assert_eq!(
             show(Setup::WaitingForMemory)[2].detail,
             "Waiting for memory"
         );
+        game.retire();
+        assert_eq!(show(Setup::Paused)[2].action, Some(Choice::Resume(0)));
         assert_eq!(show(Setup::Standby)[2].kind, Kind::More);
         assert_eq!(show(Setup::Ready)[2].kind, Kind::More);
         for startup in [Startup::Off, Startup::On, Startup::Disabled] {
-            let rows = snapshot(Page::More, None, None, None, None, startup).rows();
+            let rows =
+                snapshot(host.snapshot(), Page::More, None, None, None, None, startup).rows();
             assert_eq!(rows[1].kind, Kind::Check(startup == Startup::On));
             assert!(rows.iter().all(|row| !matches!(
                 row.action,

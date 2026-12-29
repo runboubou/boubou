@@ -6,6 +6,7 @@ mod speech;
 use super::*;
 use boubou_runtime::parse_json;
 use boubou_runtime::{
+    activity::{self, Operation, Source},
     models::catalog::{self, Model, Unsupported},
     workers::pool::Unavailable,
 };
@@ -28,6 +29,17 @@ impl Drop for Working<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// The caller's public display label. It never groups, authorizes or targets work.
+fn app_name(query: &str) -> Option<String> {
+    let mut names = form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| key == "app_name")
+        .map(|(_, value)| value);
+    let name = names.next()?;
+    // Decoding replaces invalid UTF-8, which leaves the caller anonymous.
+    (names.next().is_none() && !name.contains(char::REPLACEMENT_CHARACTER))
+        .then(|| name.into_owned())
 }
 
 /// The model and backend that a form names. An error is the field to correct.
@@ -65,6 +77,7 @@ impl Request<'_, '_> {
         backend: &str,
         body: &str,
     ) -> Result<()> {
+        let _delivery = activity::processing();
         let headers = format!("{}Boubou-Backend: {backend}\r\n", self.cors);
         respond(stream, "200 OK", kind, &headers, Some(body))
     }
@@ -86,9 +99,10 @@ impl Request<'_, '_> {
         query: &str,
         route: Route,
     ) -> Result<()> {
+        let discovery = matches!(route, Route::Capabilities | Route::Models);
         if !matches!(route, Route::Voices | Route::Realtime)
-            && let Some((field, _)) =
-                form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k != "key")
+            && let Some((field, _)) = form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k != "key" && (discovery || k != "app_name"))
         {
             self.bad(
                 &mut client,
@@ -100,7 +114,7 @@ impl Request<'_, '_> {
             }
             return Ok(());
         }
-        match route {
+        let source = match route {
             Route::Capabilities => {
                 return self.send(
                     &mut client,
@@ -112,8 +126,20 @@ impl Request<'_, '_> {
                 return self.send(&mut client, "200 OK", discovery::models(self.desk));
             }
             Route::Voices => return self.voices(&mut client, query),
-            Route::Realtime => return self.realtime(client, query),
-            Route::Transcriptions | Route::Detections | Route::Speech => {}
+            Route::Realtime => Source::Realtime,
+            Route::Transcriptions | Route::Detections | Route::Speech => Source::Http,
+        };
+        // Admit work before accepting its body or upgrade, so maintenance cannot begin under it.
+        let activity = &self.desk.runtime.activity;
+        let Some(operation) = activity.admit(source, app_name(query)) else {
+            Refusal::ShuttingDown.send(&mut client, self.cors, false)?;
+            if source == Source::Http {
+                let _ = finish_refused_upload(self.socket);
+            }
+            return Ok(());
+        };
+        if source == Source::Realtime {
+            return operation.run(|| self.realtime(client, query, &operation));
         }
         let (kind, body) = match upload::collect(
             path,
@@ -126,15 +152,27 @@ impl Request<'_, '_> {
             Ok(body) => body,
             Err(refusal) => {
                 refusal.send(&mut client, self.cors, false)?;
+                drop(operation);
                 let _ = finish_refused_upload(self.socket);
                 return Ok(());
             }
         };
+        operation.run(|| self.standalone(client, path, kind, &body))
+    }
+
+    /// Answers one uploaded request.
+    fn standalone(
+        &self,
+        mut client: impl Stream,
+        path: &str,
+        kind: form::Content<'_>,
+        body: &[u8],
+    ) -> Result<()> {
         let boundary = match kind {
-            form::Content::Json => return self.speech(client, &body),
+            form::Content::Json => return self.speech(client, body),
             form::Content::Multipart(boundary) => boundary,
         };
-        let form = match form::parse(boundary, &body) {
+        let form = match form::parse(boundary, body) {
             Ok(form) => form,
             Err(name) => {
                 return self.bad(
@@ -213,5 +251,17 @@ impl Request<'_, '_> {
             Err(cause) => return self.unsupported(&mut client, cause),
         };
         self.transcription(client, binding, &form)
+    }
+}
+
+#[test]
+fn only_one_readable_label_names_the_caller() {
+    for (query, expected) in [
+        ("app_name=My%20App&key=secret", Some("My App")),
+        ("key=secret", None),
+        ("app_name=One&app_name=One", None),
+        ("app_name=%FF", None),
+    ] {
+        assert_eq!(app_name(query).as_deref(), expected, "{query}");
     }
 }

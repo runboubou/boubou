@@ -291,7 +291,12 @@ fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(Actio
         }
         y += height;
         if let Kind::Transfer { percent, .. } = line.kind {
-            let area = rect(inset, y + px(dpi, 7), inner - px(dpi, 34), px(dpi, 8));
+            let control = if line.action.is_some() {
+                px(dpi, 34)
+            } else {
+                0
+            };
+            let area = rect(inset, y + px(dpi, 7), inner - control, px(dpi, 8));
             let bar = child(
                 hwnd,
                 PROGRESS_CLASSW,
@@ -308,12 +313,14 @@ fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(Actio
                 SendMessageW(bar, PBM_SETBARCOLOR, 0, BLUE as isize);
                 SendMessageW(bar, PBM_SETPOS, usize::from(percent.min(100)), 0);
             }
-            button(rect(
-                end - px(dpi, 24),
-                y - px(dpi, 1),
-                px(dpi, 24),
-                px(dpi, 24),
-            ))?;
+            if line.action.is_some() {
+                button(rect(
+                    end - px(dpi, 24),
+                    y - px(dpi, 1),
+                    px(dpi, 24),
+                    px(dpi, 24),
+                ))?;
+            }
             y += px(dpi, 28);
         }
     }
