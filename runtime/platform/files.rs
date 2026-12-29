@@ -112,6 +112,11 @@ pub fn is_folder(path: &Path) -> io::Result<bool> {
 /// Open a single-link local file for reading and validate the resulting handle.
 #[cfg(windows)]
 pub fn open(path: &Path) -> Result<File> {
+    open_identified(path).map(|(file, _)| file)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_identified(path: &Path) -> Result<(File, u64)> {
     local(path)?;
     let mut options = File::options();
     options.read(true);
@@ -126,12 +131,12 @@ pub fn open(path: &Path) -> Result<File> {
             .share_mode(FILE_SHARE_READ);
     }
     let file = options.open(path)?;
-    validate(&file)?;
-    Ok(file)
+    let id = validate(&file)?;
+    Ok((file, id))
 }
 
 #[cfg(windows)]
-pub(crate) fn validate(file: &File) -> Result<()> {
+pub(crate) fn validate(file: &File) -> Result<u64> {
     let info = file.metadata()?;
     ensure!(
         ordinary(&info) && info.is_file(),
@@ -147,6 +152,6 @@ pub(crate) fn validate(file: &File) -> Result<()> {
         // SAFETY: the handle stays open and data is writable for the call.
         ensure!(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut data) } != 0);
         ensure!(data.nNumberOfLinks == 1, "Linked files are unsupported");
+        Ok((u64::from(data.nFileIndexHigh) << 32) | u64::from(data.nFileIndexLow))
     }
-    Ok(())
 }

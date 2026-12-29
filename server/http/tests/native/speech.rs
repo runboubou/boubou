@@ -156,6 +156,12 @@ fn speech_checks_framing_then_content_type_then_size_before_continue() {
             "body_too_large",
         );
     }
+    let stalled = check("Content-Type: application/json\r\n", "1");
+    let failure = stalled
+        .strip_prefix("HTTP/1.1 100 Continue\r\n\r\n")
+        .unwrap();
+    api_refusal(failure, 408, "upload_timeout");
+    assert!(failure.contains("\r\nx-should-retry: false\r\n"));
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 }
@@ -277,8 +283,18 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
                 let cut = read(failure, true);
                 assert!(cut.starts_with("HTTP/1.1 200 ") && cut.ends_with("2\r\n\x01\x02\r\n"));
             }
-            "no audio" => api_error(&read(failure, true), 500, "inference_failed"),
+            "no audio" => {
+                let reply = read(failure, true);
+                api_error(&reply, 500, "inference_failed");
+                assert!(reply.contains("\r\nx-should-retry: false\r\n"));
+            }
             _ => {
+                let active = runtime.speak(binding, "cooperate", &|| Ok(()))?;
+                let busy = read("clean", false);
+                api_error(&busy, 409, "busy");
+                assert!(busy.contains("\r\nx-should-retry: false\r\n"));
+                drop(active);
+
                 // Queue the entire request and EOF before the gateway reads anything.
                 // Dispatching "no audio" would retire this healthy worker.
                 let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;

@@ -26,6 +26,10 @@ cargo run --locked -p boubou-desktop --example menu -- --dump menu "Audiobook Re
 cargo test --locked -p boubou-desktop --example menu
 ```
 
-[The desktop](../../activity.rs) reads the local Runtime snapshot. It shows activity and preparation for each operation, including unnamed API requests. Desktop sends approval, pause, resume and cancellation to the Runtime with the token for the displayed request. **Not Now** declines that request. Closing the menu leaves the decision pending. Game Link setup and retry remain separate.
+A single new download request opens directly when you launch BouBou or open its menu. **Download** approves the displayed size for that request. Dismissing the menu leaves the question unanswered. **Back** keeps it on its Home row, even the next time you open the menu.
+
+Use **More → Cancel Download…** to cancel one request or transfer. Choose **Retry** beside the affected game to retry that attempt. On Windows, open **More → Game Setup…** for setup details when available.
+
+[The desktop](../../activity.rs) shows each operation in the local Runtime, including unnamed API requests. Approval, pause, resume and cancellation use the token for the displayed request.
 
 Selected file removal, reconnect and automatic updates are [sample actions](main.rs). The desktop never turns a selection into a whole-cache removal.

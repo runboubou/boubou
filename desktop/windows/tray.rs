@@ -9,6 +9,7 @@ use super::{
     view::{self, Action as SetupAction},
     voice, window,
 };
+use crate::activity::Navigation;
 use boubou_desktop::{Action as Choice, Activity, App, DOCS, Kind, Menu, Page, Row};
 use boubou_game_link::{
     reports_folder,
@@ -16,6 +17,7 @@ use boubou_game_link::{
 };
 use boubou_runtime::activity::{Activity as Host, Busy, Snapshot};
 use std::{
+    cell::Cell,
     ffi::OsStr,
     io, mem,
     os::windows::ffi::OsStrExt,
@@ -35,6 +37,7 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext},
+        Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
         Shell::{
             NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_NOSOUND,
             NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION,
@@ -46,10 +49,11 @@ use windows_sys::Win32::{
             AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
             DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
             GetSystemMetrics, GetWindowThreadProcessId, HICON, IDI_APPLICATION, IsDialogMessageW,
-            IsWindow, LoadIconW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, MessageBoxW,
-            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
-            SW_SHOWNORMAL, SetForegroundWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-            WM_DESTROY, WM_ENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
+            IsWindow, IsWindowVisible, KillTimer, LoadIconW, MB_ICONWARNING, MB_OK,
+            MB_SETFOREGROUND, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+            RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
+            TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
+            WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -60,6 +64,7 @@ const ICON_ID: u32 = 1;
 const ICON_EVENT: u32 = WM_APP + 1;
 /// A second launch asks the owner to show itself.
 const REVEAL: u32 = WM_APP + 2;
+const DISCOVERY: usize = 1;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -80,6 +85,7 @@ pub(super) static VOICE_OFF: Mutex<Option<VoiceOff>> = Mutex::new(None);
 pub(super) static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Preparation progress for the models requested by the game.
 pub(super) static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
+static RETRIES: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
 
 /// The work of the one Runtime, which must end before Setup may replace BouBou.
 pub(super) static ACTIVITY: OnceLock<Host> = OnceLock::new();
@@ -105,6 +111,10 @@ pub(super) fn send(action: Action) {
 
 pub(super) fn show(status: Status) {
     let setup = match status {
+        Status::Retries(retries) => {
+            *RETRIES.lock().unwrap_or_else(PoisonError::into_inner) = retries;
+            return;
+        }
         Status::DiskSpace(_) => return explain(Trouble::DiskSpace),
         Status::Interrupted => return explain(Trouble::Interrupted),
         Status::ModelFailed => return explain(Trouble::Model),
@@ -136,13 +146,24 @@ pub(super) static APPROVALS: OnceLock<Arc<Approvals>> = OnceLock::new();
 pub(super) enum From {
     /// The icon, which gets keyboard focus back.
     Icon,
-    /// A second launch, which hands focus back to the window the person was using.
+    /// A deliberate launch hands focus back to the window the person was using.
     Launch,
+    /// Explicit navigation from setup must show the named retry rows.
+    Setup,
 }
 
 /// From now on the menu says why games get no answer. Nothing opens by itself.
 pub(super) fn explain(trouble: Trouble) {
     *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = Some(trouble);
+}
+
+fn last_input() -> Option<u32> {
+    let mut input = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: the structure is initialized with its size and writable.
+    (unsafe { GetLastInputInfo(&mut input) } != 0).then_some(input.dwTime)
 }
 
 /// Shows the icon and runs the message loop until Quit or the end of the session. A `check` quits
@@ -155,6 +176,8 @@ pub(super) fn run(check: bool, background: bool, first: bool) -> io::Result<()> 
         // Without this Windows reports 96 DPI sizes and stretches a 16-pixel icon at any scale.
         // Before any window exists; if it fails, the icon is only blurrier.
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        let foreground = GetForegroundWindow();
+        let input = last_input();
         // Windows asks for this on the thread that calls ShellExecuteW.
         let apartment = COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE;
         CoInitializeEx(ptr::null(), apartment as u32);
@@ -191,25 +214,46 @@ pub(super) fn run(check: bool, background: bool, first: bool) -> io::Result<()> 
         if window.is_null() {
             return Err(io::Error::last_os_error());
         }
+        // Game Link and the listener are already discovering callers. Keep
+        // serving clicks during this one cold-launch grace period.
+        if !background && !check && SetTimer(window, DISCOVERY, 200, None) == 0 {
+            PostMessageW(window, REVEAL, 0, 0);
+        }
         // Without a taskbar yet, the icon appears when Explorer announces one.
         add_icon(window);
         if check {
             PostMessageW(window, WM_CLOSE, 0, 0);
         }
-        if first && !background {
-            notify(window, NIM_MODIFY, |data| {
-                data.uFlags = NIF_INFO;
-                data.dwInfoFlags = NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-                let message = wide("BouBou is running.");
-                data.szInfo[..message.len()].copy_from_slice(&message);
-            });
-        }
-        window::start(background);
+        window::start();
         let mut message: MSG = mem::zeroed();
         loop {
             match GetMessageW(&mut message, ptr::null_mut(), 0, 0) {
                 0 => return Ok(()),
                 -1 => return Err(io::Error::last_os_error()),
+                _ if message.hwnd == window
+                    && message.message == WM_TIMER
+                    && message.wParam == DISCOVERY =>
+                {
+                    if KillTimer(window, DISCOVERY) == 0 {
+                        continue;
+                    }
+                    // Start can disappear after launching the process. A newer
+                    // interaction with another window takes precedence.
+                    if GetForegroundWindow() == foreground
+                        || (IsWindowVisible(foreground) == 0
+                            && input.is_some()
+                            && input == last_input())
+                    {
+                        show_menu(window, anchor(window), From::Launch);
+                    } else if first {
+                        notify(window, NIM_MODIFY, |data| {
+                            data.uFlags = NIF_INFO;
+                            data.dwInfoFlags = NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+                            let message = wide("BouBou is running.");
+                            data.szInfo[..message.len()].copy_from_slice(&message);
+                        });
+                    }
+                }
                 // It moves the focus in the setup window, and dispatches the message itself.
                 _ if IsDialogMessageW(window::handle(), &message) != 0 => {}
                 _ => {
@@ -266,11 +310,13 @@ unsafe extern "system" fn procedure(
                 }
                 0
             }
-            // An unfinished setup shows its window, and everything else its menu.
             REVEAL => {
-                if !unfinished() || !window::show() {
-                    show_menu(window, anchor(window), From::Launch);
-                }
+                let from = if wparam == 0 {
+                    From::Launch
+                } else {
+                    From::Setup
+                };
+                show_menu(window, anchor(window), from);
                 0
             }
             LEAVE => {
@@ -328,14 +374,17 @@ unsafe fn show_menu(window: HWND, at: POINT, from: From) {
         return;
     }
     // SAFETY: called on the window's thread, as `show_menu` is.
-    unsafe { track_menu(window, at, from) };
+    unsafe {
+        KillTimer(window, DISCOVERY);
+        track_menu(window, at, from);
+    }
     MENU_OPEN.store(false, Ordering::Relaxed);
 }
 
 /// The popup samples the same facts as the setup window. Keep the identity of
 /// the switch that was offered when the menu opened, even if a game is replaced.
 struct Desktop {
-    page: Page,
+    navigation: Navigation,
     chosen: Option<Choice>,
     voice: Option<Switch>,
 }
@@ -367,12 +416,20 @@ fn snapshot(
         _ => None,
     };
     let mut menu = crate::activity::menu(host, page, startup == Startup::On, preparation);
+    if trouble.is_some() || setup.is_some_and(|step| !matches!(step, Setup::Standby | Setup::Ready))
+    {
+        menu.settings
+            .insert(0, Row::item("Game Setup…", Choice::Setup));
+    }
     if let Some(trouble) = trouble {
         let cause = match trouble {
             Trouble::Model => "Setup failed",
             Trouble::DiskSpace => "Not enough disk space",
             Trouble::Interrupted => "Conversation stopped",
-            Trouble::Failed => "Game Link stopped",
+            Trouble::Failed => {
+                menu.details.push(Row::retry("Game Link stopped", 0));
+                return menu;
+            }
             Trouble::Options | Trouble::VoiceProgram => {
                 let (cause, advice) = view::guidance(trouble);
                 for text in [cause, advice] {
@@ -381,11 +438,12 @@ fn snapshot(
                 return menu;
             }
         };
-        menu.details.push(Row::retry(cause, 0));
+        menu.details.push(Row::new(Kind::Text, cause, ""));
         return menu;
     }
     if state.is_none() && setup == Some(Setup::MissingFiles) {
-        menu.details.push(Row::retry("Game files needed", 0));
+        menu.details
+            .push(Row::new(Kind::Text, "Game files needed", ""));
     }
     if let Some(State::Connected(_, voice, sound)) = state {
         if !sound {
@@ -416,11 +474,11 @@ fn snapshot(
 }
 
 impl App for Desktop {
-    fn rows(&self) -> Vec<Row> {
+    fn rows(&mut self) -> Vec<Row> {
         let trouble = *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
         let setup = *SETUP.lock().unwrap_or_else(PoisonError::into_inner);
         let voice_off = *VOICE_OFF.lock().unwrap_or_else(PoisonError::into_inner);
-        let startup = if self.page == Page::More {
+        let startup = if self.navigation.page == Page::More {
             startup::state(&Keys::user()).unwrap_or(Startup::Off)
         } else {
             Startup::Off
@@ -428,7 +486,7 @@ impl App for Desktop {
         let state = game();
         let mut menu = snapshot(
             activity().snapshot(),
-            self.page,
+            self.navigation.page,
             trouble,
             setup,
             state.as_ref(),
@@ -439,21 +497,29 @@ impl App for Desktop {
             menu.settings
                 .retain(|row| row.action != Some(Choice::Voice));
         }
-        menu.rows()
+        let retries = RETRIES.lock().unwrap_or_else(PoisonError::into_inner);
+        self.navigation.rows(
+            menu,
+            if trouble == Some(Trouble::Failed) {
+                &[]
+            } else {
+                &retries
+            },
+        )
     }
 
     fn activate(&mut self, action: Choice) {
         let Some(action) = crate::activity::current(&self.rows(), action) else {
             return;
         };
-        if crate::activity::control(activity(), &mut self.page, action) {
+        if self.navigation.activate(activity(), action) {
             return;
         }
         match action {
-            Choice::Show(page) => self.page = page,
             Choice::PauseGame => act(SetupAction::Pause),
             Choice::ResumeGame => act(SetupAction::Resume),
-            Choice::Retry(_) => act(SetupAction::TryAgain),
+            Choice::Retry(0) => act(SetupAction::TryAgain),
+            Choice::Retry(id) => send(Action::Retry(id)),
             Choice::Login => {
                 let keys = Keys::user();
                 match startup::state(&keys) {
@@ -469,7 +535,7 @@ impl App for Desktop {
     }
 
     fn back(&mut self) -> bool {
-        mem::replace(&mut self.page, Page::Home) != Page::Home
+        self.navigation.back()
     }
 
     fn closed(&self) -> bool {
@@ -478,8 +544,17 @@ impl App for Desktop {
 }
 
 unsafe fn track_menu(window: HWND, at: POINT, from: From) {
+    thread_local! {
+        static NAVIGATION: Cell<Navigation> = Cell::default();
+    }
+    let mut navigation = NAVIGATION.take();
+    if matches!(from, From::Setup) {
+        navigation.page = Page::Home;
+    } else {
+        navigation.open(&activity().snapshot());
+    }
     let mut menu = Desktop {
-        page: Page::Home,
+        navigation,
         chosen: None,
         voice: switch(&game()).cloned(),
     };
@@ -490,12 +565,18 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         if boubou_desktop::windows::show(&mut menu, at).is_err() {
             warn("BouBou could not show its menu.".into());
         }
+        NAVIGATION.set(menu.navigation);
         if IsWindow(window) == 0 {
             return;
         }
         match menu.chosen {
             Some(Choice::Quit) => {
                 PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+            Some(Choice::Setup) => {
+                if !window::show() {
+                    warn("BouBou could not open Game Setup.".into());
+                }
             }
             Some(Choice::Login) => {
                 open_settings(window, "ms-settings:startupapps");
@@ -530,8 +611,24 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
 /// What the person chose in the menu or in the setup window.
 pub(super) fn act(action: SetupAction) {
     if action == SetupAction::TryAgain {
-        *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        send(Action::Start);
+        let mut trouble = TROUBLE.lock().unwrap_or_else(PoisonError::into_inner);
+        if *trouble == Some(Trouble::Failed) {
+            RETRIES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            *trouble = None;
+        }
+        return;
+    }
+    if action == SetupAction::OpenMenu {
+        // SAFETY: the owner handles this message after the button returns.
+        unsafe {
+            let window = FindWindowW(wide(CLASS).as_ptr(), ptr::null());
+            if !window.is_null() {
+                PostMessageW(window, REVEAL, 1, 0);
+            }
+        }
         return;
     }
     let pause = action.pauses(*SETUP.lock().unwrap_or_else(PoisonError::into_inner));
@@ -545,10 +642,10 @@ pub(super) unsafe fn give_focus_back(window: HWND, from: From, previous: HWND) {
     // SAFETY: a window that is gone only makes the calls fail.
     unsafe {
         match from {
-            From::Launch if !previous.is_null() && previous != window => {
+            From::Launch | From::Setup if !previous.is_null() && previous != window => {
                 SetForegroundWindow(previous);
             }
-            From::Icon | From::Launch => notify(window, NIM_SETFOCUS, |_| {}),
+            From::Icon | From::Launch | From::Setup => notify(window, NIM_SETFOCUS, |_| {}),
         }
     }
 }
@@ -764,11 +861,10 @@ mod tests {
                     _ => unreachable!(),
                 }
             );
-            assert_eq!(rows[2].detail, "Retry");
-            assert_eq!(rows[2].action, Some(Choice::Retry(0)));
+            assert_eq!(rows[2].action, None);
             let page = view::Page::new(problem(), setup(), None);
             assert_eq!(page.detail, format!("{cause}\n{advice}"));
-            assert_eq!(page.action, Some((SetupAction::TryAgain, "Try again")));
+            assert_eq!(page.action, Some((SetupAction::OpenMenu, "Open menu")));
 
             // A newly selected session can recover even without a click.
             show(Status::Checking);
@@ -780,9 +876,27 @@ mod tests {
             show(Status::Ready);
             assert_eq!(setup(), Some(Setup::Ready));
         }
+        let mut desktop = Desktop {
+            navigation: Navigation::default(),
+            chosen: None,
+            voice: None,
+        };
         show(Status::DiskSpace(None));
+        show(Status::Retries(vec![(9, "Radio".into())]));
+        assert!(desktop.rows().contains(&Row::retry("Radio", 9)));
+        act(SetupAction::TryAgain);
+        assert_eq!(problem(), Some(Trouble::DiskSpace));
+        show(Status::Connected("Another Game".into()));
+        let retry = Choice::Retry(9);
+        assert_eq!(
+            crate::activity::current(&desktop.rows(), retry),
+            Some(retry)
+        );
+        explain(Trouble::Failed);
+        assert_eq!(crate::activity::current(&desktop.rows(), retry), None);
         act(SetupAction::TryAgain);
         assert_eq!(problem(), None);
+        assert_eq!(crate::activity::current(&desktop.rows(), retry), None);
         show(Status::Interrupted);
         show(Status::Connected("Game".into()));
         assert_eq!(problem(), None);
@@ -919,7 +1033,7 @@ mod tests {
         game.set_phase(Phase::Waiting);
         assert_eq!(show(Setup::WaitingForMemory)[2].detail, "Waiting");
         game.retire();
-        assert_eq!(show(Setup::MissingFiles)[2].action, Some(Choice::Retry(0)));
+        assert_eq!(show(Setup::MissingFiles)[2].action, None);
         assert_eq!(show(Setup::Paused)[2].action, Some(Choice::ResumeGame));
         assert_eq!(show(Setup::Standby)[2].kind, Kind::More);
         assert_eq!(show(Setup::Ready)[2].kind, Kind::More);
@@ -938,10 +1052,11 @@ mod tests {
     fn a_voice_switch_never_moves_to_another_app_in_an_open_menu() {
         let _ui = TEST_UI.lock().unwrap();
         let mut menu = Desktop {
-            page: Page::More,
+            navigation: Navigation::default(),
             chosen: None,
             voice: None,
         };
+        menu.navigation.page = Page::More;
         let connect = |id: &str, on, fixed| {
             let switch = Switch {
                 app_id: id.into(),
@@ -960,7 +1075,7 @@ mod tests {
             );
             connect("com.example.another", on, false);
             menu.activate(Choice::Voice);
-            assert_eq!(menu.page, Page::More);
+            assert_eq!(menu.navigation.page, Page::More);
             assert!(!menu.closed());
             menu.voice = connect("com.example.reader", on, true);
             assert!(

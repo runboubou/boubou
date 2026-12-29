@@ -15,9 +15,9 @@ fn head(link: &str, fields: &str) -> String {
     )
 }
 
-fn message(link: &str, body: &str) -> String {
+fn message(link: &str, body: &str, headers: &str) -> String {
     let fields = format!(
-        "Content-Type: application/json\r\nContent-Length: {}\r\n",
+        "{headers}Content-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
     head(link, &fields) + body
@@ -47,18 +47,28 @@ fn eventually(ready: impl Fn() -> bool) {
     }
 }
 
-/// A preparation of missing files that has begun to stream its wait for approval.
-fn waiting(link: &str) -> BufReader<TcpStream> {
+fn stream(link: &str, body: Value, headers: &str) -> BufReader<TcpStream> {
     let mut client = TcpStream::connect(address(link)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let body = json!({"operation": "transcription", "model": RECOGNIZER}).to_string();
-    client.write_all(message(link, &body).as_bytes()).unwrap();
+    client
+        .write_all(message(link, &body.to_string(), headers).as_bytes())
+        .unwrap();
     let mut reply = BufReader::new(client);
     let mut status = String::new();
     reply.read_line(&mut status).unwrap();
     assert!(status.starts_with("HTTP/1.1 200 "));
+    reply
+}
+
+/// A plain stream reports both a resource wait and pending approval as waiting.
+fn waiting(link: &str) -> BufReader<TcpStream> {
+    let mut reply = stream(
+        link,
+        json!({"operation": "transcription", "model": RECOGNIZER}),
+        "",
+    );
     assert_eq!(
         records(&mut reply).find(|record| record["state"] != "verifying"),
         Some(json!({"state": "waiting"}))
@@ -78,9 +88,24 @@ fn only_the_desktop_offers_preparation() {
     api_refusal(&request(link, &head(link, fields)), 404, "not_found");
     drop(door);
 
-    let door = desktop(&cache);
+    let options = Options {
+        apis: Some(Apis {
+            transcription: true,
+            ..Apis::default()
+        }),
+        ..Options::loopback(0)
+    };
+    let door = Door::open(&options, &cache, Arc::new(Runtime::desktop(&cache))).unwrap();
     let link = &door.links.here;
-    assert_eq!(capabilities(link)["prepare"], PREPARE);
+    let offered = capabilities(link);
+    assert_eq!(offered["prepare"], PREPARE);
+    assert!(offered["speech"].is_null());
+    let speech = json!({"operation": "speech", "model": POCKET});
+    api_refusal(
+        &request(link, &message(link, &speech.to_string(), "")),
+        400,
+        "invalid_request",
+    );
     let anonymous = head(link, fields).replace(key(link), "wrong");
     api_refusal(&request(link, &anonymous), 401, "invalid_api_key");
     drop(door);
@@ -150,12 +175,12 @@ fn preparation_refuses_content_and_choices_inference_would_refuse() {
             "unsupported_model",
         ),
     ] {
-        let reply = request(link, &message(link, &body.to_string()));
+        let reply = request(link, &message(link, &body.to_string(), ""));
         refused(&reply, param, code);
     }
     let repeated = r#"{"operation":"speech","operation":"speech"}"#;
     refused(
-        &request(link, &message(link, repeated)),
+        &request(link, &message(link, repeated, "")),
         "operation",
         invalid,
     );
@@ -168,19 +193,40 @@ fn preparation_refuses_content_and_choices_inference_would_refuse() {
 }
 
 #[test]
-fn an_embedded_choice_is_prepared_without_approval() {
+fn only_an_explicit_acceptable_range_enables_approval_events() {
     let cache = cache();
     let door = desktop(&cache);
     let link = &door.links.here;
     let body = json!({"operation": "detection", "model": DETECTOR}).to_string();
-    let reply = request(link, &message(link, &body));
-    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
-    assert!(reply.contains("\r\nContent-Type: application/x-ndjson\r\n"));
-    assert!(reply.ends_with("\r\n0\r\n\r\n"), "{reply}");
-    assert_eq!(
-        records(reply.as_bytes()).last(),
-        Some(json!({"state": "prepared"}))
-    );
+    for (headers, suffix) in [
+        ("", ""),
+        ("Accept: */*, application/x-ndjson\r\n", ""),
+        ("Accept: application/x-ndjson;approval=1;q=0, */*\r\n", ""),
+        ("Accept: application/x-ndjson;q=0.000;approval=1\r\n", ""),
+        (
+            "Accept: text/plain;note=\"a,application/x-ndjson;approval=1,b\"\r\n",
+            "",
+        ),
+        ("Accept: application/x-ndjson;approval=1\r\n", ";approval=1"),
+        (
+            "Accept: text/plain\r\naCCept: */*, Application/X-NDJSON; Approval=\"1\"; q=0.01\r\n",
+            ";approval=1",
+        ),
+    ] {
+        let reply = request(link, &message(link, &body, headers));
+        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        assert!(
+            reply.contains(&format!(
+                "\r\nContent-Type: application/x-ndjson{suffix}\r\n"
+            )),
+            "{headers} → {reply}"
+        );
+        assert!(reply.ends_with("\r\n0\r\n\r\n"), "{reply}");
+        assert_eq!(
+            records(reply.as_bytes()).last(),
+            Some(json!({"state": "prepared"}))
+        );
+    }
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 }
@@ -199,7 +245,13 @@ fn a_local_refusal_and_a_shutdown_each_end_the_stream_with_a_reason() {
     let activity = door.desk.upgrade().unwrap().runtime.activity.clone();
 
     let mut client = records(waiting(link));
-    let control = || activity.snapshot().entries.first()?.control;
+    let control = || {
+        activity
+            .snapshot()
+            .entries
+            .iter()
+            .find_map(|entry| entry.control)
+    };
     eventually(|| control().is_some());
     let entry = activity.snapshot().entries.remove(0);
     assert_eq!(entry.source, Source::Preparation);
@@ -224,6 +276,30 @@ fn a_local_refusal_and_a_shutdown_each_end_the_stream_with_a_reason() {
         Some(json!({"state": "cancelled", "code": "cancelled"}))
     );
     assert!(!activity.control(token, Command::Approve));
+
+    // A second request can distinguish the local decision from a held writer lock.
+    let mut client = records(stream(
+        link,
+        json!({"operation": "realtime", "stt": RECOGNIZER}),
+        "Accept: application/x-ndjson;approval=1\r\n",
+    ));
+    let consent = json!({"state": "awaiting_approval"});
+    assert!(client.by_ref().take(5).any(|event| event == consent));
+    let lock = fs::File::create(cache.join("qwen/install.lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(activity.control(control().unwrap().token, Command::Approve));
+    // Approval itself can briefly set waiting. Observe a repeat under the lock.
+    let mut waits = client
+        .by_ref()
+        .take(5)
+        .filter(|event| event["state"] == "waiting");
+    assert!(waits.nth(1).is_some());
+    assert!(activity.control(control().unwrap().token, Command::Cancel));
+    assert_eq!(
+        client.last(),
+        Some(json!({"state": "cancelled", "code": "cancelled"}))
+    );
+    drop(lock);
 
     let client = records(waiting(link));
     drop(door);
@@ -259,7 +335,9 @@ fn waiting_preparations_leave_connections_free_and_end_with_their_clients() {
     let clients: Vec<_> = (0..MAX_PREPARATIONS).map(|_| waiting(link)).collect();
     drop(refused);
     let fields = "Content-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n";
-    api_refusal(&request(link, &head(link, fields)), 409, "busy");
+    let busy = request(link, &head(link, fields));
+    api_refusal(&busy, 409, "busy");
+    assert!(!busy.contains("x-should-retry: false"));
     assert_eq!(capabilities(link)["prepare"], PREPARE);
     drop(clients);
     let desk = door.desk.upgrade().unwrap();

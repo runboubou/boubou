@@ -5,6 +5,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -85,9 +86,21 @@ struct Work {
     processing: usize,
     retired: bool,
     cancelled: bool,
+    controls_until: Option<Instant>,
 }
 
 impl Work {
+    /// A stopped publisher cannot authorize new work. Keep the shown token so
+    /// that a pending cancellation still reaches this operation.
+    fn expire_controls(&mut self, now: Instant) {
+        if self.controls_until.is_some_and(|end| now >= end)
+            && let Some(control) = &mut self.entry.control
+            && matches!(control.action, Command::Approve | Command::Resume)
+        {
+            control.action = Command::Cancel;
+        }
+    }
+
     fn offer(&mut self, phase: Phase, action: Command) {
         self.entry.phase = phase;
         self.entry.control = Some(Control {
@@ -133,6 +146,7 @@ impl Activity {
             processing: 0,
             retired: false,
             cancelled: false,
+            controls_until: None,
         }));
         host.operations.push(Arc::downgrade(&work));
         Some(Operation(work))
@@ -143,6 +157,7 @@ impl Activity {
         let host = self.0.lock().unwrap();
         for op in host.operations.iter().filter_map(Weak::upgrade) {
             let mut work = op.lock().unwrap();
+            work.expire_controls(Instant::now());
             let Some(control) = work.entry.control else {
                 continue;
             };
@@ -173,10 +188,11 @@ impl Activity {
             .iter()
             .filter_map(Weak::upgrade)
             .filter_map(|op| {
-                let work = op.lock().unwrap();
+                let mut work = op.lock().unwrap();
                 if work.retired {
                     return None;
                 }
+                work.expire_controls(Instant::now());
                 let mut entry = work.entry.clone();
                 entry.active |= work.processing != 0;
                 Some(entry)
@@ -234,6 +250,29 @@ pub fn current() -> Option<Operation> {
 }
 
 impl Operation {
+    /// Renew a publisher's control lease. Even a gap between two menu snapshots
+    /// must invalidate the original button.
+    pub fn controls_until(&self, deadline: Instant) {
+        let mut work = self.0.lock().unwrap();
+        let now = Instant::now();
+        work.expire_controls(now);
+        work.controls_until = Some(deadline);
+        if now < deadline
+            && work
+                .entry
+                .control
+                .is_some_and(|c| c.action == Command::Cancel)
+        {
+            let phase = work.entry.phase;
+            let action = match phase {
+                Phase::Consent(_) => Command::Approve,
+                Phase::Paused => Command::Resume,
+                _ => return,
+            };
+            work.offer(phase, action);
+        }
+    }
+
     /// Carry the adapter's claim across synchronous Runtime calls. A thread
     /// doing work for the caller binds its own clone at the thread boundary.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -270,7 +309,8 @@ impl Operation {
     }
 
     pub fn cancelled(&self) -> bool {
-        self.0.lock().unwrap().cancelled
+        let work = self.0.lock().unwrap();
+        work.cancelled || work.retired
     }
 
     pub fn retire(&self) {

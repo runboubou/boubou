@@ -104,6 +104,8 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
         } else {
             "HTTP/1.1 404 "
         }));
+        let unprefixed = ask("POST /audio/detections");
+        assert_eq!(unprefixed.contains("Start API paths with /v1"), detection);
         let upgrade = UPGRADE.replace("localhost", address(link));
         let reply = request(
             link,

@@ -8,7 +8,35 @@ and the client together to use Game Link v3.
 In Project Zomboid, the client uses mod storage and BouBou finds every mod.
 For another app, create `~/.boubou/apps/<id>` and set `game` to the same ID.
 Use up to 64 lowercase ASCII letters and digits in groups separated by `.`,
-`_` or `-`. One app is active at a time. Others report `busy`.
+`_` or `-`. One game owns a live session, including during pause.
+File preparation is separate. A mod waiting for a download cannot take
+the session away from another game.
+
+## Prepare before play
+
+After the player enables a feature, send `"prepare_only":true` in `config`.
+Include only `game`, the selected `stt`, `llm` and `tts`, their backends,
+the built-in `voice` and any `context_budget` and `max_output_tokens`. Echo the host challenge and
+keep publishing the real pause state, even while unfocused. Send no input,
+keys or records. See the [Lua example](lua/README.md#prepare-files-before-play).
+
+| `state.status` | What the app should do |
+| --- | --- |
+| `setup` | Complete the handshake. |
+| `awaiting_approval` | Keep the instruction to open BouBou and choose Download visible. |
+| `waiting`, `busy`, `waiting_for_memory` | Wait for files, another caller or memory. |
+| `downloading`, `verifying`, `paused` | Show byte progress from `downloaded` and `total`, verification or a pause in BouBou. |
+| `files_ready` | The files are verified. No session has started. |
+| `loading`, `ready` | Wait for `state.ready` before submitting work. |
+| `missing_files`, `failed` | Offer a deliberate retry. Check any `code` and `field` first. |
+
+Keep the same load through approval and transfer. Back leaves the request
+pending. More can cancel it. File preparation can finish while paused.
+Only after `files_ready`, when play is running and interaction is possible,
+open a fresh normal session with current settings. It can start before
+the first key press. A game that can already play can skip file-only setup.
+An older v3 host may reject the new configuration. Explain how to check
+the settings or update BouBou and stop.
 
 ## Configure a session
 
@@ -23,15 +51,8 @@ last sample plays before key verification. Gaps within one item count as
 playback. New audio waits for release during capture.
 
 Wait for `state.ready`. `state.session` then confirms the requested models
-and effective parameters without echoing prompts or tools. Until then,
-`state.status` reports `setup`, `loading`, `busy`, `waiting_for_memory`,
-`missing_files`, `paused` or `failed`. A refused configuration has a `code`
-and `field`. To change the selection, open a new session.
-
-Missing files need approval in BouBou, which can also pause or cancel the
-download. Keep publishing while `loading`. After a refusal the session stays at
-`missing_files` until the player retries in BouBou or the app opens a new
-session.
+and effective parameters without echoing prompts or tools. To change the
+selection, open a new session. Download approval never grants microphone access.
 
 `state.voice` reports input availability. During a hold, `state.mic` gives
 its `request` and `status`. Check `state.playback` separately. A provisional
@@ -85,12 +106,13 @@ line of ASCII JSON ending in a newline. Start it with `v`, `load`, `pub` and
 
 1. **Bind.** Use a fresh `load` of up to 64 letters, digits, `-` or `_`. Copy
    `host` from the answer with the same `load`, omit `config` from then on and
-   wait for `state.ready`. If the host changes or `state.status` is `reset`,
-   open again with a new `load`. The outcome of unfinished requests is unknown.
-   Check the game state and never resend them.
+   wait for `state.ready` or `files_ready`. On host change or `reset`, use
+   a fresh load. Wait for an explicit retry after a cancelled or failed
+   preparation or a lost setup outcome. Never replay unfinished work.
 2. **Publish.** Rewrite the file in place with a higher `pub` at least once a
-   second. After two seconds without an update the talk key is revoked. After
-   five the session ends. On Windows, replacing the file can interrupt a hold.
+   second. After two seconds without a fresh frame the talk key and old
+   approval, resume and retry actions expire. After five the session ends.
+   On Windows, replacing the file can interrupt a hold.
 3. **Exchange records.** Number them from 1 in `seq` and repeat each unchanged
    until the peer's `through` reaches it. Set your `through` to the last
    record received without a gap. This confirms receipt only. Results name
@@ -106,6 +128,10 @@ line of ASCII JSON ending in a newline. Start it with `v`, `load`, `pub` and
    the last frame up (`up`) and first frame down (`at`) in Unix milliseconds.
    A transcript can arrive after a newer input. Return a press as `source`
    only while its sequence matches `state.source` and the grant still holds.
+6. **Leave.** On exit, disable, death or a save change, publish once more
+   with the same `load` and `host`, a higher `pub`, `"records":[]` and
+   `"state":{"paused":true,"leave":true}`. This withdraws outstanding work
+   immediately. Stop publishing. Omit `leave` in all other frames.
 
 The app file can hold 4 MiB and the host file 128 KiB. A result too large
 for the host file fails with `result_too_large` and no calls. See the

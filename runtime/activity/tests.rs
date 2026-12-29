@@ -1,6 +1,72 @@
 use super::*;
 
 #[test]
+fn a_gap_expires_start_controls_but_never_prevents_stopping() {
+    use std::time::Duration;
+    let host = Activity::default();
+    let game = host.admit(Source::Game, None).unwrap();
+    let current = || host.snapshot().entries[0].control.unwrap();
+    let renew = || game.controls_until(Instant::now() + Duration::from_secs(2));
+    assert!(game.commit(None, Transition::Consent(24)).unwrap());
+    let old = current();
+    game.controls_until(Instant::now());
+    renew();
+    assert!(!host.control(old.token, Command::Approve));
+    assert!(host.control(current().token, Command::Approve));
+    let pause = current();
+    game.controls_until(Instant::now());
+    assert!(host.control(pause.token, Command::Pause));
+    assert_eq!(current().action, Command::Cancel);
+    renew();
+    let resume = current();
+    assert_eq!(resume.action, Command::Resume);
+    game.controls_until(Instant::now());
+    assert!(!host.control(resume.token, Command::Resume));
+    assert!(host.control(current().token, Command::Cancel));
+}
+
+#[test]
+fn a_shown_stop_survives_lost_authority_before_and_after_a_refresh() {
+    for action in [Command::Approve, Command::Pause, Command::Resume] {
+        for refreshed in [false, true] {
+            let host = Activity::default();
+            let game = host.admit(Source::Game, None).unwrap();
+            let current = || host.snapshot().entries[0].control.unwrap();
+            assert!(game.commit(None, Transition::Consent(24)).unwrap());
+            while current().action != action {
+                assert!(host.control(current().token, current().action));
+            }
+            let shown = current();
+            game.controls_until(Instant::now());
+            if refreshed {
+                assert_eq!(current().token, shown.token);
+            }
+            if action != Command::Pause {
+                assert!(!host.control(shown.token, action));
+            }
+            assert!(host.control(shown.token, Command::Cancel));
+            assert!(game.cancelled());
+        }
+    }
+}
+
+#[test]
+fn a_stop_during_a_publication_check_wins_over_its_result() {
+    for found in [false, true] {
+        let host = Activity::default();
+        let game = host.admit(Source::Game, None).unwrap();
+        assert!(game.commit(None, Transition::Consent(24)).unwrap());
+        let shown = host.snapshot().entries[0].control.unwrap();
+        game.controls_until(Instant::now());
+        let result = game.ready(&|| Ok(()), false, || {
+            assert!(host.control(shown.token, Command::Cancel));
+            found
+        });
+        assert!(result.unwrap_err().is::<crate::Cancelled>());
+    }
+}
+
+#[test]
 fn buttons_expire_when_the_operation_prompt_or_host_changes() {
     for name in [None, Some("Reader".to_string())] {
         let host = Activity::default();

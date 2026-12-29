@@ -22,7 +22,7 @@ impl Drop for Lua {
 }
 
 impl Lua {
-    fn open(mode: &str) -> (Self, Player) {
+    fn bind(mode: &str) -> Self {
         let folder = Folder::new();
         let mut child = std::process::Command::new("lua5.1")
             .arg("lua/tests/host.lua")
@@ -62,6 +62,11 @@ impl Lua {
         assert_eq!(echoed["host"], host);
         assert!(echoed.get("config").is_none());
         lua.game.wait().unwrap();
+        lua
+    }
+
+    fn open(mode: &str) -> (Self, Player) {
+        let mut lua = Self::bind(mode);
         let mut player = Player::new(lua.game.selection().unwrap());
         lua.game.activate(|_| true);
         lua.host(&mut player);
@@ -72,7 +77,7 @@ impl Lua {
             assert!(lua.tick(120)["state"]["grant"].is_string());
             lua.host(&mut player);
             assert_eq!(lua.tick(160)["state"]["armed"], true);
-            assert!(lua.game.binding.as_mut().unwrap().voice.arm_at(sample));
+            assert!(lua.game.binding.as_mut().unwrap().voice.arm_at(lua.sample));
         }
         (lua, player)
     }
@@ -103,6 +108,31 @@ impl Lua {
         assert!(bytes.is_ascii() && bytes.len() <= APP_BYTES && bytes.ends_with(b"\n"));
         serde_json::from_slice(&bytes).unwrap()
     }
+}
+
+#[test]
+#[ignore = "requires Lua 5.1"]
+fn file_setup_never_becomes_play_and_leave_ends_a_binding() {
+    let mut lua = Lua::bind("prepare");
+    assert!(!lua.game.eligible());
+    lua.command("pause");
+    for (ms, phase, status) in [
+        (350, Waiting::Consent, "awaiting_approval"),
+        (800, Waiting::FilesReady, "files_ready"),
+    ] {
+        lua.game.waiting = phase;
+        lua.game.wait().unwrap();
+        read(&lua.game);
+        let state = &lua.tick(ms)["state"];
+        assert_eq!(state["status"], status);
+        assert_eq!(state["ready"], false);
+    }
+    lua.command("resume");
+    lua.game.wait().unwrap();
+    assert!(!lua.game.eligible());
+    lua.command("leave");
+    lua.game.wait().unwrap();
+    assert!(lua.game.binding.is_none());
 }
 
 #[test]

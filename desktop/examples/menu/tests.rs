@@ -70,7 +70,20 @@ fn removal_requires_an_explicit_selection_and_confirmation() {
 #[test]
 fn consent_quit_and_settings_have_distinct_actions() {
     let mut app = Preview::new("consent").unwrap();
-    click(&mut app, "Not Now");
+    assert_eq!(
+        app.rows(),
+        [
+            Row::new(Kind::Header, "AI files for Audiobook Reader · 4.3 GB", ""),
+            Row::item("Download", Action::Download(3)),
+            Row::separator(),
+            Row::item("Back", Action::Show(Page::Home)),
+        ]
+    );
+    click(&mut app, "Back");
+    assert_eq!(app.rows()[2].detail, "Download 4.3 GB…");
+    click(&mut app, "More");
+    click(&mut app, "Cancel Download…");
+    click(&mut app, "Cancel Download");
     assert!(app.menu.clients.is_empty());
     let mut app = Preview::new("consent").unwrap();
     assert!(app.back());
@@ -144,7 +157,7 @@ fn confirmations_follow_the_operation_even_if_names_repeat_or_rows_change() {
     assert_eq!(app.rows()[2].detail, "150 / 600 MB");
 
     let mut consent = Preview::new("consent").unwrap();
-    let download = consent.rows().last().unwrap().action.unwrap();
+    let download = consent.rows()[1].action.unwrap();
     consent.menu.clients.clear();
     assert_eq!(consent.rows(), consent.menu.rows_on(Page::Home));
     consent.activate(download);
@@ -175,6 +188,11 @@ fn back_cancels_selection_and_quit_respects_local_activity() {
 
 #[test]
 fn recovery_stays_with_the_affected_app() {
+    let mut failed = Preview::new("failed").unwrap();
+    assert_eq!(failed.rows()[2].title, "Setup failed");
+    assert_eq!(failed.rows()[3], Row::retry("Project Zomboid", 1));
+    click(&mut failed, "Project Zomboid");
+    assert_eq!(failed.rows(), Preview::new("idle").unwrap().rows());
     let waiting = Preview::new("memory").unwrap().rows();
     assert_eq!(waiting[2].detail, "Waiting");
     assert!(waiting[2].action.is_none());

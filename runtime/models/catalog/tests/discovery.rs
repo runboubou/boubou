@@ -60,9 +60,30 @@ fn offline_voice_admission_can_reuse_only_the_other_default_cache() -> Result<()
             .is::<crate::InferenceError>()
     );
     assert!(!runtime.installed(model));
-    assert!(host.can_reuse(model));
+    let desktop = Runtime::desktop(desktop.parent().unwrap());
+    assert!(!desktop.installed(model));
+    assert!(desktop.can_reuse(model));
     assert!(cli.can_reuse(model));
-    assert!(!Inventory::new(&dir).can_reuse(model));
+    let custom = Runtime::desktop(&dir);
+    assert!(!custom.can_reuse(model));
+    assert!(matches!(
+        custom
+            .prepare(model, &|| Ok(()))
+            .unwrap_err()
+            .downcast_ref(),
+        Some(crate::InferenceError::MissingFiles)
+    ));
+    let lock = crate::models::cache::preparation_lock(&host.root)?;
+    assert!(matches!(
+        desktop
+            .prepare(model, &|| Ok(()))
+            .unwrap_err()
+            .downcast_ref(),
+        Some(crate::Unavailable::Busy)
+    ));
+    drop(lock);
+    desktop.prepare(model, &|| Ok(()))?;
+    assert!(desktop.installed(model));
     let files = cli.open(
         model,
         Access::Reuse,

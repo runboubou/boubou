@@ -107,10 +107,11 @@ pub fn guidance(trouble: Trouble) -> (&'static str, &'static str) {
     }
 }
 
-pub fn retry(trouble: Trouble) -> Option<&'static str> {
+pub fn retry(trouble: Trouble) -> Option<(Action, &'static str)> {
     match trouble {
         Trouble::Options | Trouble::VoiceProgram => None,
-        _ => Some("Try again"),
+        Trouble::Failed => Some((Action::TryAgain, "Try again")),
+        _ => Some((Action::OpenMenu, "Open menu")),
     }
 }
 
@@ -128,7 +129,7 @@ pub fn line(setup: Setup) -> Option<String> {
 /// What the person can do about it, in the menu and in the window.
 pub fn action(setup: Setup) -> Option<(Action, &'static str)> {
     match setup {
-        Setup::MissingFiles => Some((Action::TryAgain, "Retry game download")),
+        Setup::MissingFiles => Some((Action::OpenMenu, "Open menu")),
         Setup::Paused => Some((Action::Resume, "Resume")),
         Setup::WaitingForMemory => Some((Action::Pause, "Pause")),
         _ => None,
@@ -161,6 +162,7 @@ pub enum Action {
     Pause,
     Resume,
     TryAgain,
+    OpenMenu,
 }
 
 impl Action {
@@ -202,7 +204,7 @@ impl Page {
             page.heading = ATTENTION;
             let (cause, advice) = guidance(trouble);
             page.detail = format!("{cause}\n{advice}");
-            page.action = retry(trouble).map(|retry| (Action::TryAgain, retry));
+            page.action = retry(trouble);
             return page;
         }
         let unfinished = setup.filter(|&setup| setup != Setup::Ready);

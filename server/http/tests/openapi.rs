@@ -2,7 +2,7 @@
 //! refusal, error code or discovery field changes without it.
 
 use super::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const SPEC: &str = include_str!("../openapi.json");
 fn spec() -> Value {
@@ -111,7 +111,9 @@ fn refusals() -> [Refusal; 18] {
 /// The status and `error.code` a refusal sends.
 fn sent(refusal: Refusal) -> (u16, String) {
     let mut reply = Vec::new();
-    refusal.send(&mut reply, "", false).unwrap();
+    refusal
+        .send(&mut reply, "", &httparse::Request::new(&mut []))
+        .unwrap();
     let reply = String::from_utf8(reply).unwrap();
     let status = reply[9..12].parse().unwrap();
     let (_, body) = reply.split_once("\r\n\r\n").unwrap();
@@ -138,6 +140,10 @@ fn documented(spec: &Value) -> Vec<(String, String, u16, String)> {
             };
             for (status, response) in responses {
                 let response = resolve(spec, response);
+                if method == "post" && path.starts_with("/audio/") && !status.starts_with('2') {
+                    let retry = resolve(spec, &response["headers"]["x-should-retry"]);
+                    assert_eq!(retry["schema"]["const"], "false", "{path} {status}");
+                }
                 let schema = &response["content"]["application/json"]["schema"];
                 let codes = &schema["properties"]["error"]["properties"]["code"]["enum"];
                 for code in codes.as_array().into_iter().flatten() {
@@ -188,11 +194,16 @@ fn the_description_lists_each_route_with_the_method_the_gateway_takes() {
         conforms(&spec, methods, &allow.into());
         let options = ask("OPTIONS");
         assert!(options.contains(&format!("\r\nAccess-Control-Allow-Methods: {allow}\r\n")));
-        let headers = preflight["headers"]["Access-Control-Allow-Headers"]["schema"]["const"]
-            .as_str()
-            .unwrap();
-        assert!(!headers.contains("Boubou-Voice-Key"));
-        assert!(options.contains(&format!("\r\nAccess-Control-Allow-Headers: {headers}\r\n")));
+        for name in [
+            "Access-Control-Allow-Headers",
+            "Access-Control-Expose-Headers",
+        ] {
+            let value = preflight["headers"][name]["schema"]["const"]
+                .as_str()
+                .unwrap();
+            assert!(!value.contains("Boubou-Voice-Key"));
+            assert!(options.contains(&format!("\r\n{name}: {value}\r\n")));
+        }
         let mut operations: Vec<_> = item
             .as_object()
             .unwrap()
@@ -266,11 +277,34 @@ fn every_refusal_and_error_code_is_described_and_none_is_invented() {
     assert_eq!(codes, sent_codes);
 }
 
-fn conforms(spec: &Value, schema: &Value, value: &Value) {
+fn validator(spec: &Value, schema: &Value) -> jsonschema::Validator {
     let mut schema = schema.clone();
     schema["components"] = spec["components"].clone();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    validator.validate(value).unwrap();
+    jsonschema::validator_for(&schema).unwrap()
+}
+
+fn conforms(spec: &Value, schema: &Value, value: &Value) {
+    validator(spec, schema).validate(value).unwrap();
+}
+
+#[test]
+fn only_the_negotiated_schema_allows_an_approval_wait() {
+    let spec = spec();
+    let content = &spec["paths"]["/models/prepare"]["post"]["responses"]["200"]["content"];
+    for (media, approval) in [
+        ("application/x-ndjson", false),
+        ("application/x-ndjson;approval=1", true),
+    ] {
+        let events = validator(&spec, &content[media]["schema"]);
+        assert_eq!(
+            events.is_valid(&json!({"state":"awaiting_approval"})),
+            approval
+        );
+        assert!(events.is_valid(&json!({"state":"waiting"})));
+        assert!(events.is_valid(&json!({"state":"failed", "code":"shutting_down"})));
+        assert!(!events.is_valid(&json!({"state":"failed"})));
+        assert!(!events.is_valid(&json!({"state":"awaiting_approval", "code":"cancelled"})));
+    }
 }
 
 #[test]

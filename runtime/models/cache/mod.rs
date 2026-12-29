@@ -17,9 +17,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        LazyLock,
+        LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 pub fn desktop_root() -> Result<PathBuf> {
@@ -92,6 +93,20 @@ pub(crate) struct Inventory {
     pub(crate) root: PathBuf,
     /// Wake unanswered prompts after another consumer publishes local files.
     pub(crate) published: AtomicU64,
+    // Bounded by the catalog and the two eligible cache roots.
+    rejected: Mutex<HashMap<PathBuf, Stamp>>,
+}
+
+/// A replacement can preserve both timestamps. This hint only suppresses
+/// repeated checks of a rejected copy. Only a digest establishes validity.
+#[derive(PartialEq)]
+struct Stamp {
+    digest: &'static str,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: (Option<u64>, Option<SystemTime>),
 }
 
 impl Inventory {
@@ -99,6 +114,7 @@ impl Inventory {
         Self {
             root: cache.join("qwen"),
             published: AtomicU64::new(0),
+            rejected: Mutex::default(),
         }
     }
 
@@ -108,7 +124,7 @@ impl Inventory {
         &'a self,
         root: &'a Path,
         asset: &'a Asset,
-    ) -> impl Iterator<Item = PathBuf> + 'a {
+    ) -> impl Iterator<Item = (PathBuf, fs::Metadata)> + 'a {
         static PATHS: LazyLock<HashMap<&str, BTreeSet<&str>>> = LazyLock::new(|| {
             let mut paths = HashMap::new();
             for file in Model::catalogued().flat_map(Model::assets) {
@@ -133,7 +149,7 @@ impl Inventory {
                 if root != self.root || relative != asset.path {
                     download::open(&path).ok()?;
                 }
-                Some(path)
+                Some((path, meta))
             })
     }
 
@@ -188,31 +204,72 @@ impl Inventory {
         }
     }
 
+    // A queued game may probe after each heartbeat. Never hash an unchanged
+    // corrupt file in a loop, and never hold the guard during file I/O.
+    fn candidates<'a>(
+        &'a self,
+        root: &'a Path,
+        asset: &'a Asset,
+    ) -> impl Iterator<Item = (PathBuf, Stamp)> + 'a {
+        self.copies(root, asset).filter_map(move |(path, meta)| {
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            let stamp = Stamp {
+                digest: asset.sha256,
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+                #[cfg(windows)]
+                identity: (
+                    crate::platform::files::open_identified(&path)
+                        .ok()
+                        .map(|(_, id)| id),
+                    meta.created().ok(),
+                ),
+            };
+            let known_bad = self.rejected.lock().unwrap().get(&path) == Some(&stamp);
+            (!known_bad).then_some((path, stamp))
+        })
+    }
+
     /// The other default cache can supply missing pins at launch.
     pub(crate) fn can_reuse(&self, model: Model) -> bool {
         let (_, peer) = self.peer();
         model.assets().into_iter().all(|asset| {
-            self.copies(&self.root, asset).next().is_some()
+            self.candidates(&self.root, asset).next().is_some()
                 || peer
                     .as_ref()
-                    .is_some_and(|root| self.copies(root, asset).next().is_some())
+                    .is_some_and(|root| self.candidates(root, asset).next().is_some())
         })
     }
 
-    /// Fast hint only. Verify again before treating another caller's file as usable.
-    pub(crate) fn may_reuse(&self, models: &[Model], missing: &Missing) -> bool {
+    /// Verify a changed candidate off the menu thread before retiring an offer.
+    pub(crate) fn published_copy(
+        &self,
+        models: &[Model],
+        missing: &Missing,
+        check: &dyn Fn() -> Result<()>,
+    ) -> bool {
+        let (_, peer) = self.peer();
         models.iter().flat_map(|m| m.assets()).any(|asset| {
-            missing.limit(asset.sha256) != 0 && self.copies(&self.root, asset).next().is_some()
+            if missing.limit(asset.sha256) == 0 {
+                return false;
+            }
+            let Ok(spec) = pin(asset) else { return false };
+            std::iter::once(&self.root).chain(peer.iter()).any(|root| {
+                self.reusable(root, asset, &spec, check)
+                    .is_ok_and(|file| file.is_some())
+            })
         })
     }
 
-    /// Estimates what `prepare_files` would download, after verifying local copies.
-    /// Also checks that the drive has room for downloads and copies from the other host.
+    /// None means all pins verified in place. A zero-byte estimate still needs
+    /// the writer to publish a complete partial or copy a verified peer file.
     pub(crate) fn missing(
         &self,
         models: &[Model],
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Missing> {
+    ) -> Result<Option<Missing>> {
         self.missing_assets(models.iter().flat_map(|model| model.assets()), check)
     }
 
@@ -220,11 +277,11 @@ impl Inventory {
         &self,
         assets: impl Iterator<Item = &'static Asset>,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Missing> {
+    ) -> Result<Option<Missing>> {
         let root = &self.root;
         let (_, peer) = self.peer();
         let mut seen = BTreeSet::new();
-        let mut missing = Missing::default();
+        let mut missing: Option<Missing> = None;
         let mut room = 0;
         for asset in assets {
             check()?;
@@ -247,6 +304,7 @@ impl Inventory {
                     check()
                 })?;
                 if download::verified(&partial, &spec, check)?.is_some() {
+                    missing.get_or_insert_default();
                     continue;
                 }
             }
@@ -255,6 +313,7 @@ impl Inventory {
             if self.reusable(root, asset, &spec, check)?.is_some() {
                 continue;
             }
+            let needed = missing.get_or_insert_default();
             room += asset.size - kept;
             let shared = match &peer {
                 Some(peer) => self.reusable(peer, asset, &spec, check)?,
@@ -263,7 +322,7 @@ impl Inventory {
             if shared.is_none() {
                 // A full partial that failed verification starts over.
                 let resumable = if kept < asset.size { kept } else { 0 };
-                missing.0.insert(asset.sha256, asset.size - resumable);
+                needed.0.insert(asset.sha256, asset.size - resumable);
             }
         }
         if room > 0 {
@@ -309,10 +368,11 @@ impl Inventory {
         spec: &Download<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<fs::File>> {
-        for path in self.copies(root, asset) {
+        for (path, stamp) in self.candidates(root, asset) {
             if let Some(file) = download::verified(&path, spec, check)? {
                 return Ok(Some(file));
             }
+            self.rejected.lock().unwrap().insert(path, stamp);
         }
         Ok(None)
     }

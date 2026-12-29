@@ -55,7 +55,7 @@ impl Request<'_, '_> {
             Err(error) => return self.unselected(&mut client, error),
         };
         let Some(_working) = self.begin() else {
-            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+            return Refusal::ShuttingDown.send(&mut client, self.cors, self.parsed);
         };
         if selection.check_capacity().is_err() {
             return self.stopped(&mut client, Unavailable::Capacity.into());

@@ -8,7 +8,11 @@ pub mod windows;
 /// The native controls call back on the UI thread. An action always belongs to
 /// the rows that were drawn, even if the host has since sent a different set.
 pub trait App {
-    fn rows(&self) -> Vec<Row>;
+    fn rows(&mut self) -> Vec<Row>;
+    #[cfg(target_os = "macos")]
+    fn open(&mut self) {
+        while self.back() {}
+    }
     #[cfg(target_os = "macos")]
     fn more(&self) -> Vec<Row>;
     fn activate(&mut self, action: Action);
@@ -46,7 +50,10 @@ pub enum Page {
     Storage,
     ConfirmRemoval,
     Cancel(Id),
-    Consent(Id),
+    Consent {
+        token: Id,
+        operation: Id,
+    },
     Quit,
     Notice(&'static str),
 }
@@ -71,6 +78,7 @@ pub enum Action {
     Reports,
     Licenses,
     Voice,
+    Setup,
     Quit,
 }
 
@@ -173,7 +181,13 @@ impl Client {
 
     fn cancellable(&self) -> bool {
         self.operation.is_some()
-            && matches!(self.activity, Activity::Transfer { .. } | Activity::Paused)
+            && matches!(
+                self.activity,
+                Activity::Permission(_)
+                    | Activity::Transfer { .. }
+                    | Activity::Paused
+                    | Activity::Waiting
+            )
     }
 
     fn row(&self) -> Row {
@@ -187,8 +201,16 @@ impl Client {
             Checking => Row::new(Kind::Text, name, "Preparing…"),
             Waiting => Row::new(Kind::Text, name, ""),
             WaitingForMemory => Row::new(Kind::Text, name, "Waiting"),
-            Permission(bytes) => Row::new(Kind::Item, name, &format!("Download {}…", size(bytes)))
-                .on(Action::Show(Page::Consent(id))),
+            Permission(bytes) => {
+                let row = Row::new(Kind::Item, name, &format!("Download {}…", size(bytes)));
+                let Some(operation) = self.operation else {
+                    return row;
+                };
+                row.on(Action::Show(Page::Consent {
+                    token: id,
+                    operation,
+                }))
+            }
             Transfer {
                 done,
                 total,
@@ -451,22 +473,22 @@ impl Menu {
                     Row::new(Destructive, "Remove", "").on(Action::Remove),
                 ]
             }
-            Consent(id) => {
-                let Some(client) = self.client(id) else {
+            Consent {
+                token: id,
+                operation,
+            } => {
+                let Some(client) = self.client(id).filter(|c| c.operation == Some(operation))
+                else {
                     return self.rows_on(Home);
                 };
                 let Activity::Permission(bytes) = client.activity else {
                     return self.rows_on(Home);
                 };
                 vec![
-                    header(&format!("Download {}?", size(bytes))),
-                    Row::new(
-                        Text,
-                        &format!("{} needs AI files on this {device}.", client.name),
-                        "",
-                    ),
-                    Row::item("Not Now", Action::Cancel(id)),
+                    header(&format!("AI files for {} · {}", client.name, size(bytes))),
                     Row::item("Download", Action::Download(id)),
+                    Row::separator(),
+                    back(),
                 ]
             }
             Cancel(id) => {
@@ -511,8 +533,7 @@ impl Menu {
             .sum()
     }
 
-    /// Only offer actions the current desktop can perform. Its Game Link channel
-    /// controls a single preparation and cannot cancel or remove a consumer.
+    /// Only offer actions the current desktop can perform.
     pub fn desktop(page: Page, login: bool) -> Self {
         Self {
             page,

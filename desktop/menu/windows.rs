@@ -44,7 +44,6 @@ const SS_RIGHT: u32 = 0x2;
 const SS_ETCHEDHORZ: u32 = 0x10;
 const SS_NOPREFIX: u32 = 0x80;
 const SS_EDITCONTROL: u32 = 0x2000;
-const SS_ENDELLIPSIS: u32 = 0x4000;
 
 #[derive(Clone, Copy)]
 enum Dot {
@@ -120,6 +119,7 @@ struct Columns {
     right: i32,
     title: i32,
     height: i32,
+    right_height: i32,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -166,7 +166,8 @@ fn measure(dc: HDC, font: HFONT, text: &str, width: i32) -> (i32, i32) {
 
 fn columns(dc: HDC, fonts: [HFONT; 2], line: &Row, dpi: u32) -> Columns {
     let inner = px(dpi, WIDTH - 2 * INSET);
-    let right = match measure(dc, fonts[0], &line.right(), inner).0 {
+    let detail = line.right();
+    let right = match measure(dc, fonts[0], &detail, inner).0 {
         0 => 0,
         width => (width + px(dpi, 2)).min(inner / 2),
     };
@@ -177,6 +178,8 @@ fn columns(dc: HDC, fonts: [HFONT; 2], line: &Row, dpi: u32) -> Columns {
         right,
         title,
         height: measure(dc, font, &line.caption(), title).1,
+        // Cancellation labels can differ only at the end of a long name.
+        right_height: measure(dc, fonts[0], &detail, right).1,
     }
 }
 
@@ -217,7 +220,6 @@ fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(Actio
     let (lines, fonts) = (state.lines.borrow(), state.fonts.get());
     let (inset, inner) = (px(dpi, INSET), px(dpi, WIDTH - 2 * INSET));
     let end = inset + inner;
-    let text_height = measure(dc, fonts[0], "X", inner).1;
     let (mut y, mut dots, mut buttons) = (px(dpi, 6), Vec::new(), Vec::new());
     for (index, line) in lines.iter().enumerate() {
         if matches!(line.kind, Kind::Separator) {
@@ -235,7 +237,7 @@ fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(Actio
             continue;
         }
         let cols = columns(dc, fonts, line, dpi);
-        let height = px(dpi, 32).max(cols.height + px(dpi, 12));
+        let height = px(dpi, 32).max(cols.height.max(cols.right_height) + px(dpi, 12));
         let mut button = |area: RECT| -> io::Result<()> {
             let state = if line.action.is_some() {
                 WS_TABSTOP
@@ -282,14 +284,14 @@ fn layout(hwnd: HWND, state: &State, dc: HDC, dpi: u32) -> io::Result<Vec<(Actio
             font,
         )?;
         if cols.right > 0 {
-            let top = y + (height - text_height) / 2;
-            let area = rect(end - cols.right, top, cols.right, text_height);
+            let top = y + (height - cols.right_height) / 2;
+            let area = rect(end - cols.right, top, cols.right, cols.right_height);
             let id = if matches!(line.dot(), Some(Dot::Green)) {
                 READY_ID
             } else {
                 DETAIL_ID
             };
-            let style = SS_NOPREFIX | SS_RIGHT | SS_ENDELLIPSIS;
+            let style = SS_NOPREFIX | SS_RIGHT | SS_EDITCONTROL;
             child(hwnd, WC_STATICW, &line.detail, style, id, area, fonts[0])?;
         }
         if let Some(dot) = line.dot() {
@@ -438,7 +440,10 @@ fn rebuild(hwnd: HWND, state: &State, lines: Vec<Row>, keep: bool) -> io::Result
 
         // Only navigation chooses a new default. A vanished operation must
         // not hand the next Enter to another app.
-        let target = if keep { kept } else { kept.or(buttons.first()) };
+        let default = buttons
+            .first()
+            .filter(|(action, _)| !matches!(action, Action::Download(_)));
+        let target = if keep { kept } else { kept.or(default) };
         let target = target.map_or(null_mut(), |(_, window)| *window);
         state.focus.set(target);
         if GetActiveWindow() == hwnd {
@@ -552,9 +557,13 @@ fn draw_button(state: &State, item: &DRAWITEMSTRUCT) {
                 cols.height,
             );
             DrawTextW(dc, title.as_ptr(), -1, &mut text, WRAP);
-            let mut text = rect(area.right - inset - cols.right, 0, cols.right, area.bottom);
-            let format = DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX;
-            DrawTextW(dc, right.as_ptr(), -1, &mut text, format);
+            let mut text = rect(
+                area.right - inset - cols.right,
+                (area.bottom - cols.right_height) / 2,
+                cols.right,
+                cols.right_height,
+            );
+            DrawTextW(dc, right.as_ptr(), -1, &mut text, WRAP | DT_RIGHT);
         }
         if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
             SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
@@ -630,7 +639,7 @@ fn tick(hwnd: HWND, state: &State) {
     if state.pending.get().is_some() || unsafe { !GetCapture().is_null() } {
         return;
     }
-    let lines = state.app.borrow().rows();
+    let lines = state.app.borrow_mut().rows();
     if lines != *state.lines.borrow() {
         show_rows(hwnd, state, Some(lines), true);
     }
@@ -640,7 +649,7 @@ fn tick(hwnd: HWND, state: &State) {
 fn back(hwnd: HWND, state: &State) -> bool {
     let moved = state.app.borrow_mut().back();
     if moved {
-        let lines = state.app.borrow().rows();
+        let lines = state.app.borrow_mut().rows();
         show_rows(hwnd, state, Some(lines), false);
     }
     moved
@@ -844,6 +853,20 @@ fn navigate(hwnd: HWND, state: &State, key: &MSG) -> bool {
     true
 }
 
+// A rebuilt button has a different HWND. Windows can deliver the second
+// half of a double-click as a fresh press on the next page (e.g. Download).
+fn repeated_click(last: &mut Option<MSG>, msg: &MSG) -> bool {
+    if !matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+        return false;
+    }
+    // SAFETY: the double-click settings have no preconditions.
+    last.replace(*msg).is_some_and(|old| unsafe {
+        msg.time.wrapping_sub(old.time) <= GetDoubleClickTime()
+            && old.pt.x.abs_diff(msg.pt.x) <= GetSystemMetrics(SM_CXDOUBLECLK) as u32 / 2
+            && old.pt.y.abs_diff(msg.pt.y) <= GetSystemMetrics(SM_CYDOUBLECLK) as u32 / 2
+    })
+}
+
 /// Also serves the thread's other windows until the popup is destroyed. WM_QUIT ends it and is
 /// posted again for the caller's loop.
 fn message_loop(hwnd: HWND, state: &State) -> io::Result<()> {
@@ -851,6 +874,7 @@ fn message_loop(hwnd: HWND, state: &State) -> io::Result<()> {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         let mut pointer = POINT { x: 0, y: 0 };
+        let mut last_click = None;
         GetCursorPos(&mut pointer);
         while IsWindow(hwnd) != 0 {
             match GetMessageW(&mut msg, null_mut(), 0, 0) {
@@ -862,6 +886,9 @@ fn message_loop(hwnd: HWND, state: &State) -> io::Result<()> {
                 _ => {}
             }
             let ours = IsChild(hwnd, msg.hwnd) != 0;
+            if ours && repeated_click(&mut last_click, &msg) {
+                continue;
+            }
             let key = (ours || msg.hwnd == hwnd) && msg.message == WM_KEYDOWN;
             if key && navigate(hwnd, state, &msg) {
                 continue;
@@ -1040,7 +1067,7 @@ fn with_popup(
         };
         check(!hwnd.is_null())?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const state) as isize);
-        let lines = state.app.borrow().rows();
+        let lines = state.app.borrow_mut().rows();
         let result = rebuild(hwnd, &state, lines, false)
             .and_then(|()| check(SetTimer(hwnd, 1, TICK, None) != 0))
             .and_then(|()| show(hwnd, &state));
@@ -1056,7 +1083,7 @@ mod tests {
     struct Test(Menu);
 
     impl App for Test {
-        fn rows(&self) -> Vec<Row> {
+        fn rows(&mut self) -> Vec<Row> {
             self.0.rows()
         }
 
@@ -1093,11 +1120,56 @@ mod tests {
             clients: vec![
                 Client::new(1, "Game", Activity::Connected),
                 Client::new(2, "Voice", Activity::Active),
+                Client::new(3, "Reader", Activity::Permission(40)),
             ],
+            page: Page::Consent {
+                token: 3,
+                operation: 3,
+            },
             ..Menu::default()
         });
         with_popup(&mut app, primary(), true, |window, state| {
+            // Neither a plain Enter on opening nor a held key may approve.
+            let enter = |l_param| MSG {
+                wParam: VK_RETURN.into(),
+                lParam: l_param,
+                ..MSG::default()
+            };
+            assert!(state.focus.get().is_null());
+            assert!(navigate(window, state, &enter(0)));
+            assert_eq!(state.pending.get(), None);
+            let download = Action::Download(3);
+            state.focus.set(button(window, state, download));
+            assert!(navigate(window, state, &enter(1 << 30)));
+            assert_eq!(state.pending.get(), None);
+            assert!(navigate(window, state, &enter(0)));
+            assert_eq!(state.pending.take(), Some(download));
+            assert!(back(window, state));
             assert_eq!(state.dots.borrow().len(), 3);
+
+            // Double-clicking a request must not approve the newly shown Download.
+            let show = Action::Show(Page::Consent {
+                token: 3,
+                operation: 3,
+            });
+            let mut last = None;
+            let mut click = MSG {
+                hwnd: button(window, state, show),
+                message: WM_LBUTTONDOWN,
+                ..MSG::default()
+            };
+            assert!(!repeated_click(&mut last, &click));
+            state.pending.set(Some(show));
+            refresh(window, state);
+            click.hwnd = button(window, state, download);
+            click.time += 1;
+            assert!(repeated_click(&mut last, &click));
+            click.pt.y += 40;
+            assert!(!repeated_click(&mut last, &click));
+            // SAFETY: GetDoubleClickTime has no preconditions.
+            click.time += unsafe { GetDoubleClickTime() } + 1;
+            assert!(!repeated_click(&mut last, &click));
+            assert!(back(window, state));
             assert!(!button(window, state, Action::Show(Page::More)).is_null());
             state.pending.set(Some(Action::Show(Page::More)));
             refresh(window, state);

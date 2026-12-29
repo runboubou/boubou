@@ -626,6 +626,201 @@ local function recovery()
     assert(reason == "disconnected" and b:app().load ~= load)
 end
 
+local function setup()
+    local b = mailbox()
+    local shared = {
+        game = "projectzomboid", stt = "speech", llm = "test", tts = "voice", voice = "alba",
+        llm_backend = "cpu", context_budget = { total_tokens = 1000 }, max_output_tokens = 200,
+        instructions = "private", stop_note = "private", temperature = 1, interrupt_response = false
+    }
+    local config = setmetatable({ prepare_only = true }, { __index = shared })
+    local link
+    local function open()
+        link = BouBou.open(config)
+        b.step = link.tick
+        function link.onLost() error("setup has no pending work") end
+    end
+    open()
+    b.paused, b.key, b.down = true, { key = 20 }, true
+
+    -- BouBou may not be installed yet. Keep offering the first connection.
+    b:tick()
+    local load = b:app().load
+    for _ = 1, 6 do b:tick(1000) end
+    assert(b:app().load ~= load and b:app().config)
+    local sent = b:start({ ready = false, status = "awaiting_approval" })
+    assert(json.encode(sent.context_budget) == '{"total_tokens":1000}' and sent.prepare_only == true)
+    assert(sent.max_output_tokens == 200)
+    local count = 0
+    for k in pairs(sent) do
+        assert(sent[k] == config[k] or k == "context_budget")
+        count = count + 1
+    end
+    assert(count == 9 and not b.outgoing:find("private", 1, true))
+    for _ = 1, 10 do
+        local before = b:app().pub
+        b.now = b.now + 880
+        b:send({ ready = false, status = "awaiting_approval" })
+        assert(b:app().pub > before and b:app().load == b.load)
+    end
+    b.paused = false
+    b:tick()
+    local state = b:app().state
+    assert(not state.paused and not state.input and not state.key and state.leave == nil)
+    b:send({ ready = true, status = "ready", position = "p1" })
+    assert(not link.state.ready and not link.reply({ user_text = "early" }))
+    assert(link.state.status == "awaiting_approval")
+
+    local function ended(status, code)
+        local writes = b.writes
+        for _ = 1, 20 do b:tick(1000) end
+        assert(b.writes == writes and link.state.status == status and link.state.code == code)
+        assert(not link.state.ready)
+    end
+    b.host = "new"
+    b:send({ ready = false, status = "setup" })
+    ended("lost", "host_changed")
+    open()
+    b:start({ ready = false, status = "downloading", downloaded = 1, total = 2 })
+    b:send({ ready = false, status = "reset" })
+    ended("lost", "host_changed")
+    open()
+    b:start({ ready = false, status = "verifying" })
+    b:tick(5000)
+    ended("lost", "disconnected")
+    for _, status in ipairs({ "files_ready", "failed", "missing_files" }) do
+        open()
+        b:start({ ready = false, status = status })
+        b:tick(1000)
+        assert(b:app().load == b.load and not b:app().state.paused)
+        b:tick(5000)
+        ended(status)
+    end
+
+    -- Ordinary play must not ask again either. The terminal may never arrive.
+    config = { game = "projectzomboid", llm = "test" }
+    for _, status in ipairs({ "awaiting_approval", "downloading", "loading", "failed", "missing_files" }) do
+        for _, how in ipairs({ "disconnected", "reset", "host" }) do
+            open()
+            b:start({ ready = false, status = status })
+            if how == "disconnected" then b:tick(5000)
+            else
+                if how == "host" then b.host = b.host .. "x" end
+                b:send({ ready = false, status = how == "reset" and "reset" or "setup" })
+            end
+            if status == "failed" or status == "missing_files" then ended(status)
+            else ended("lost", how == "disconnected" and how or "host_changed") end
+        end
+    end
+
+    -- An established link reconnects by itself. Losing that new setup does not.
+    open()
+    b:start()
+    local reason
+    function link.onLost(code) reason = code end
+    b:send({ ready = false, status = "reset" })
+    assert(reason == "host_changed" and b:app().load ~= b.load and b:app().config)
+    b:start({ ready = false, status = "loading" })
+    b:tick(5000)
+    ended("lost", "disconnected")
+end
+
+local function leaving()
+    local b, link = session(true)
+    b:arm()
+    b.down = true
+    local press = assert(b:tick(17))
+    local typed = assert(link.reply({ user_text = "unknown" }))
+    local before, writes = b:app(), b.writes
+    link.leave()
+    local last = b:app()
+    assert(b.writes == writes + 1 and last.load == before.load and last.host == before.host)
+    assert(last.pub == before.pub + 1 and last.cut == 0 and last.through == before.through)
+    assert(json.encode(last.records) == "[]" and last.state.paused and last.state.leave)
+    assert(not last.state.key and not last.state.input and not last.state.grant and not last.config)
+    assert(not link.current(press) and not link.current(typed) and not link.cancel(typed))
+    link.leave()
+    link.stop()
+    assert(not link.say("late") and not link.record({ user_text = "late" }))
+    function link.onDone() error("callback after leave") end
+    function link.onLost() error("callback after leave") end
+    b:send(b.ready, { { seq = 1, request = 2, type = "done", status = "completed", admitted = true } }, 2)
+    b:tick(6000)
+    assert(b.writes == writes + 1 and link.state.status == "left")
+
+    -- Leaving inside a callback ends its batch and the rest of that tick.
+    b, link = session(true)
+    b:arm()
+    local first = assert(link.record({ user_text = "one" }))
+    local seen = 0
+    function link.onRecorded()
+        seen = seen + 1
+        link.leave()
+    end
+    function link.onPlayback() error("callback after leave") end
+    b.remember = link.onPlayback
+    b.down = true
+    b:send(b.ready, {
+        { seq = 1, request = first.id, type = "recorded" }, { seq = 2, request = first.id, type = "playback" }
+    }, 1)
+    assert(seen == 1 and b:app().state.leave)
+
+    -- A thrown callback can leave a batch for the next tick, before its read.
+    b, link = session()
+    assert(link.say("one") and link.say("two"))
+    function link.onDone() error("app failed") end
+    function link.onPlayback() link.leave() end
+    local events = { { seq = 1, request = 1, type = "done" }, { seq = 2, request = 2, type = "playback" } }
+    assert(not pcall(b.send, b, b.ready, events, 2))
+    function link.onDone() error("callback after leave") end
+    b:send(b.ready, { { seq = 3, request = 2, type = "done" } })
+    assert(link.state.status == "left")
+
+    -- An unanswered client has no host to tell.
+    b = mailbox()
+    link = BouBou.open({ game = "projectzomboid", llm = "test" })
+    link.leave()
+    assert(b.writes == 0)
+    link = BouBou.open({ game = "projectzomboid", llm = "test" })
+    link.tick(b.now)
+    link.leave()
+    link.tick(b.now + 2000)
+    assert(b.writes == 1 and not b:app().state.leave)
+end
+
+-- Run the README's setup flow exactly as written.
+local function documentedSetup()
+    local file = assert(io.open(root .. "README.md"))
+    local code = file:read("*a"):match("## Prepare files.-```lua\n(.-)```")
+    file:close()
+    local b, app = mailbox(), { show = function() end }
+    assert(loadstring(code))()(app, BouBou)
+    local playable = false
+    b.paused = true
+    b.step = function(ms, paused) app.tick(ms, paused, playable) end
+    b:tick()
+    assert(b.writes == 0)
+    app.enable()
+    assert(b:start({ ready = false, status = "awaiting_approval" }).prepare_only)
+    b.paused, playable = false, true
+    b:tick()
+    assert(b:app().load == b.load)
+    b.paused, playable = true, false
+    b:send({ ready = false, status = "files_ready" })
+    b:tick()
+    assert(b:app().load == b.load and not b:app().state.leave)
+    b.paused, playable = false, true
+    b:tick()
+    assert(b:app().state.leave)
+    local config = b:start()
+    assert(config.instructions and config.prepare_only == nil and b:app().load == b.load)
+    app.disable()
+    assert(b:app().state.leave)
+    local writes = b.writes
+    b:tick(6000)
+    assert(b.writes == writes)
+end
+
 local function pressure()
     local b, link = session()
     b.blocked = true
@@ -701,18 +896,25 @@ local function example(mode, full)
     function getTimestampMs() return b.now end
     function isGamePaused() return b.paused or false end
     function isKeyDown(code) return code == Keyboard.KEY_F8 and b.down or code == Keyboard.KEY_F7 and b.stop end
-    Events = { OnTickEvenPaused = { Add = function(f) b.step = f end } }
+    Events = {
+        OnTickEvenPaused = { Add = function(f) b.step = f end },
+        OnMainMenuEnter = { Add = function(f) b.exit = f end },
+        OnPlayerDeath = { Add = function(f) b.death = f end }
+    }
     function require(name)
-        if name == "BouBouDemo/BouBou" then return BouBou end
+        if name == "BouBouDemo/BouBou" then
+            return { open = function(models)
+                b.link = BouBou.open(models)
+                return b.link
+            end }
+        end
         assert(name == "BouBouDemo/Demo")
-        return function(models, action)
+        return function(models, ...)
             if full then
                 models.stt, models.llm, models.tts, models.voice = "whisper-base", "Qwen3.5-4B-Q4_K_M",
                     "pocket-tts:english_2026-10", "alba"
             end
-            local link, show = demo(models, action)
-            b.link = link
-            return link, show
+            demo(models, ...)
         end
     end
     demo = dofile(root .. "examples/Demo.lua")
@@ -808,55 +1010,113 @@ local function voiceStatus()
     b:keys(true)
     b:send(b.ready, { { seq = 1, request = 1, type = "capture_limit" } }, 1)
     assert(b.player.note == "Recording ended at 30 seconds" and #b:app().records == 0)
+    local previous = b.player
     b.player = nil
     b:tick()
     assert(b:app().state.paused and not b:app().state.key and b:app().cut == 0)
     b:keys(true, true)
     assert(b:app().cut == 1)
     for _ = 1, 45 do b:send(b.ready) end
-    b.player = player()
+    b.player = previous
     b:keys(false)
     assert(b:app().load == b.load and not b:app().state.paused)
 end
 
-local function recipients()
-    for _, when in ipairs({ "before", "after", "error" }) do
+local function nextAction()
+    local b = example("tts")
+    b:start({ ready = false, status = "awaiting_approval" })
+    assert(b.player.note:find("menu bar or tray", 1, true))
+    local notes = 0
+    function b.player:setHaloNote(text) self.note, notes = text, notes + 1 end
+    for _ = 1, 100 do b:send({ ready = false, status = "awaiting_approval" }) end
+    assert(notes == 2 and b.player.note:find("menu bar or tray", 1, true))
+    b.paused = true
+    b:send({ ready = false, status = "waiting" })
+    assert(b.player.note:find("Resume the game", 1, true))
+    b:send({ ready = false, status = "paused" })
+    assert(b.player.note:find("Paused in BouBou", 1, true))
+    b.paused = false
+    b:send({ ready = false, status = "waiting" })
+    assert(b.player.note == "Waiting to prepare AI files")
+    b:send({ ready = false, status = "failed", code = "invalid_request", field = "config" })
+    assert(b.player.note:find("update BouBou", 1, true) and b.player.note:find("invalid_request", 1, true))
+end
+
+local function retry()
+    for _, mode in ipairs({ "tts", "stt" }) do
+        for _, status in ipairs({ "lost", "failed", "missing_files" }) do
+            local b = example(mode)
+            b.down = true
+            b:start({ ready = false, status = status == "lost" and "loading" or status })
+            if status == "lost" then b:tick(5000) end
+            local old, load = b.link, b.load
+            assert(old.state.status == status and b.player.note:find("F8 to retry", 1, true))
+            -- Neither a held key nor a press during pause or Stop is deliberate.
+            b:tick()
+            b:keys(false)
+            b.paused = true
+            b:keys(true)
+            b.paused = false
+            b:tick()
+            b:keys(false)
+            b:keys(true, true)
+            b:keys(true)
+            assert(b.link == old and b:app().load == load)
+            b:keys(false)
+            b:keys(true)
+            assert(b.link ~= old and b:app().load ~= load and b:app().config)
+            assert(b.player.note:find("Connecting", 1, true))
+            -- The retry press cannot also start an action.
+            b:start()
+            if mode == "stt" then b:arm() end
+            b:tick()
+            assert(#b:app().records == 0)
+            b:keys(false)
+            b:keys(true)
+            assert(#b:app().records == 1)
+        end
+    end
+end
+
+local function endedPlayer()
+    for _, how in ipairs({ "death", "event", "exit", "change" }) do
         local b = example("all")
         b:start()
         b:arm()
         b:keys(true)
-        b.down = false
-        if when == "before" then b.player = player() end
-        local records = transcript(b)
-        if when == "before" then assert(#records == 0)
-        else
-            assert(#records == 1)
+        local old, load = b.link, b.load
+        if how == "death" then b.player.dead = true
+        elseif how == "event" then b.death(b.player) b.player = nil
+        elseif how == "exit" then b.exit() b.player = nil
+        else b.player = player() end
+        -- The transcript for the old player is already waiting.
+        b.ready.source = 1
+        b:send(b.ready, { { seq = 1, request = 1, type = "transcript", text = "old", position = "p1" } }, 1)
+        assert(old.state.status == "left")
+        if how ~= "change" then
+            assert(b:app().load == load and b:app().state.leave)
+            local writes, reads = b.writes, b.reads
+            for _ = 1, 20 do b:tick() end
+            assert(b.writes == writes and b.reads == reads)
             b.player = player()
-            b:send(b.ready, { { seq = 2, request = 2, type = "done", text = "old", code = "failure",
-                status = when == "error" and "failed" or "completed", admitted = true } }, 2)
+            b:tick()
         end
-        assert(b.player.note == "Preparing voice input")
+        assert(b.link ~= old and b:app().load ~= load and b:app().config and #b:app().records == 0)
+        assert(b.player.note:find("Connecting", 1, true))
     end
+end
 
-    -- A later callback can abort the tick before the first note reaches the screen.
+local function recipients()
+    -- An app error must not leave a used key edge behind.
     local interrupted = example("tts")
     interrupted:start()
     interrupted:keys(true)
+    interrupted:keys(false)
     function interrupted.link.onPlayback() error("app failed") end
-    assert(not pcall(interrupted.send, interrupted, interrupted.ready, {
-        { seq = 1, request = 1, type = "done", status = "completed", admitted = true, text = "old" },
-        { seq = 2, request = 1, type = "playback" }
-    }, 1))
-    interrupted.player = player()
-    interrupted:tick()
-    assert(interrupted.player.note == "ready")
-    interrupted:keys(false)
-    interrupted:keys(true)
-    interrupted:keys(false)
     interrupted.stop, interrupted.down = true, true
     assert(not pcall(interrupted.send, interrupted, interrupted.ready, {
-        { seq = 3, request = 2, type = "playback" }
-    }, 2))
+        { seq = 1, request = 1, type = "playback" }
+    }, 1))
     interrupted:keys(true)
     assert(#interrupted:app().records == 0)
     interrupted:keys(false)
@@ -910,9 +1170,15 @@ stalePress()
 paused()
 stopDuringCallback()
 recovery()
+setup()
+leaving()
+documentedSetup()
 pressure()
 examples(false)
 examples(true)
 voiceStatus()
+nextAction()
+retry()
+endedPlayer()
 recipients()
 print("Game Link Lua tests passed")

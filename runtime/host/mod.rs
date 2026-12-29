@@ -48,7 +48,8 @@ impl Runtime {
         runtime
     }
 
-    /// Games check before prompting. Opening the session checks again at use.
+    /// Check current memory pressure without opening a session or reserving resources.
+    /// File-only preparation needs only the static selection check.
     pub fn check_session_capacity(
         &self,
         choices: Selection,

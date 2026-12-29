@@ -109,7 +109,7 @@ impl Request<'_, '_> {
             );
         }
         let Some(_working) = self.begin() else {
-            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+            return Refusal::ShuttingDown.send(&mut client, self.cors, self.parsed);
         };
         let sample = match Sample::new(
             binding,
@@ -190,7 +190,7 @@ impl Request<'_, '_> {
             }
         }
         let Some(_working) = self.begin() else {
-            return Refusal::ShuttingDown.send(&mut client, self.cors, false);
+            return Refusal::ShuttingDown.send(&mut client, self.cors, self.parsed);
         };
         self.native_speech(
             &mut client,

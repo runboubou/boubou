@@ -59,7 +59,10 @@ impl Preview {
             }
             "consent" => {
                 menu.clients.push(reader(Permission(FILES)));
-                menu.page = Page::Consent(3);
+                menu.page = Page::Consent {
+                    token: 3,
+                    operation: 3,
+                };
             }
             "download" => menu.clients.push(reader(TRANSFER)),
             "paused" | "transfers" => {
@@ -89,7 +92,8 @@ impl Preview {
                 } else {
                     "Setup failed"
                 };
-                menu.details.push(Row::retry(reason, 0));
+                menu.details.push(Row::new(Kind::Text, reason, ""));
+                menu.details.push(Row::retry("Project Zomboid", 1));
             }
             "unknown" => {
                 menu.offline = true;
@@ -132,7 +136,7 @@ impl App for Preview {
         self.menu.back()
     }
 
-    fn rows(&self) -> Vec<Row> {
+    fn rows(&mut self) -> Vec<Row> {
         self.menu.rows()
     }
 
@@ -174,7 +178,7 @@ impl App for Preview {
                 m.clients.retain(|c| c.id != id);
                 m.page = Page::Home;
             }
-            Retry(0) => {
+            Retry(_) if m.details.iter().any(|row| row.action == Some(action)) => {
                 m.details.clear();
                 m.offline = false;
             }
@@ -198,7 +202,7 @@ impl App for Preview {
                 };
                 m.page = Page::Home;
             }
-            Reports | Licenses | Voice | PauseGame | ResumeGame => {
+            Reports | Licenses | Voice | Setup | PauseGame | ResumeGame => {
                 unreachable!("No system actions in samples")
             }
             Microphone => {

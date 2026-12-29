@@ -43,7 +43,7 @@ mod windows;
 /// Lets a web page from any site read an answer.
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
 const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
-                        Access-Control-Expose-Headers: Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate\r\n";
+                        Access-Control-Expose-Headers: Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate, x-should-retry\r\n";
 /// The largest incoming WebSocket message on /v1/realtime. Far above a 20 ms
 /// frame or a playback report.
 const MAX_MESSAGE: usize = 1 << 16;
@@ -91,6 +91,15 @@ impl Desk {
         #[cfg(windows)]
         let local = true;
         local && self.runtime.is_desktop()
+    }
+
+    /// The operation this host registers at `path`, with its method.
+    fn route(&self, path: &str) -> Option<(&'static str, Route)> {
+        match path {
+            "/v1/audio/detections" if self.apis.detection => Some(("POST", Route::Detections)),
+            PREPARE if self.prepares() => Some(("POST", Route::Prepare)),
+            _ => Route::at(path),
+        }
     }
 }
 
@@ -764,7 +773,7 @@ impl Refusal {
             Self::UploadTimeout => (
                 "408 Request Timeout",
                 "upload_timeout",
-                "The upload stopped for 30 seconds before it was complete. Send it again.",
+                "The upload stopped for 30 seconds before it was complete.",
             ),
             Self::RunnerUnavailable => (
                 "503 Service Unavailable",
@@ -793,16 +802,23 @@ impl Refusal {
         )
     }
 
-    fn send(self, stream: &mut impl Write, cors: &str, head_only: bool) -> Result<()> {
+    fn send(
+        self,
+        stream: &mut impl Write,
+        cors: &str,
+        request: &httparse::Request<'_, '_>,
+    ) -> Result<()> {
         let (status, error) = self.details();
         let headers = match self {
             Self::Method(method) => format!("{cors}Allow: {method}\r\n"),
             Self::InvalidKey => format!("{cors}WWW-Authenticate: Bearer\r\n"),
             _ => cors.into(),
         };
-        let body = (!head_only).then(|| serde_json::json!({"error":error}).to_string());
+        let body = (request.method != Some("HEAD"))
+            .then(|| serde_json::json!({"error":error}).to_string());
         respond(
             stream,
+            request,
             status,
             "application/json",
             &headers,
@@ -811,16 +827,34 @@ impl Refusal {
     }
 }
 
+/// Whether a request may upload audio or text to read, even without its `/v1` prefix.
+/// An oversized POST target may be refused before its path is available.
+fn audio_post(request: &httparse::Request<'_, '_>) -> bool {
+    request.method == Some("POST")
+        && request.path.is_none_or(|path| {
+            path.strip_prefix("/v1")
+                .unwrap_or(path)
+                .starts_with("/audio/")
+        })
+}
+
 fn respond(
     stream: &mut impl Write,
+    request: &httparse::Request<'_, '_>,
     status: &str,
     kind: &str,
     headers: &str,
     body: Option<&str>,
 ) -> Result<()> {
+    // Clients can replay the entire upload even before 100 Continue.
+    let retry = if !status.starts_with('2') && audio_post(request) {
+        "x-should-retry: false\r\n"
+    } else {
+        ""
+    };
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nCache-Control: no-store\r\n{headers}Connection: close\r\n"
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nCache-Control: no-store\r\n{headers}{retry}Connection: close\r\n"
     )?;
     if let Some(body) = body {
         write!(stream, "Content-Length: {}\r\n\r\n{body}", body.len())?;
@@ -844,11 +878,6 @@ fn answer(
     let mut headers;
     // A body can arrive in the same read as the head, so only the head counts.
     // A HEAD refusal has no body even if the request was too large to parse.
-    let long = |mut stream, head_only| {
-        Refusal::LongHead.send(&mut stream, API_CORS, head_only)?;
-        let _ = finish_refused_upload(socket);
-        Ok(())
-    };
     let (parsed, head) = loop {
         let mut chunk = [0; 1024];
         let read = stream.read(&mut chunk)?;
@@ -860,7 +889,9 @@ fn answer(
             Ok(httparse::Status::Complete(head)) if head <= MAX_HTTP_HEAD => break (parsed, head),
             Ok(httparse::Status::Partial) if request.len() < MAX_HTTP_HEAD => {}
             Ok(_) | Err(httparse::Error::TooManyHeaders) => {
-                return long(stream, request.starts_with(b"HEAD "));
+                Refusal::LongHead.send(&mut stream, API_CORS, &parsed)?;
+                let _ = finish_refused_upload(socket);
+                return Ok(());
             }
             Err(error) => return Err(error.into()),
         }
@@ -874,10 +905,9 @@ fn answer(
         .any(|h| h.name.eq_ignore_ascii_case("Origin"));
     if path == "/v1" || path.starts_with("/v1/") {
         let cors = if page { API_CORS } else { "" };
-        let head_only = method == "HEAD";
         let is_post = method == "POST";
         let refuse = |reason: Refusal, stream| {
-            reason.send(stream, cors, head_only)?;
+            reason.send(stream, cors, &parsed)?;
             if is_post {
                 let _ = finish_refused_upload(socket);
             }
@@ -886,12 +916,7 @@ fn answer(
         if cfg!(windows) && !access::local_address(parsed.headers, &transport) {
             return refuse(Refusal::LocalOnly, &mut stream);
         }
-        let selected = match path {
-            "/v1/audio/detections" if desk.apis.detection => Some(("POST", Route::Detections)),
-            PREPARE if desk.prepares() => Some(("POST", Route::Prepare)),
-            _ => Route::at(path),
-        };
-        let Some((expected, route)) = selected else {
+        let Some((expected, route)) = desk.route(path) else {
             return refuse(Refusal::NotFound, &mut stream);
         };
         if method == "OPTIONS" {
@@ -929,13 +954,23 @@ fn answer(
         .handle(stream, path, query, route);
     }
 
-    let cors = if page { ANY_SITE } else { "" };
-    let reason = if Route::at(&format!("/v1{path}")).is_some() {
+    let known = desk.route(&format!("/v1{path}")).is_some();
+    let audio = audio_post(&parsed);
+    let cors = match page {
+        true if known && audio => API_CORS,
+        true => ANY_SITE,
+        false => "",
+    };
+    let reason = if known {
         Refusal::NoPrefix
     } else {
         Refusal::NotFound
     };
-    reason.send(&mut stream, cors, method == "HEAD")
+    reason.send(&mut stream, cors, &parsed)?;
+    if audio {
+        let _ = finish_refused_upload(socket);
+    }
+    Ok(())
 }
 
 /// A client may finish sending before it reads the refusal. Send EOF immediately and

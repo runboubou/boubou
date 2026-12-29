@@ -102,6 +102,15 @@ pub(crate) struct Game {
     binding: Option<Binding>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Files {
+    Unchecked,
+    Needed,
+    Probing,
+    Preparing,
+    Ready,
+}
+
 struct Binding {
     load: String,
     host: String,
@@ -132,6 +141,9 @@ struct Binding {
     operation: Option<Operation>,
     /// A terminal preparation outcome belongs to this binding until an explicit retry.
     halted: Option<Waiting>,
+    retry: Option<u64>,
+    files: Files,
+    deferred: Option<(Instant, Waiting)>,
     /// A record awaits its first write. Heartbeats alone never set this.
     delivering: bool,
 }
@@ -158,6 +170,20 @@ impl Game {
         ))
     }
 
+    /// A mod folder is a display label only. Input authority still belongs to the game.
+    fn label(&self) -> Option<String> {
+        let setup = self.binding.as_ref()?.setup.as_ref().ok()?;
+        if matches!(self.origin, MailboxKind::Mod { .. })
+            && let Some(name) = self.folder.file_name().and_then(|s| s.to_str())
+            && !name.trim().is_empty()
+            && name.len() <= 64
+            && !name.contains(char::is_control)
+        {
+            return Some(name.to_owned());
+        }
+        Some(setup.game.clone())
+    }
+
     fn reserved(&self) -> Option<&str> {
         let b = self.binding.as_ref()?;
         (b.confirmed && b.setup.is_ok() && b.halted.is_none()).then_some(&b.host)
@@ -167,6 +193,7 @@ impl Game {
     pub(crate) fn halt(&mut self, reason: Waiting) {
         if let Some(b) = &mut self.binding {
             b.halted = Some(reason);
+            b.retry = None;
             b.release();
         }
     }
@@ -178,27 +205,45 @@ impl Game {
     /// Protects a confirmed reservation, even while paused, and reports its state.
     /// While maintenance refuses admission, the game keeps waiting.
     fn track(&mut self, activity: &Activity) {
-        let reserved = self.reserved().is_some();
+        // A file-only result lives on the binding. It owns no more Desktop work.
+        let reserved = self.reserved().is_some()
+            && !self
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.prepare_only() && b.files == Files::Ready);
+        let label = self
+            .binding
+            .as_ref()
+            .filter(|b| reserved && b.operation.is_none())
+            .and_then(|_| self.label());
         let Some(b) = &mut self.binding else { return };
         if !reserved {
+            if b.halted.is_some() && b.retry.is_none() && b.heard.elapsed() < STALE {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static RETRY: AtomicU64 = AtomicU64::new(1);
+                b.retry = Some(RETRY.fetch_add(1, Ordering::Relaxed));
+            }
             b.release();
             return;
         }
-        if b.operation.is_none() {
-            let name = b.setup.as_ref().ok().map(|setup| setup.game.clone());
-            b.operation = activity.admit(Source::Game, name);
+        if let Some(name) = label {
+            b.operation = activity.admit(Source::Game, Some(name));
         }
         b.delivering &= b.out.unpublished() || self.writer.pending();
         if let Some(operation) = &b.operation {
+            operation.controls_until(b.heard + STALE);
             operation.set_connected(b.ready.is_some());
             operation.set_active(b.playing || b.voice.recording() || b.delivering);
         }
     }
 
     pub(crate) fn eligible(&self) -> bool {
-        self.binding
-            .as_ref()
-            .is_some_and(|b| b.usable(Instant::now()))
+        self.binding.as_ref().is_some_and(|b| {
+            let now = Instant::now();
+            b.usable(now)
+                && matches!(b.files, Files::Unchecked | Files::Ready)
+                && b.deferred.is_none_or(|(until, _)| now >= until)
+        })
     }
 
     pub(crate) fn selection(&self) -> Option<Selection> {
@@ -218,7 +263,7 @@ impl Game {
     }
 
     pub(crate) fn activate(&mut self, available: impl FnOnce(App) -> bool) {
-        if self.reserved().is_some() {
+        if self.reserved().is_some() && self.binding.as_ref().is_some_and(|b| !b.prepare_only()) {
             self.binding.as_mut().unwrap().activated = true;
             self.offer_desktop_voice(available);
         }
@@ -266,12 +311,20 @@ impl Game {
             // A fresh frame can prove the game is still alive after a slow
             // device open, but can never extend the old recording grant.
             b.revoke_key(now);
+            b.retry = None;
         }
         let path = self.folder.join("to_boubou.txt");
         if let Some(frame) = Frame::read(&path, &mut self.prefix)
             && !self.retired.contains(&frame.load)
         {
-            if let Some(b) = &mut self.binding
+            // A final publication withdraws even unacknowledged work.
+            if frame.state.leave {
+                if self.binding.as_ref().is_some_and(|b| {
+                    b.load == frame.load && b.host == frame.host && frame.publication > b.received
+                }) {
+                    self.close();
+                }
+            } else if let Some(b) = &mut self.binding
                 && b.load == frame.load
             {
                 // An unread echo can predate a handoff. After a polling gap
@@ -335,6 +388,10 @@ impl Game {
 }
 
 impl Binding {
+    fn prepare_only(&self) -> bool {
+        self.setup.as_ref().is_ok_and(|s| s.prepare_only)
+    }
+
     fn open(mut frame: Frame, origin: &MailboxKind, now: Instant) -> Result<Option<Self>> {
         if !frame.records.is_empty() || frame.cut != 0 || frame.through != 0 {
             return Ok(None);
@@ -342,10 +399,19 @@ impl Binding {
         let Some(config) = frame.config.take() else {
             return Ok(None);
         };
+        let setup = Setup::parse(config, origin);
+        let files = if setup.as_ref().is_ok_and(|s| s.prepare_only) {
+            if !frame.idle() {
+                return Ok(None);
+            }
+            Files::Needed
+        } else {
+            Files::Unchecked
+        };
         Ok(Some(Self {
             load: frame.load,
             host: token::<16>()?,
-            setup: Setup::parse(config, origin),
+            setup,
             confirmed: false,
             activated: false,
             ready: None,
@@ -371,6 +437,9 @@ impl Binding {
             dirty: true,
             operation: None,
             halted: None,
+            retry: None,
+            files,
+            deferred: None,
             delivering: false,
         }))
     }
@@ -384,13 +453,16 @@ impl Binding {
 
     fn usable(&self, now: Instant) -> bool {
         self.confirmed
-            && self.setup.is_ok()
+            && self.setup.as_ref().is_ok_and(|s| !s.prepare_only)
             && self.halted.is_none()
             && !self.input.paused
             && now.duration_since(self.heard) < STALE
     }
 
     fn receive(&mut self, frame: Frame, now: Instant) {
+        if self.prepare_only() && !frame.idle() {
+            return;
+        }
         // Retry the initial challenge without replacing its selection.
         if !self.confirmed
             && frame.host.is_empty()

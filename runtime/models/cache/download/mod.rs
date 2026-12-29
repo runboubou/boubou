@@ -6,18 +6,18 @@ use crate::{
     activity::{Phase, phase},
     digest::hash,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use reqwest::{
     StatusCode,
     blocking::{Client, RequestBuilder},
-    header,
 };
 use std::{
     cell::Cell,
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
+    ops::Range,
     path::Path,
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
@@ -333,6 +333,38 @@ fn check_limit(spec: &Download<'_>, bytes: u64, limit: u64) -> Result<()> {
     Ok(())
 }
 
+/// Runs `attempt` again at most twice after a transient network failure. It advances the start of
+/// the range past bytes it keeps. An error of `check` also ends the wait between attempts.
+fn retried<T>(
+    name: &str,
+    mut range: Range<u64>,
+    check: &dyn Fn() -> Result<()>,
+    mut attempt: impl FnMut(&mut Range<u64>) -> Result<T>,
+) -> Result<T> {
+    for retry in 1..=2 {
+        let error = match attempt(&mut range) {
+            Err(error) => error,
+            received => return received,
+        };
+        // The status deliberately omits the raw error, which can contain a redirect URL.
+        let Some(stream::Transient(reason)) = error.downcast_ref() else {
+            return Err(error);
+        };
+        status(&format!(
+            "Retry {retry}/2: {reason} · {name} bytes {}-{}",
+            range.start,
+            range.end - 1
+        ));
+        // One second, then two.
+        for _ in 0..10 * retry {
+            check()?;
+            thread::sleep(TICK);
+        }
+        check()?;
+    }
+    attempt(&mut range)
+}
+
 /// Download or resume `spec` into its `.part` file.
 fn download(
     spec: &Download<'_>,
@@ -383,24 +415,30 @@ fn download_stream(
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<()> {
     status(&format!("Connecting to download server for {}", spec.name));
-    let (request, name, size) = (client.get(spec.url), spec.name.to_owned(), spec.size);
-    let (response, start) = abandonable(
-        move || stream::open(request, &name, size, offset..size),
-        &|| observe(None),
-    )?;
-    // An ignored range needs the whole file. Check before giving up the prefix.
-    check_limit(spec, spec.size - start, limit)?;
-    status(&format!("Receiving {}", spec.name));
+    let check = || observe(None);
+    retried(spec.name, offset..spec.size, &check, |rest| {
+        let (request, name, size) = (client.get(spec.url), spec.name.to_owned(), spec.size);
+        let wanted = rest.clone();
+        let (response, start) =
+            abandonable(move || stream::open(request, &name, size, wanted), &check)?;
+        // An ignored range needs the whole file. Check before giving up the prefix.
+        check_limit(spec, spec.size - start, limit)?;
+        check()?;
+        status(&format!("Receiving {}", spec.name));
 
-    let mut file = resume(partial, start)?;
-    stream::write(
-        response,
-        &mut file,
-        spec.name,
-        spec.size,
-        start,
-        |received| observe(Some(received)),
-    )
+        let mut file = resume(partial, start)?;
+        stream::write(
+            response,
+            &mut file,
+            spec.name,
+            spec.size,
+            start,
+            |received| {
+                rest.start = received;
+                observe(Some(received))
+            },
+        )
+    })
 }
 
 #[derive(Default)]
@@ -470,7 +508,7 @@ fn download_ranges(
                             chunks.ready.insert(index, bytes);
                         }
                         Ok(None) => {
-                            chunks.ignored_range = true;
+                            chunks.ignored_range = chunks.failure.is_none() || chunks.ignored_range;
                             chunks.failure.get_or_insert_with(|| {
                                 anyhow::anyhow!("{} ignored a ranged request", spec.name)
                             });
@@ -510,7 +548,8 @@ fn download_ranges(
                 result.and_then(|()| observe(connected.load(Ordering::Relaxed).then_some(kept)));
             chunks = state.lock().expect("download lock");
             if let Err(error) = result {
-                chunks.failure.get_or_insert(error);
+                chunks.ignored_range = false;
+                chunks.failure = Some(error);
                 changed.notify_all();
                 break;
             }
@@ -522,6 +561,7 @@ fn download_ranges(
     match chunks.failure {
         None => Ok(()),
         Some(_) if chunks.ignored_range && chunks.written == 0 => {
+            observe(None)?;
             download_stream(client, spec, partial, offset, limit, observe)
         }
         Some(error) => Err(error.context(format!(
@@ -540,77 +580,69 @@ fn range(
     end: u64,
     check: &dyn Fn(bool) -> Result<()>,
 ) -> Result<Option<Vec<u8>>> {
-    let receive = move |request: RequestBuilder, expected: String, arrived: Weak<AtomicBool>| {
-        let response = request.send().map_err(reqwest::Error::without_url)?;
-        match response.status() {
-            StatusCode::OK => return Ok(None),
-            StatusCode::PARTIAL_CONTENT => {}
-            status => bail!("HTTP {status}"),
-        }
-        ensure!(
-            response
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .and_then(|h| h.to_str().ok())
-                == Some(expected.as_str()),
-            "inconsistent Content-Range"
-        );
-        let mut bytes = Vec::with_capacity((end - start) as usize);
-        let mut body = response.take(end - start + 1);
-        while body.by_ref().take(16 << 10).read_to_end(&mut bytes)? > 0 {
-            // Nobody waits for an abandoned request.
-            let arrived = arrived.upgrade().context("abandoned")?;
-            arrived.store(true, Ordering::Relaxed);
-        }
-        ensure!(bytes.len() as u64 == end - start, "unexpected chunk size");
-        Ok(Some(bytes))
-    };
-    let attempt = || {
-        let request = client
-            .get(spec.url)
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::RANGE, format!("bytes={start}-{}", end - 1));
-        let expected = format!("bytes {start}-{}/{}", end - 1, spec.size);
+    let mut kept = Vec::with_capacity((end - start) as usize);
+    // A dropped connection is retried, since one failure would otherwise stop all connections.
+    retried(spec.name, start..end, &|| check(false), |rest| {
+        let (request, name, size) = (client.get(spec.url), spec.name.to_owned(), spec.size);
+        let (wanted, mut bytes) = (rest.clone(), std::mem::take(&mut kept));
         let arrived = Arc::new(AtomicBool::new(false));
         let flag = Arc::downgrade(&arrived);
         let shown = Cell::new(false);
-        abandonable(move || receive(request, expected, flag), &|| {
-            let arrived = arrived.load(Ordering::Relaxed);
-            if arrived && !shown.replace(true) {
-                status(&format!("Receiving {}", spec.name));
-            }
-            check(arrived)
-        })
-    };
-    // A dropped connection is retried, since one failure would otherwise stop all connections.
-    let mut result = attempt();
-    for retry in 1..=2 {
-        let Err(error) = &result else { break };
-        if check(false).is_err() {
-            break;
-        }
-        // The status deliberately omits the raw error, which can contain a redirect URL.
-        let reason = if let Some(error) = error.downcast_ref::<reqwest::Error>() {
-            if error.is_timeout() {
-                "connection timed out"
-            } else if error.is_connect() {
-                "connection failed"
-            } else {
-                "connection interrupted"
-            }
-        } else if error.downcast_ref::<std::io::Error>().is_some() {
-            "connection interrupted"
-        } else {
-            "server returned an invalid response"
-        };
-        status(&format!(
-            "Retry {retry}/2: {reason} · {} bytes {start}-{}",
-            spec.name,
-            end - 1
-        ));
-        result = attempt();
+        let (bytes, ranged) = abandonable(
+            move || {
+                let ranged = receive(request, &name, size, wanted, &mut bytes, flag);
+                Ok((bytes, ranged))
+            },
+            &|| {
+                let arrived = arrived.load(Ordering::Relaxed);
+                if arrived && !shown.replace(true) {
+                    status(&format!("Receiving {}", spec.name));
+                }
+                check(arrived)
+            },
+        )?;
+        rest.start = start + bytes.len() as u64;
+        kept = bytes;
+        Ok(ranged?.then(|| std::mem::take(&mut kept)))
+    })
+}
+
+/// Appends `range` of the file to `bytes`, also on failure as far as it arrived. Returns false if
+/// the server answered with the whole file.
+fn receive(
+    request: RequestBuilder,
+    name: &str,
+    size: u64,
+    range: Range<u64>,
+    bytes: &mut Vec<u8>,
+    arrived: Weak<AtomicBool>,
+) -> Result<bool> {
+    let left = range.end - range.start;
+    let expected = bytes.len() as u64 + left;
+    let (response, _) = stream::open(request, name, size, range)?;
+    if response.status() == StatusCode::OK {
+        return Ok(false);
     }
-    result.with_context(|| format!("Cannot download {}", spec.name))
+    let mut body = response.take(left + 1);
+    loop {
+        match body.by_ref().take(16 << 10).read_to_end(bytes) {
+            Ok(0) => break,
+            Ok(_) => {
+                // Nobody waits for an abandoned request.
+                let arrived = arrived.upgrade().context("abandoned")?;
+                arrived.store(true, Ordering::Relaxed);
+            }
+            // Nothing is left to resume. The digest decides.
+            Err(_) if bytes.len() as u64 >= expected => break,
+            Err(error) => return Err(stream::interrupted(error)),
+        }
+    }
+    let received = bytes.len() as u64;
+    if received < expected {
+        return Err(stream::interrupted(io::ErrorKind::UnexpectedEof.into()));
+    }
+    ensure!(received == expected, "unexpected chunk size");
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -886,7 +918,6 @@ mod tests {
         const FAILED: &str =
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         const RECEIVED: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 0-5/6\r\nConnection: close\r\n\r\nabcdef";
-        const DROPPED: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 0-5/6\r\nConnection: close\r\n\r\nabc";
         let dir = TestDir::new();
         let client = Client::builder().no_proxy().build().unwrap();
         let hash = sha256(&b"abcdef"[..]).unwrap();
@@ -899,25 +930,78 @@ mod tests {
         assert_eq!(fs::read(&partial).unwrap(), b"abcdef");
         assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 2);
 
-        for (answer, dropped) in [(FAILED, false), (DROPPED, true)] {
-            let (url, worker) = serve_sequence(&[answer; 3]);
-            let error = download_ranges(
-                &client,
-                &spec(&url, &hash),
-                &partial,
-                0,
-                (6, 1),
-                6,
-                &|kept| {
-                    assert!(kept.is_none() || dropped && kept == Some(0));
-                    Ok(())
-                },
-            )
-            .unwrap_err();
-            assert_eq!(error.is::<std::io::Error>(), dropped);
-            assert!(error.to_string().contains("run again to resume"));
-            assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 3);
-            assert_eq!(fs::read(&partial).unwrap(), b"");
+        let (url, worker) = serve_sequence(&[FAILED; 3]);
+        let error = download_ranges(
+            &client,
+            &spec(&url, &hash),
+            &partial,
+            0,
+            (6, 1),
+            6,
+            &|kept| {
+                assert!(kept.is_none());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("run again to resume"));
+        assert_eq!(worker.join().unwrap().matches("GET /weights ").count(), 3);
+        assert_eq!(fs::read(&partial).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_short_range_requests_only_its_missing_suffix_within_the_attempt_limit() {
+        const FIRST: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/6\r\nConnection: close\r\n\r\nabc";
+        const SHORT: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\nd";
+        // Without a length, only the byte count shows that the body is short.
+        const MORE: &str = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-5/6\r\nConnection: close\r\n\r\ne";
+        // The connection drops after the last byte but before the end of the body.
+        const REST: &str = "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nContent-Range: bytes 5-5/6\r\nConnection: close\r\n\r\n1\r\nf\r\n";
+        const NONE: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 5-5/6\r\nConnection: close\r\n\r\n";
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (last, complete) in [(REST, true), (NONE, false)] {
+            let dir = TestDir::new();
+            let partial = dir.0.join("weights.part");
+            let (url, worker) = serve_sequence(&[FIRST, SHORT, MORE, last]);
+            let spec = spec(&url, "unused");
+            let result = download_ranges(&client, &spec, &partial, 0, (3, 1), 6, &|_| Ok(()));
+            let requests = worker.join().unwrap().to_lowercase();
+            for range in ["0-2", "3-5", "4-5", "5-5"] {
+                let header = format!("range: bytes={range}\r\n");
+                assert_eq!(requests.matches(&header).count(), 1, "{requests}");
+            }
+            if complete {
+                result.unwrap();
+                assert_eq!(fs::read(&partial).unwrap(), b"abcdef");
+            } else {
+                assert!(result.unwrap_err().is::<io::Error>());
+                assert_eq!(fs::read(&partial).unwrap(), b"abc");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_range_that_loses_its_range_needs_approval_for_the_whole_file() {
+        const SHORT: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\nd";
+        const WHOLE: &str =
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef";
+        let dir = TestDir::new();
+        let partial = dir.0.join("weights.part");
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (limit, kept) in [(3, "abc"), (6, "abcdef")] {
+            fs::write(&partial, b"abc").unwrap();
+            let (url, worker) = serve_sequence(&[SHORT, WHOLE, WHOLE]);
+            let spec = spec(&url, "unused");
+            let result = download_ranges(&client, &spec, &partial, 3, (3, 1), limit, &|_| Ok(()));
+            match result {
+                Ok(()) => assert_eq!(limit, 6),
+                Err(error) => assert!(
+                    limit == 3 && error.is::<crate::models::cache::Recheck>(),
+                    "{error:#}"
+                ),
+            }
+            assert_eq!(fs::read(&partial).unwrap(), kept.as_bytes());
+            worker.join().unwrap();
         }
     }
 
@@ -1220,16 +1304,95 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_body_preserves_bytes_for_next_attempt() {
-        let dir = TestDir::new();
+    fn a_dropped_body_resumes_at_its_offset_within_the_attempt_limit() {
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc";
+        // Without a length, only the byte count shows that the body is short.
+        const MORE: &str = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\nd";
+        // The connection drops after the last byte but before the end of the body.
+        const REST: &str = "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nContent-Range: bytes 4-5/6\r\nConnection: close\r\n\r\n2\r\nef\r\n";
+        const NONE: &str = "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 4-5/6\r\nConnection: close\r\n\r\n";
         let hash = sha256(&b"abcdef"[..]).unwrap();
-        let (url, worker) =
-            serve("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc");
-        let error = fetch(&spec(&url, &hash), &dir.0, false).unwrap_err();
-        assert!(error.is::<std::io::Error>());
-        assert_eq!(fs::read(dir.0.join("weights.part")).unwrap(), b"abc");
-        assert!(!dir.0.join("weights").exists());
+        for (last, complete) in [(REST, true), (NONE, false)] {
+            let dir = TestDir::new();
+            let (url, worker) = serve_sequence(&[HEAD, MORE, last]);
+            let progress = std::cell::RefCell::new(Vec::new());
+            let result = fetch_observed(&spec(&url, &hash), &dir.0, Some(6), None, &|received| {
+                progress.borrow_mut().extend(received);
+                Ok(())
+            });
+            assert!(progress.borrow().is_sorted());
+            let requests = worker.join().unwrap().to_lowercase();
+            assert_eq!(requests.matches("get /weights ").count(), 3);
+            for range in ["range: bytes=3-5\r\n", "range: bytes=4-5\r\n"] {
+                assert!(requests.contains(range), "{requests}");
+            }
+            if complete {
+                assert_eq!(contents(result.unwrap()), b"abcdef");
+            } else {
+                assert!(result.unwrap_err().is::<io::Error>());
+                assert_eq!(fs::read(dir.0.join("weights.part")).unwrap(), b"abcd");
+                assert!(!dir.0.join("weights").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_retry_that_loses_its_range_needs_approval_for_the_whole_file() {
+        let dir = TestDir::new();
+        let partial = dir.0.join("weights.part");
+        fs::write(&partial, b"abc").unwrap();
+        let hash = sha256(&b"abcdef"[..]).unwrap();
+        let (url, worker) = serve_sequence(&[
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\nd",
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+        ]);
+        let error =
+            fetch_observed(&spec(&url, &hash), &dir.0, Some(3), None, &|_| Ok(())).unwrap_err();
+        assert!(error.is::<crate::models::cache::Recheck>());
+        assert_eq!(fs::read(&partial).unwrap(), b"abcd");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn permanent_refusals_and_cancelled_waits_are_not_retried() {
+        let dir = TestDir::new();
+        let partial = dir.0.join("weights.part");
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (answer, cancel) in [
+            (
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                false,
+            ),
+            (
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                false,
+            ),
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                true,
+            ),
+        ] {
+            for ranged in [false, true] {
+                let (url, server) = serve(answer);
+                let spec = spec(&url, "unused");
+                let observe = |_| {
+                    ensure!(!cancel || !server.is_finished(), crate::Cancelled);
+                    Ok(())
+                };
+                let error = if ranged {
+                    download_ranges(&client, &spec, &partial, 0, (6, 1), 6, &observe)
+                } else {
+                    download_stream(&client, &spec, &partial, 0, 6, &observe)
+                }
+                .unwrap_err();
+                assert_eq!(error.is::<crate::Cancelled>(), cancel, "{error:#}");
+                if !cancel {
+                    // A retry would see a refused connection instead of the original status.
+                    assert!(format!("{error:#}").contains(&answer[9..12]), "{error:#}");
+                }
+                server.join().unwrap();
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

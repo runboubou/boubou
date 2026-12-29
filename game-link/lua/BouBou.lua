@@ -352,8 +352,15 @@ end
 local openFields = {
     "game", "llm", "tts", "stt", "llm_backend", "tts_backend", "stt_backend", "voice",
     "language", "interrupt_response", "instructions", "stop_note", "context_budget",
-    "max_output_tokens", "temperature", "top_p", "reply_language", "truncation", "output_modalities"
+    "max_output_tokens", "temperature", "top_p", "reply_language", "truncation", "output_modalities",
+    "prepare_only"
 }
+-- File setup may share an app's settings table. Send only what selects files.
+local setupFields = {
+    "game", "prepare_only", "stt", "llm", "tts", "stt_backend", "llm_backend", "tts_backend",
+    "voice", "context_budget", "max_output_tokens"
+}
+local settled = { files_ready = true, failed = true, missing_files = true }
 local requestFields = {
     "source", "background", "timeout_ms", "after", "conversation", "user_text", "item", "input",
     "context", "say", "metadata", "tools", "tool_choice", "instructions", "max_output_tokens",
@@ -363,12 +370,26 @@ local requestFields = {
 function BouBou.open(config, folder)
     local read, writer = files(folder)
     config = resolve(config, openFields)
+    local prepare = config.prepare_only == true
+    if prepare then
+        local selection = {}
+        for _, k in ipairs(setupFields) do selection[k] = config[k] end
+        config = selection
+    end
     local queueReplies = config.interrupt_response == false
-    local setup, voice = ',"config":' .. json.encode(config), config.stt ~= nil
+    local setup, voice = ',"config":' .. json.encode(config), config.stt ~= nil and not prepare
     local link = { state = { ready = false, status = "setup" } }
-    local now, s
+    local now, s, closed
     local function reopen(reason)
         local lost = s and s.host ~= "" and s.active
+        if lost and not link.state.ready then
+            -- The host may have asked already. Only a deliberate open can ask again.
+            closed, s.inbox = true, nil
+            if not settled[link.state.status] then
+                link.state = { ready = false, status = "lost", code = reason }
+            end
+            return
+        end
         s = {
             load = fresh(now), host = "", pub = 0, peer = 0, sent = 0, ack = 0, through = 0, cut = 0,
             active = {}, out = {}, bytes = 0, queue = {}, queued = 0, foreground = 0,
@@ -380,7 +401,7 @@ function BouBou.open(config, folder)
     end
 
     local function publish()
-        if not s.dirty and now < s.beat then return end
+        if closed or not s.dirty and now < s.beat then return end
         local state = { paused = s.paused, key = s.key, grant = s.grant }
         if voice then state.input = s.input end
         local body = header(s.load, s.pub + 1, s.host, s.through, s.cut) .. json.encode(state)
@@ -503,7 +524,7 @@ function BouBou.open(config, folder)
     end
 
     function link.current(request)
-        if not request or not s or request.load ~= s.load or request.host ~= s.host or request.cancelled then
+        if closed or not request or not s or request.load ~= s.load or request.host ~= s.host or request.cancelled then
             return false
         end
         if request.expires and request ~= s.source then return false end
@@ -546,6 +567,20 @@ function BouBou.open(config, folder)
         link.state.caption, link.state.mic = nil, nil
         s.cut, s.dirty = s.sent, true
         publish()
+    end
+
+    -- End this instance. The host treats unacknowledged work as lost.
+    function link.leave()
+        if closed then return end
+        closed, link.state = true, { ready = false, status = "left" }
+        if not s then return end
+        s.inbox = nil
+        if s.host == "" then return end
+        local opened, file = pcall(writer)
+        if not opened or not file then return end
+        pcall(file.write, file, header(s.load, s.pub + 1, s.host, s.through, s.cut)
+            .. '{"paused":true,"leave":true},"records":[]}\n')
+        pcall(file.close, file)
     end
 
     local function deliver(event)
@@ -597,6 +632,7 @@ function BouBou.open(config, folder)
         local ok, frame = pcall(json.decode, line)
         if not ok or not pcall(check, frame, s.through, s.sent) then return end
         local state = frame.state
+        if prepare and state.ready then return end
         if state.status == "reset" or (s.host ~= "" and s.host ~= host) then
             reopen("host_changed")
             return
@@ -650,6 +686,7 @@ function BouBou.open(config, folder)
 
     -- Call once per frame, including while paused. Omit key when ineligible.
     function link.tick(ms, paused, key, down, remember)
+        if closed then return end
         local gap = now and ms - now or 0
         now = ms
         if not s or gap < 0 or now - s.heard >= LOST then
@@ -657,6 +694,7 @@ function BouBou.open(config, folder)
         elseif s.ack < s.sent and now - s.waiting >= STALLED then
             reopen("delivery_stalled")
         end
+        if closed then return end
         if s.source and now >= s.source.expires then s.source = nil end
         local request, err
         paused = paused == true
@@ -672,7 +710,7 @@ function BouBou.open(config, folder)
             s.key = key and { key = key.key, mouse = key.mouse }
         end
         drain()
-        if now >= s.poll then
+        if not closed and now >= s.poll then
             local wasReady = link.state.ready
             local ok, line = pcall(read)
             if ok and line then receive(line) end
@@ -683,6 +721,7 @@ function BouBou.open(config, folder)
             end
             s.poll = now + (fast and FAST or IDLE)
         end
+        if closed then return end
         if not s.armed or stale then s.up, s.edge = nil, nil
         elseif not down then
             -- In PZ the game key state crosses the renderer and game updates.

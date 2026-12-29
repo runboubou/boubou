@@ -208,7 +208,10 @@ fn setup_requires_a_fresh_echo_and_retries_cannot_replace_the_selection() {
         (Waiting::Busy, "busy"),
         (Waiting::MissingFiles, "missing_files"),
         (Waiting::Memory, "waiting_for_memory"),
-        (Waiting::Download(170, 200), "loading"),
+        (Waiting::Download(170, 200), "downloading"),
+        (Waiting::Consent, "awaiting_approval"),
+        (Waiting::Verifying, "verifying"),
+        (Waiting::Resource, "waiting"),
         (Waiting::Paused, "paused"),
         (Waiting::Failed, "failed"),
     ] {
@@ -246,8 +249,24 @@ fn setup_requires_a_fresh_echo_and_retries_cannot_replace_the_selection() {
 #[test]
 fn setup_refuses_wrong_identity_unsupported_stages_voices_or_limits_before_loading() {
     let origin = MailboxKind::Shared("reader".into());
+    let mut budget = json!({"game":"reader","llm":LLM,"context_budget":{"total_tokens":512},
+        "max_output_tokens":64,"prepare_only":true});
+    let prepared = Setup::parse(budget.clone(), &origin).unwrap();
+    budget["prepare_only"] = false.into();
+    assert_eq!(
+        prepared.models,
+        Setup::parse(budget, &origin).unwrap().models
+    );
     for (config, field) in [
         (json!({"game":GAME,"llm":LLM}), "game"),
+        (
+            json!({"game":"reader","llm":LLM,"prepare_only":"yes"}),
+            "prepare_only",
+        ),
+        (
+            json!({"game":"reader","llm":LLM,"prepare_only":true,"instructions":"private"}),
+            "instructions",
+        ),
         (json!({"game":"reader"}), "selection"),
         (json!({"game":"reader","llm":"not-a-model"}), "llm"),
         (
@@ -291,6 +310,24 @@ fn setup_refuses_wrong_identity_unsupported_stages_voices_or_limits_before_loadi
         let result = Setup::parse(config, &origin).err().unwrap();
         assert_eq!(result["field"], field);
     }
+}
+
+#[test]
+fn rejecting_a_large_unknown_setup_field_fits_the_host_frame() {
+    let folder = Folder::new();
+    let mut game = new_game(&folder);
+    let request = hello("L", "reader").replace(
+        "\"game\":",
+        &format!(
+            "\"prepare_only\":true,\"{}\":0,\"game\":",
+            "x".repeat(HOST_BYTES)
+        ),
+    );
+    fs::write(folder.0.join("to_boubou.txt"), request).unwrap();
+    game.wait().unwrap();
+    let mail = read(&game);
+    assert_eq!(mail["state"]["status"], "failed");
+    assert_eq!(mail["state"]["field"], "config");
 }
 
 #[test]
