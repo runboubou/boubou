@@ -18,30 +18,24 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
-  # The team's own Mac runs the steps of `mac` first. It runs nothing from forks.
   team-mac:
-    if: github.event.pull_request.head.repo.id == github.repository_id
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
     permissions:
       contents: read
       statuses: read
-    outputs:
-      verified: ${{ steps.team.outputs.verified == 'true' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Ask the team's Mac
-        id: team
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -I -B .github/scripts/team_mac.py quality
+    uses: ./.github/workflows/team.yml
+    with:
+      check: mac/quality
+
+  team-linux:
+    permissions:
+      contents: read
+      statuses: read
+    uses: ./.github/workflows/team.yml
+    with:
+      check: linux/quality
 
   mac:
     needs: team-mac
-    # Only a pass on the team's Mac skips this job, never a failure to tell.
     if: ${{ !cancelled() && needs.team-mac.outputs.verified != 'true' }}
     runs-on: macos-15
     timeout-minutes: 30
@@ -94,6 +88,8 @@ jobs:
 
   # Checks that need neither a Mac nor a build.
   scripts:
+    needs: team-linux
+    if: ${{ !cancelled() && needs.team-linux.outputs.verified != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -118,6 +114,8 @@ jobs:
         run: python3 -B -m unittest discover -s tests
 
   linux:
+    needs: team-linux
+    if: ${{ !cancelled() && needs.team-linux.outputs.verified != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -149,6 +147,8 @@ jobs:
 
   # Build the standalone crates without Game Link, ALSA headers or inference workers.
   linux-native:
+    needs: team-linux
+    if: ${{ !cancelled() && needs.team-linux.outputs.verified != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -166,16 +166,21 @@ jobs:
           cargo build --locked --package boubou
           python3 -B tests/smoke/smoke.py target/debug/boubou
 
-  # Merging requires this check. A skipped or cancelled job fails it too, except the Mac's after a pass on the team's Mac.
+  # Only a verified result for this platform can replace its hosted checks.
   quality:
-    needs: [team-mac, mac, scripts, linux, linux-native]
+    needs: [team-mac, team-linux, mac, scripts, linux, linux-native]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Every job succeeded
+      - name: Every check passed
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          jq -e 'if ."team-mac".outputs.verified == "true" then del(.mac) else . end
-            | del(."team-mac") | all(.[]; .result == "success")' <<< "$NEEDS"
+          jq -e '
+            def passed($team; $jobs):
+              (if .[$team].result == "success" and .[$team].outputs.verified == "true"
+               then "skipped" else "success" end) as $expected
+              | all(.[$jobs[]]; .result == $expected);
+            passed("team-mac"; ["mac"]) and passed("team-linux"; ["scripts", "linux", "linux-native"])
+          ' <<< "$NEEDS"
