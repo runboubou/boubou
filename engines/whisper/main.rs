@@ -1,10 +1,10 @@
 //! Private speech recognition worker.
-#[path = "../recognition.rs"]
-mod audio;
 #[path = "../frames.rs"]
 mod frames;
 mod protocol;
 mod recognition;
+#[path = "../recognition_io.rs"]
+mod recognition_io;
 #[path = "../worker.rs"]
 mod worker;
 
@@ -16,7 +16,7 @@ fn main() -> std::process::ExitCode {
         let recognizer =
             recognition::Recognizer::load(&worker::asset(&mut args, true)?.1, languages)?;
         ensure!(args.next().is_none(), "Unexpected recognition resource");
-        audio::serve(protocol::READY, |pcm, hint, job| {
+        recognition_io::serve(protocol::READY, |pcm, hint, job| {
             recognizer.recognize(pcm, hint, job)
         })
     })
