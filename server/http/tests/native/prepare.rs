@@ -1,5 +1,6 @@
 use super::*;
 use boubou_runtime::activity::{Command, Control, Source};
+use std::io::{BufRead, BufReader};
 
 fn desktop(cache: &Path) -> Door {
     let runtime = Arc::new(Runtime::desktop(cache));
@@ -30,12 +31,12 @@ fn capabilities(link: &str) -> Value {
     body(&request(link, &text))
 }
 
-fn records(reply: &str) -> Vec<Value> {
+fn records(reply: impl BufRead) -> impl Iterator<Item = Value> {
     reply
         .lines()
+        .map(|line| line.unwrap())
         .filter(|line| line.starts_with('{'))
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+        .map(|line| serde_json::from_str(&line).unwrap())
 }
 
 fn eventually(ready: impl Fn() -> bool) {
@@ -47,21 +48,22 @@ fn eventually(ready: impl Fn() -> bool) {
 }
 
 /// A preparation of missing files that has begun to stream its wait for approval.
-fn waiting(link: &str) -> TcpStream {
+fn waiting(link: &str) -> BufReader<TcpStream> {
     let mut client = TcpStream::connect(address(link)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let body = json!({"operation": "transcription", "model": RECOGNIZER}).to_string();
     client.write_all(message(link, &body).as_bytes()).unwrap();
-    let mut reply = Vec::new();
-    while !reply.ends_with(b"{\"state\":\"waiting\"}\n") {
-        let mut byte = [0];
-        client.read_exact(&mut byte).unwrap();
-        reply.push(byte[0]);
-    }
-    assert!(reply.starts_with(b"HTTP/1.1 200 "));
-    client
+    let mut reply = BufReader::new(client);
+    let mut status = String::new();
+    reply.read_line(&mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 200 "));
+    assert_eq!(
+        records(&mut reply).find(|record| record["state"] != "verifying"),
+        Some(json!({"state": "waiting"}))
+    );
+    reply
 }
 
 #[test]
@@ -175,7 +177,10 @@ fn an_embedded_choice_is_prepared_without_approval() {
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
     assert!(reply.contains("\r\nContent-Type: application/x-ndjson\r\n"));
     assert!(reply.ends_with("\r\n0\r\n\r\n"), "{reply}");
-    assert_eq!(records(&reply).last(), Some(&json!({"state": "prepared"})));
+    assert_eq!(
+        records(reply.as_bytes()).last(),
+        Some(json!({"state": "prepared"}))
+    );
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 }
@@ -193,7 +198,7 @@ fn a_local_refusal_and_a_shutdown_each_end_the_stream_with_a_reason() {
     let link = &door.links.here;
     let activity = door.desk.upgrade().unwrap().runtime.activity.clone();
 
-    let client = waiting(link);
+    let mut client = records(waiting(link));
     let control = || activity.snapshot().entries.first()?.control;
     eventually(|| control().is_some());
     let entry = activity.snapshot().entries.remove(0);
@@ -201,22 +206,30 @@ fn a_local_refusal_and_a_shutdown_each_end_the_stream_with_a_reason() {
     assert_eq!(entry.name.as_deref(), Some("Reader"));
     assert!(!entry.active);
     let Control { token, .. } = control().unwrap();
-    // The state repeats while nobody answers.
-    thread::sleep(Duration::from_millis(1500));
+    // Runner verification can separate the initial wait from the consent prompt.
+    // Observe a repeated wait before cancelling, regardless of scheduling.
+    let mut was_waiting = true;
+    loop {
+        let state = client.next().unwrap();
+        let waiting = state == json!({"state": "waiting"});
+        if waiting && was_waiting {
+            break;
+        }
+        assert!(waiting || state == json!({"state": "verifying"}), "{state}");
+        was_waiting = waiting;
+    }
     assert!(activity.control(token, Command::Cancel));
-    let states = records(&exchange(client, ""));
-    assert_eq!(states[0], json!({"state": "waiting"}));
     assert_eq!(
-        states.last(),
-        Some(&json!({"state": "cancelled", "code": "cancelled"}))
+        client.last(),
+        Some(json!({"state": "cancelled", "code": "cancelled"}))
     );
     assert!(!activity.control(token, Command::Approve));
 
-    let client = waiting(link);
+    let client = records(waiting(link));
     drop(door);
     assert_eq!(
-        records(&exchange(client, "")).last(),
-        Some(&json!({"state": "failed", "code": "shutting_down"}))
+        client.last(),
+        Some(json!({"state": "failed", "code": "shutting_down"}))
     );
     fs::remove_dir_all(cache).unwrap();
 }
