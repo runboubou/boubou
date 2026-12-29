@@ -140,34 +140,6 @@ impl Job {
     }
 }
 
-#[cfg(all(test, unix))]
-#[test]
-fn polling_a_stalled_graph_cannot_extend_the_host_deadline() -> Result<()> {
-    use std::{io::ErrorKind, os::unix::net::UnixStream, time::Duration};
-    let (channel, mut host) = UnixStream::pair()?;
-    host.set_nonblocking(true)?;
-    let job = Job {
-        channel: File::from(std::os::fd::OwnedFd::from(channel)),
-        id: 1,
-        start: Instant::now() - Duration::from_secs(31),
-        progress: AtomicU64::new(0),
-    };
-    for _ in 0..3 {
-        assert!(!job.abort_requested());
-    }
-    let mut frame = [0; 8];
-    assert_eq!(
-        host.read(&mut frame).unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
-    assert!(!job.cancelled());
-    host.read_exact(&mut frame)?;
-    assert_eq!(parse(frame), (1, PROGRESS));
-    host.write_all(&header(1, CANCEL))?;
-    assert!(job.abort_requested());
-    Ok(())
-}
-
 pub fn serve(
     ready: &[u8],
     limit: usize,
@@ -231,5 +203,37 @@ pub fn main(serve: fn() -> Result<()>) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polling_a_stalled_graph_cannot_extend_the_host_deadline() -> Result<()> {
+        use std::{io::ErrorKind, os::unix::net::UnixStream, time::Duration};
+        let (channel, mut host) = UnixStream::pair()?;
+        host.set_nonblocking(true)?;
+        let job = Job {
+            channel: File::from(std::os::fd::OwnedFd::from(channel)),
+            id: 1,
+            start: Instant::now() - Duration::from_secs(31),
+            progress: AtomicU64::new(0),
+        };
+        for _ in 0..3 {
+            assert!(!job.abort_requested());
+        }
+        let mut frame = [0; 8];
+        assert_eq!(
+            host.read(&mut frame).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(!job.cancelled());
+        host.read_exact(&mut frame)?;
+        assert_eq!(parse(frame), (1, PROGRESS));
+        host.write_all(&header(1, CANCEL))?;
+        assert!(job.abort_requested());
+        Ok(())
     }
 }

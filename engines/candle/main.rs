@@ -149,26 +149,6 @@ fn reference<const RATE: u32>(wav: &[u8]) -> Result<Vec<f32>> {
     Ok(out.into_iter().map(|s| f32::from(s) / 32768.).collect())
 }
 
-#[test]
-fn reference_preserves_left_aligned_pcm_in_an_extensible_wav() -> Result<()> {
-    let mut wav = std::io::Cursor::new(Vec::new());
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 24000,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::new(&mut wav, spec)?;
-    writer.write_sample(1_i32 << 30)?;
-    writer.write_sample(-(1_i32 << 30))?;
-    writer.finalize()?;
-    let mut wav = wav.into_inner();
-    // 24 valid bits in a 32-bit container.
-    wav[38..40].copy_from_slice(&24_u16.to_le_bytes());
-    assert_eq!(reference::<24000>(&wav)?, [0.5, -0.5]);
-    Ok(())
-}
-
 fn qwen(
     [
         config,
@@ -304,4 +284,29 @@ fn voxcpm([config, model, tokenizer, vae]: [PathBuf; 4]) -> Result<()> {
         converter.finish(&mut pcm);
         speech::pcm(job, &pcm)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_preserves_left_aligned_pcm_in_an_extensible_wav() -> Result<()> {
+        let mut wav = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 24000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(&mut wav, spec)?;
+        writer.write_sample(1_i32 << 30)?;
+        writer.write_sample(-(1_i32 << 30))?;
+        writer.finalize()?;
+        let mut wav = wav.into_inner();
+        // 24 valid bits in a 32-bit container.
+        wav[38..40].copy_from_slice(&24_u16.to_le_bytes());
+        assert_eq!(reference::<24000>(&wav)?, [0.5, -0.5]);
+        Ok(())
+    }
 }
