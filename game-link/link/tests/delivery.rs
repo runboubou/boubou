@@ -749,6 +749,7 @@ fn a_full_background_queue_still_receives_a_press_and_yields_on_a_match() {
     ]);
     let mail = c.step();
     assert_eq!(mail["through"], n + 3);
+    let mail = finish_batch(&mut c, mail);
     assert_eq!(record(&mail, n + 2, "done")["code"], "busy");
     assert!(!count.cancelled());
     let edge = c.sample.unwrap().before + Duration::from_millis(60);
