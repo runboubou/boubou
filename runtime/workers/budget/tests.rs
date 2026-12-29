@@ -180,6 +180,7 @@ fn a_replaced_voice_returns_only_the_extra_charge() -> Result<()> {
     if passed_alone() {
         return Ok(());
     }
+    assert!(folder()?.starts_with(std::env::var_os("HOME").unwrap()));
     let mut worker = Command::new("worker");
     let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], &|| Ok(()))?
         .pop()

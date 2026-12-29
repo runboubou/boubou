@@ -58,6 +58,8 @@ jobs:
       # The tests spend most of their time waiting, so many more run at once than there are cores.
       - name: Test
         run: cargo test --locked --all-targets --all-features -- --test-threads="${RUST_TEST_THREADS:-16}"
+      - name: Test the app client against local HTTP fixtures
+        run: node --test server/examples/client.test.mjs
       - name: Minimum supported Rust version
         # Rust 1.91 on Apple silicon cannot compile the fp16 intrinsics used by the tensor backend.
         env:

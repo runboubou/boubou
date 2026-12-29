@@ -35,7 +35,21 @@ pub enum ResultPart {
     Capacity,
     Busy,
     MissingFiles,
+    Incompatible,
     Failed,
+}
+
+impl From<anyhow::Error> for ResultPart {
+    fn from(error: anyhow::Error) -> Self {
+        use crate::{InferenceError, Unavailable, models::pin::Incompatible};
+        match (error.downcast_ref(), error.downcast_ref()) {
+            (Some(Unavailable::Capacity), _) => Self::Capacity,
+            (Some(Unavailable::Busy), _) => Self::Busy,
+            (_, Some(InferenceError::MissingFiles)) => Self::MissingFiles,
+            _ if error.is::<Incompatible>() => Self::Incompatible,
+            _ => Self::Failed,
+        }
+    }
 }
 
 pub(super) struct Ticket(Arc<AtomicBool>);
@@ -212,19 +226,7 @@ impl Jobs {
                     if let Err(error) = run()
                         && !cancelled.load(Ordering::Acquire)
                     {
-                        use crate::{InferenceError, Unavailable};
-                        let _ = send(match error.downcast_ref() {
-                            Some(Unavailable::Capacity) => ResultPart::Capacity,
-                            Some(Unavailable::Busy) => ResultPart::Busy,
-                            None if matches!(
-                                error.downcast_ref(),
-                                Some(InferenceError::MissingFiles)
-                            ) =>
-                            {
-                                ResultPart::MissingFiles
-                            }
-                            None => ResultPart::Failed,
-                        });
+                        let _ = send(error.into());
                     }
                 }
             };

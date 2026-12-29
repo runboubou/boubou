@@ -25,7 +25,7 @@ use std::{
         mpsc::{self, RecvTimeoutError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -393,12 +393,16 @@ fn retried<T>(
             range.start,
             range.end - 1
         ));
-        // One second, then two.
-        for _ in 0..10 * retry {
+        // Measure elapsed time. A background task can sleep far longer than a tick.
+        let until = Instant::now() + Duration::from_secs(retry);
+        loop {
             check()?;
-            thread::sleep(TICK);
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            thread::sleep(TICK.min(left));
         }
-        check()?;
     }
     attempt(&mut range)
 }
@@ -1404,6 +1408,30 @@ mod tests {
         assert!(error.is::<crate::models::cache::Recheck>());
         assert_eq!(fs::read(&partial).unwrap(), b"abcd");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn retry_backoff_includes_time_spent_in_the_progress_check() -> Result<()> {
+        let checks = Cell::new(0);
+        let check = || {
+            if checks.get() == 0 {
+                thread::sleep(Duration::from_secs(1) + TICK);
+            }
+            checks.set(checks.get() + 1);
+            Ok(())
+        };
+        let mut attempts = 0;
+        retried("weights", 0..1, &check, |_| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(stream::Transient("disconnected").into());
+            }
+            Ok(())
+        })?;
+        assert_eq!(attempts, 2);
+        // The first check spans the entire delay. No more polling is needed.
+        assert_eq!(checks.get(), 1);
+        Ok(())
     }
 
     #[test]

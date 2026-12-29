@@ -636,7 +636,10 @@ impl State {
                     "input_too_long"
                 }
             }
-            ResultPart::Capacity | ResultPart::Busy | ResultPart::MissingFiles => part.failure(),
+            ResultPart::Capacity
+            | ResultPart::Busy
+            | ResultPart::MissingFiles
+            | ResultPart::Incompatible => part.failure(),
             _ => "transcription_failed",
         };
         let awaiting = self

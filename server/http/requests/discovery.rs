@@ -31,6 +31,8 @@ pub(super) fn capabilities(desk: &Desk) -> Value {
     let mut capabilities = json!({
         "object": "boubou.capabilities", "api_version": 3,
         "service": "boubou", "selection": "request", "models": "/v1/models",
+        "model_pins": if pin::supported() { &["bb1"][..] } else { &[] },
+        "generation": (allowed.generation && generation).then(|| json!({"path": GENERATE})),
         "detection": detector.filter(|_| allowed.detection).map(|model| json!({
             "model": model, "format": "wav", "channels": 1,
             "sample_rate_hz": 16000, "max_seconds": vad::MAX_SECONDS
@@ -56,6 +58,8 @@ pub(super) fn capabilities(desk: &Desk) -> Value {
     });
     if desk.prepares() {
         capabilities["prepare"] = PREPARE.into();
+    } else if !desk.runtime.is_desktop() {
+        capabilities["check"] = CHECK.into();
     }
     capabilities
 }
@@ -99,7 +103,7 @@ pub(super) fn models(desk: &Desk) -> Value {
             Model::Speech(_) => !allowed.speech,
             Model::Recognition(_) => !allowed.transcription,
             Model::Detector(_) => !allowed.detection,
-            Model::Generation(_) => true,
+            Model::Generation(_) => !allowed.generation,
         } {
             continue;
         }
@@ -153,10 +157,11 @@ pub(super) fn models(desk: &Desk) -> Value {
 }
 
 pub(super) fn voices(runtime: &Runtime, binding: &catalog::Bound<catalog::Speech>) -> Value {
+    let builtin = !pin::valid_id(binding.id());
     let voices = binding.variants().map(|voice| {
         let id = voice.voice();
         let mut name = id.to_owned();
-        if let Some(first) = name.get_mut(..1) {
+        if builtin && let Some(first) = name.get_mut(..1) {
             first.make_ascii_uppercase();
         }
         let languages = voice.languages().map(|code| {

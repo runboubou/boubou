@@ -94,14 +94,28 @@ fn running(port: u16) -> bool {
         return false;
     }
     use std::io::Read;
-    serde_json::from_reader::<_, serde_json::Value>(reply.take(65536)).is_ok_and(|v| {
-        v["service"] == "boubou"
-            && v["selection"] == "request"
-            && v["api_version"] == 3
-            && ["speech", "transcription", "detection", "realtime"]
-                .into_iter()
-                .all(|operation| v[operation].is_object())
-    })
+    serde_json::from_reader::<_, serde_json::Value>(reply.take(65536))
+        .is_ok_and(|v| offers_all(&v, supports_generation()))
+}
+
+#[cfg(unix)]
+fn supports_generation() -> bool {
+    use boubou_runtime::models::catalog::Model;
+    Model::supported().any(|m| matches!(m, Model::Generation(_)))
+}
+
+#[cfg(unix)]
+fn offers_all(v: &serde_json::Value, generator: bool) -> bool {
+    // A failed CUDA probe can leave audio available. Distinguish an explicit
+    // null from an older host that has never offered plain generation.
+    v["service"] == "boubou"
+        && v["selection"] == "request"
+        && v["api_version"] == 3
+        && (v["generation"]["path"] == crate::http::GENERATE
+            || !generator && v.get("generation").is_some_and(|g| g.is_null()))
+        && ["speech", "transcription", "detection", "realtime"]
+            .into_iter()
+            .all(|operation| v[operation].is_object())
 }
 
 pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBool) -> Result<()> {
@@ -208,6 +222,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn default_reuse_distinguishes_a_missing_generator_from_an_old_host() {
+        let mut host = serde_json::json!({
+            "service": "boubou", "selection": "request", "api_version": 3,
+            "speech": {}, "transcription": {}, "detection": {}, "realtime": {}
+        });
+        assert!(!offers_all(&host, false));
+        host["generation"] = serde_json::Value::Null;
+        assert!(offers_all(&host, false));
+        assert!(!offers_all(&host, true));
+        host["generation"] = serde_json::json!({"path": "/api/generate"});
+        assert!(offers_all(&host, true));
+        host["generation"]["path"] = "/other".into();
+        assert!(!offers_all(&host, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn the_default_probe_distinguishes_a_restricted_listener_before_model_load() {
         let cache = std::env::temp_dir().join(format!("boubou-desktop-api-{}", std::process::id()));
         let runtime = Arc::new(Runtime::new(&cache, false));
@@ -222,6 +253,10 @@ mod tests {
                 realtime: true,
                 ..Apis::default()
             }),
+            Some(Apis {
+                generation: false,
+                ..Apis::ALL
+            }),
             Some(Apis::ALL),
         ] {
             let options = Options {
@@ -231,7 +266,10 @@ mod tests {
             let door = Door::open(&options, &cache, runtime.clone()).unwrap();
             assert_eq!(
                 running(port(&door)),
-                apis.is_none_or(|apis| apis == Apis::ALL)
+                apis.is_none_or(|mut apis| {
+                    apis.generation |= !supports_generation();
+                    apis == Apis::ALL
+                })
             );
         }
         assert!(!cache.join("qwen").exists());

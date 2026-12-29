@@ -1,5 +1,7 @@
 //! Credentials end at the gateway. Only resolved choices and operation inputs reach Runtime.
+mod check;
 mod discovery;
+mod generation;
 mod native;
 mod prepare;
 mod realtime;
@@ -9,11 +11,14 @@ use boubou_runtime::parse_json;
 use boubou_runtime::{
     Unavailable,
     activity::{self, Operation, Source},
-    models::catalog::{self, Model, Unsupported},
+    models::{
+        catalog::{self, Model, Unsupported},
+        pin,
+    },
 };
 use serde_json::{Value, json};
 
-const MODEL_ERROR: &str = "Choose a supported model for this operation from /v1/models.";
+const MODEL_ERROR: &str = "Choose a model compatible with this operation.";
 const BACKEND_ERROR: &str = "Choose a backend offered for this model.";
 
 pub(super) struct Request<'a, 'h> {
@@ -132,8 +137,10 @@ impl Request<'_, '_> {
             }
             Route::Voices => return self.voices(&mut client, query),
             Route::Realtime => Source::Realtime,
-            Route::Prepare => Source::Preparation,
-            Route::Transcriptions | Route::Detections | Route::Speech => Source::Http,
+            Route::Prepare | Route::Check => Source::Preparation,
+            Route::Generate | Route::Transcriptions | Route::Detections | Route::Speech => {
+                Source::Http
+            }
         };
         let slot = if source == Source::Preparation {
             let Some(slot) = self.reserve() else {
@@ -175,7 +182,7 @@ impl Request<'_, '_> {
             }
         };
         if source == Source::Preparation {
-            return self.prepare(client, &body, &operation);
+            return self.setup(client, &body, &operation);
         }
         operation.run(|| self.standalone(client, path, kind, &body))
     }
@@ -189,7 +196,20 @@ impl Request<'_, '_> {
         body: &[u8],
     ) -> Result<()> {
         let boundary = match kind {
-            form::Content::Json => return self.speech(client, body),
+            form::Content::Json => {
+                let data = match parse_json(body) {
+                    Ok((data, None)) if data.is_object() => data,
+                    Ok((_, Some(key))) => {
+                        return self.bad(&mut client, &key, "Send each field only once.");
+                    }
+                    _ => return self.bad(&mut client, "body", "Expected a JSON object."),
+                };
+                return if path == GENERATE {
+                    self.generate(client, data)
+                } else {
+                    self.speech(client, data)
+                };
+            }
             form::Content::Multipart(boundary) => boundary,
         };
         let form = match form::parse(boundary, body) {
@@ -215,8 +235,9 @@ impl Request<'_, '_> {
                 return self.bad(&mut client, name, "Unsupported detection option.");
             }
             use boubou_runtime::{InferenceError, vad::Detection};
-            let binding = match catalog::detection(model, backend) {
-                Ok(binding) => binding,
+            let binding = match self.desk.runtime.resolve_id("detection", model, backend) {
+                Ok(Model::Detector(binding)) => binding,
+                Ok(_) => return self.unsupported(&mut client, Unsupported::Model),
                 Err(error) => return self.unsupported(&mut client, error),
             };
             let Some(_working) = self.begin() else {
@@ -261,14 +282,20 @@ impl Request<'_, '_> {
             );
         }
         if path == "/v1/audio/speech" {
-            let binding = match catalog::reference(model, backend) {
-                Ok(binding) => binding,
+            let binding = match self.desk.runtime.resolve_id("reference", model, backend) {
+                Ok(Model::Reference(binding)) => binding,
+                Ok(_) => return self.unsupported(&mut client, Unsupported::Model),
                 Err(error) => return self.unsupported(&mut client, error),
             };
             return self.reference_speech(client, binding, &form);
         }
-        let binding = match catalog::recognition(model, backend) {
-            Ok(binding) => binding,
+        let binding = match self
+            .desk
+            .runtime
+            .resolve_id("transcription", model, backend)
+        {
+            Ok(Model::Recognition(binding)) => binding,
+            Ok(_) => return self.unsupported(&mut client, Unsupported::Model),
             Err(cause) => return self.unsupported(&mut client, cause),
         };
         self.transcription(client, &binding, &form)

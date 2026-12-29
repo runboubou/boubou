@@ -3,8 +3,11 @@
 `boubou serve` exposes the same local API on Windows, macOS and Linux.
 Desktop starts it on Windows and macOS. Each connection owns its session.
 The app chooses the models, instructions, tools and memory policy.
-See the [model list and build steps](../engines/README.md), the
-[HTTP and handshake contract](http/openapi.json) and
+See the [HTTP and handshake contract](http/openapi.json),
+[model pin format](../runtime/models/README.md),
+[CLI guide](../cli/README.md),
+[Node client example](examples/README.md),
+[model list and build steps](../engines/README.md) and
 [Game Link](../game-link/README.md) for mods.
 
 ## Start a local server
@@ -16,12 +19,18 @@ boubou serve --headless
 ```
 
 The service listens on loopback port 2682 and loads no models at startup.
-Use `--apis` with any comma-separated selection of `speech`, `transcription`,
-`detection` and `realtime`. For example, `--apis realtime,transcription` offers
-Realtime with all its stages and separate file transcription. Use
-`--apis speech` for both speech inputs. A full list and an omitted list
-enable the same operations. Default service reuse requires all four
-operations and `api_version` 3.
+Use `--apis` with any comma-separated selection of `generation`, `speech`,
+`transcription`, `detection` and `realtime`. For example,
+`--apis realtime,transcription` offers Realtime with all its stages and
+separate file transcription. Use `--apis speech` for both speech inputs.
+A full list and an omitted list enable the same operations. Default service
+reuse requires `api_version` 3 and all operations available on this host.
+
+Each connection uses an HTTP/1.1 head of at most 8 KiB and 64 header fields.
+The listener serves up to 32 concurrent connections, including at most 8
+concurrent setup requests (`prepare` or `check`). JSON POST bodies allow up to
+64 KiB, multipart bodies allow up to 26 MiB and stalled uploads time out after
+30 seconds (`408 upload_timeout`).
 
 On macOS and Linux, `--headless --lan` allows authenticated
 HTTPS and WSS on a private network. Use `--require-key` to require the key
@@ -40,73 +49,120 @@ for the standalone CLI.
 
 ### Prepare models
 
-`boubou list` shows IDs for `boubou pull MODEL` and `boubou doctor MODEL`.
-Pull each model the app will request, then run `boubou serve --offline`.
-Set `BOUBOU_HOME` to choose a CLI cache. `pull` fetches missing files from
-Hugging Face. `doctor` verifies locally. Both accept `--backend` and, for
-speech, `--voice`. Run `boubou pull pocket-tts:english_2026-10 --voice marius`
-to prepare that voice. Neither command runs inference.
+`boubou list` shows built-in IDs, and short aliases such as `qwen3.5:2b` and
+`whisper` map to this build's tested defaults. For unlisted Hugging Face
+exports, author a `{"id":"bd1.…","pin":"bb1.…"}` record with `boubou pin`
+(see the [CLI guide](../cli/README.md) and
+[model pin format](../runtime/models/README.md)).
 
-Discovery reads file metadata only. `installed` can still be true after
-same-size corruption. For a stock reader, `installed` and `loaded` each cover
-any voice on that binding. Check `installed` for the requested voice in
-`GET /v1/audio/voices?model=…` before using it offline. For native workers,
+On a standalone host, run `boubou pull` with a built-in name, short alias or
+`@record.json` for each model the app will request, then run
+`boubou serve --offline`. Run `boubou pull --offline @record.json` to restore
+a stored `bd1.` record from verified cached files. Set `BOUBOU_HOME` to choose
+a CLI cache. `doctor` verifies cached files and eligibility locally. Both
+accept `--backend` and, for speech, `--voice`. Run
+`boubou pull pocket-tts:english_2026-10 --voice marius` to prepare that voice.
+Neither command runs inference. Unlisted models on a standalone server remain
+local-only even when the server downloads built-in models on demand.
+
+`GET /v1/models` lists built-in catalog entries only and reads file metadata.
+`installed` can still be true after same-size corruption. For a stock reader,
+`installed` and `loaded` each cover any voice on that binding.
+`GET /v1/audio/voices?model=…` accepts built-in names, short aliases or stored
+`bd1.` IDs and reports `installed` per declared speaker. For native workers,
 `loaded` means the worker has opened the model and reported readiness.
+
+### Readiness and trusted hosts
+
+Start from the intended trusted origin (`https://` or loopback `http://`,
+optionally ending in `/v1`). Read `GET /v1/capabilities` on that origin.
+Verify `object` (`boubou.capabilities`), `service` (`boubou`), `api_version`
+(`3`), a non-null entry for the requested operation (with `path` set to
+`/api/generate` for `generation`), `"bb1"` in `model_pins` when using pinned
+records, and the advertised readiness route. An empty `model_pins` array means
+this host offers built-in models only. On a keyed listener, on Windows or from
+JavaScript `fetch` (including Node), send `Authorization: Bearer <key>` on
+every call, including discovery. Stop before sending prompts or recordings on
+older or incompatible hosts, `401 invalid_api_key`, refusal, cancellation or
+an uncertain outcome.
+
+```sh
+host=http://127.0.0.1:2682
+curl -q -sS "$host/v1/capabilities"
+```
+
+`prepare` and `check` are mutually exclusive. Calling the unadvertised route
+returns `404 not_found`. Both accept flat UTF-8 JSON string fields with unique
+keys and `operation` set to `generation`, `transcription`, `detection`,
+`speech` or `realtime`. Single-operation selections take `model`, optional
+`backend` and, for built-in or pinned `speech`, optional exact declared `voice`
+(omit `voice` for reference speech). Realtime selections take the requested
+stages (`stt`, `llm`, `tts`, `vad`, `turn`), their `*_backend` fields and
+optional `voice`. Both reject content, URLs, paths, unknown fields and
+duplicate keys with `400 invalid_request`.
+
+| Route | Host | Model identifiers | Behavior | Expected 200 response |
+| --- | --- | --- | --- | --- |
+| `POST /v1/models/prepare` | Desktop loopback | Built-in names, short aliases, full `bb1.` pins | Verifies assets, asks Desktop once for missing bytes, stores canonical pins by `bd1.` ID | Chunked NDJSON ending in `{"state":"prepared"}` |
+| `POST /v1/models/check` | Standalone `boubou serve` | Built-in names, short aliases, stored `bd1.` IDs | Verifies stored records, worker availability, eligibility and local files with zero downloads, mutations or worker launches | JSON `{"status":"ready"}` |
+
+Over HTTP, full `bb1.` pins are accepted only at `POST /v1/models/prepare`.
+`POST /v1/models/check`, `/api/generate`, `/v1/audio/*`, `/v1/audio/voices`
+and `/v1/realtime` accept built-in names, short aliases or stored `bd1.` IDs
+and reject full `bb1.` pins with `400 invalid_request`.
+`POST /v1/models/prepare` rejects stored `bd1.` IDs, `@file` paths and Hub
+URLs with `400 invalid_request`. Sending short `bd1.` IDs on content routes
+avoids
+putting pins in the `/v1/realtime` URL. Check the full encoded request head
+against 8 KiB and the setup body against 64 KiB, including other fields.
+
+Both setup routes report pre-stream HTTP errors with `error.code` and
+`error.param`.
+
+| Status | `error.code` | Cause |
+| --- | --- | --- |
+| `400` | `invalid_request` | Bad JSON, duplicate keys, disallowed fields or identifiers, invalid voice or operation omitted from `--apis` |
+| `400` | `unsupported_model` or `unsupported_backend` | Model or backend incompatible with the operation |
+| `404` | `not_found` | Unadvertised setup route on this host |
+| `409` | `busy` | All 8 concurrent setup slots are occupied |
+| `413` | `body_too_large` | JSON body exceeds 64 KiB |
+| `503` | `missing_files` | Unstaged assets or missing/corrupt record on `check` (`error.param` names `model` or the Realtime stage and `error.message` gives the operator `boubou pull` command) |
+| `503` | `runner_unavailable` | Missing worker or selection exceeding physical capacity |
+| `503` | `shutting_down` | Service is stopping |
+
+See the [Node client example](examples/README.md) for a runnable client that
+handles discovery, `prepare`, `check` and content upload.
 
 #### Desktop preparation
 
-Prepare once per trusted host and selection when enabling the feature,
-before sending recordings or text. Prepare again after changing hosts,
-models, backends or voices, or after `missing_files`. Desktop content requests
-never download files, even during Realtime startup or a voice change.
+Desktop loopback with local controls advertises
+`"prepare": "/v1/models/prepare"`. Prepare once per trusted host and selection
+before sending prompts or recordings. Missing bytes for that selection require
+one local approval in the Desktop menu bar or tray. Once prepared, verified
+files and stored `bd1.` records persist across restarts with zero repeat
+transfers or approvals. Prepare again after changing hosts, models, backends
+or voices, or after `missing_files`. Desktop content requests never download
+files, even during Realtime startup or a voice change.
 
-Check `GET /v1/capabilities` on that origin. Only Desktop loopback with local
-controls advertises `"prepare": "/v1/models/prepare"`. Check that the requested
-operation is enabled too. If it is null, check `--apis` before proceeding.
-The examples use native macOS loopback defaults. On a keyed listener
-or from JavaScript `fetch`, including Node, send `Authorization: Bearer <key>`
-on every call, including discovery.
-Resolve a `401 invalid_api_key` before sending input.
-
-```sh
-api=http://127.0.0.1:2682/v1
-curl -q -sS "$api/capabilities"
-```
-
-If preparation is absent or the client accepts only a URL, stage the files
-on that host separately or explain the limitation before accepting input.
-Standalone `serve` omits preparation. It can download during inference on
-macOS and Linux unless started [offline](#prepare-models). A URL alone cannot supply
-the required Windows key or guarantee a single upload.
-
-Send one selection to `POST /v1/models/prepare` as up to 64 KiB of flat JSON
-string fields. Use `operation` and `model` with optional `backend` for
-`transcription`, `detection` or `speech`. Include a selected built-in `voice`
-for speech. Reference speech needs no recording here. For `realtime`, use
-the selected stages (`stt`, `llm`, `tts`, `vad`, `turn`), their `*_backend`
-fields and optional built-in `voice`. Omit content, paths, URLs and other
-options.
-
-For dictation, prepare the recognizer.
+For dictation, prepare a built-in name or full `bb1.` pin, then send the short
+ID with the recording.
 
 ```sh
-curl -q -iNsS "$api/models/prepare?app_name=Dictation" \
+curl -q -iNsS "$host/v1/models/prepare?app_name=Dictation" \
   -H 'Content-Type: application/json' -H 'Accept: application/x-ndjson;approval=1' \
-  -d '{"operation":"transcription","model":"whisper-base"}'
+  -d '{"operation":"transcription","model":"bb1.…"}'
 ```
 
 For reading, prepare the selected voice.
 
 ```sh
-curl -q -iNsS "$api/models/prepare?app_name=Reader" \
+curl -q -iNsS "$host/v1/models/prepare?app_name=Reader" \
   -H 'Content-Type: application/json' -H 'Accept: application/x-ndjson;approval=1' \
   -d '{"operation":"speech","model":"pocket-tts:english_2026-10","voice":"alba"}'
 ```
 
-Check the HTTP status and response `Content-Type`. A Realtime selection
-that exceeds physical capacity returns `503 runner_unavailable` with the
-reason before streaming. On 200, read one JSON record per line. Show the
-latest `state`, which may repeat during a long wait.
+Check the HTTP status and response `Content-Type`. On 200, read one JSON record
+per line. Show the latest `state`, which may repeat during a long wait.
 
 | Response type | Meaning of the wait |
 | --- | --- |
@@ -121,17 +177,18 @@ withdraws only this request.
 Continue **only after `{"state":"prepared"}`** for that selection. This
 confirms verified files and reserves no worker, capacity or session.
 Realtime also needs `session.created` and any required `session.updated`.
-Send each recording or passage once, using the same selection.
+Send each prompt, recording or passage once with the short `bd1.` ID or
+built-in name.
 
 ```sh
 # After the dictation selection is prepared
-curl -q -sS "$api/audio/transcriptions?app_name=Dictation" \
-  -F model=whisper-base -F file=@note.wav
+curl -q -sS "$host/v1/audio/transcriptions?app_name=Dictation" \
+  -F model=bd1.… -F file=@note.wav
 ```
 
 ```sh
 # After the reading selection is prepared
-curl -q -sS --fail-with-body "$api/audio/speech?app_name=Reader" \
+curl -q -sS --fail-with-body "$host/v1/audio/speech?app_name=Reader" \
   -H 'Content-Type: application/json' \
   -d '{"model":"pocket-tts:english_2026-10","voice":"alba","input":"Chapter one."}' \
   -o chapter.part
@@ -145,24 +202,92 @@ Disable automatic client retries. Only an explicit `409 busy` from
 `/v1/models/prepare` permits bounded backoff. Preserve HTTP errors and terminal
 codes. A `cancelled` record carries `cancelled`. A `failed` record carries
 `download_failed`, `insufficient_space`, `verification_failed`,
-`runner_unavailable` or `shutting_down`. After refusal, cancellation, failure
-or loss of the stream before a terminal record, wait for a deliberate retry
-of the selection alone. A lost response can hide a cancellation.
+`runner_unavailable`, `unsupported_model` or `shutting_down`. After refusal,
+cancellation, failure or loss of the stream before a terminal record, wait for
+a deliberate retry of the selection alone. A lost response can hide a
+cancellation.
+
+#### Standalone check
+
+Standalone `boubou serve` advertises `"check": "/v1/models/check"`. After the
+operator stages the model on that host, post the exact intended selection with
+built-in names, short aliases or stored `bd1.` IDs and require `200 OK` with
+`{"status":"ready"}` before uploading private input.
+
+```sh
+curl -q -sS "$host/v1/models/check" \
+  -H 'Content-Type: application/json' \
+  -d '{"operation":"generation","model":"bd1.…"}'
+```
+
+Expected response.
+
+```json
+{"status":"ready"}
+```
+
+Continue to the operation route with that same `bd1.` ID, backend and voice.
+Readiness confirms local verification at that moment and reserves no worker or
+capacity. Recheck after host, model, backend or voice changes.
 
 ### Desktop activity
 
-Audio POSTs, preparation requests and Realtime upgrades accept an optional `app_name` query
-parameter, such as `?app_name=Dictation`. Use a public label because
-clients may log URLs. Send it once, up to 64 UTF-8 bytes, without control
-characters. Absent, blank, repeated or invalid labels appear anonymously.
-BouBou keeps labels in memory for display only. They never grant access
-or identify which request to control.
+`/api/generate`, audio POSTs, setup requests (`prepare` and `check`) and
+Realtime upgrades accept an optional `app_name` query parameter, such as
+`?app_name=Dictation`. Use a public label because clients may log URLs. Send
+it once, up to 64 UTF-8 bytes, without control characters. Absent, blank,
+repeated or invalid labels appear anonymously. BouBou keeps labels in memory
+for display only. They never grant access or identify which request to control.
 
 Desktop reports processing and delivery separately from connection and
 preparation. An idle session or an upload still defers maintenance.
 When another process owns port 2682, Desktop reports its API activity as
 unknown. Game Link keeps running. Desktop retries and serves new requests
 once the port is free.
+
+## Plain generation
+
+`POST /api/generate` runs one prompt on a ready model without opening a
+Realtime session. The route sits at the listener root outside `/v1`, is
+advertised in `GET /v1/capabilities` as `generation.path` and honors
+`--apis generation`. It uses the same Runtime rendering, sampling defaults,
+context checks and admission as a one-turn `boubou run` command. It follows
+the listener's authentication, `app_name` and cancellation rules. It has no
+history, system prompt, tools, chat route or model management operations.
+
+Send a JSON object with unique keys (`model`, nonblank `prompt`, optional
+`backend` and optional boolean `stream`). Unsupported keys or values return
+`400 invalid_request`.
+
+For one buffered JSON object, set `"stream":false`.
+
+```sh
+curl -sS http://127.0.0.1:2682/api/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.5:2b","prompt":"Explain gravity","stream":false}'
+```
+
+Example `200 OK` response (`Content-Type: application/json` and
+`Boubou-Backend`).
+
+```json
+{"model":"qwen3.5:2b","response":"Gravity is the attraction between masses.","done":true,"done_reason":"stop"}
+```
+
+Omitting `stream` or setting `"stream":true` returns `200 OK` with
+`Content-Type: application/x-ndjson`, `Boubou-Backend` and ordered
+`{"model":"…","response":"…","done":false}` chunks followed by
+`{"model":"…","response":"","done":true,"done_reason":"stop"}` (or
+`"length"`). Both modes echo the requested `model` value.
+
+An empty stream or one ending without `done:true` never implies success.
+Errors before the first output return JSON with `x-should-retry: false`,
+including `400 invalid_request` (blank or context-overflowing `prompt`),
+`400 unsupported_model`, `400 unsupported_backend`, `409 busy`,
+`500 inference_failed`, `503 missing_files`, `503 insufficient_capacity`,
+`503 runner_unavailable`, `503 shutting_down` and `504 runner_timeout`. Once
+streaming starts, a failure closes the connection without a final chunk or a
+`done:true` record.
 
 ## Standalone speech
 
@@ -251,8 +376,9 @@ requests allow 26 MiB including form overhead or 64 KiB for built-in JSON.
 The same output options apply. For example, add `-F response_format=pcm
 -F stream=true` for chunked PCM. Valid form controls are `true` or `false`
 for `stream`, a number equal to 1 for `speed`, `audio` for `stream_format`
-and blank `instructions`. Only built-in models support `GET /v1/audio/voices`,
-Realtime and Game Link. Sending the wrong input kind returns
+and blank `instructions`. Use a built-in or pinned speech model for
+`GET /v1/audio/voices`, Realtime or Game Link. These interfaces do not
+accept a reference recording. Sending the wrong input kind returns
 `unsupported_model` before backend selection.
 
 Apps handle recording, consent, storage and sharing. Call transcription
@@ -276,8 +402,11 @@ ws://127.0.0.1:2682/v1/realtime?stt=whisper-base&llm=Qwen3.5-4B-Q4_K_M&tts=pocke
 
 Omit unused stages. For text alone, send only `llm`. To require
 a backend, add `stt_backend`, `llm_backend` or `tts_backend` alongside its
-model. BouBou checks credentials, model selection and physical memory
-before upgrading. Downloads and loading happen after the upgrade.
+model. For pinned stages, prepare full `bb1.` pins first and pass their short
+`bd1.` IDs in the query string. BouBou checks credentials, stored records,
+model selection and physical memory before upgrading (returning
+`503 missing_files` for a missing record and `503 insufficient_capacity` when
+capacity is exceeded). Downloads and loading happen after the upgrade.
 Wait for `session.created` and check the models and backends in its
 `session` object. Reconnect to change them.
 
@@ -511,8 +640,9 @@ Game Link also applies `timeout_ms` to background requests. After cancellation,
 Runtime waits up to 500 ms for a reset before retiring an unresponsive
 decoder. A clean standalone worker can stay idle for five minutes.
 
-Audio POST errors include `x-should-retry: false`, exposed through CORS,
-even before the upload starts or without the `/v1` prefix.
+Content POST errors (`/api/generate` and audio routes) include
+`x-should-retry: false`, exposed through CORS, even before the upload starts
+or without the `/v1` prefix.
 `100 Continue` only admits the upload.
 Never replay content automatically, including after a 408, 409, 5xx or a
 lost response. The client may never receive the header and the request

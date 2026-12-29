@@ -298,6 +298,60 @@ fn paused_setup_needs_a_fresh_idle_echo_and_cannot_take_the_session() {
 }
 
 #[test]
+fn paused_pins_stop_at_files_ready_and_a_direct_load_echoes_only_ids() {
+    let activity = Activity::default();
+    let folder = Folder::new();
+    let input = folder.0.join("to_boubou.txt");
+    let mut group = DesktopGroup::new(vec![folder.0.clone()], |_| true);
+    let llm = pin("llm", "");
+    let setup = hello("S", "reader")
+        .replace(LLM, &llm.pin)
+        .replace("\"game\":", "\"prepare_only\":true,\"game\":")
+        .replace("\"paused\":false", "\"paused\":true");
+    fs::write(&input, setup).unwrap();
+    poll(&mut group, &activity);
+    let host = answer(&folder, "S", "setup");
+    assert!(group.prepare(false).is_none());
+    let send = |n, state: Value| {
+        fs::write(&input, frame("S", n, &host, 0, 0, &state, &[])).unwrap();
+    };
+    send(2, json!({"paused":true}));
+    poll(&mut group, &activity);
+    let (pending, models, _operation) = group.prepare(false).unwrap();
+    assert_eq!(pending, host);
+    assert_eq!(models.fields()["llm"], llm.id);
+    group.finish_files(&host, Waiting::FilesReady).unwrap();
+    poll(&mut group, &activity);
+    assert_eq!(answer(&folder, "S", "files_ready"), host);
+    send(3, json!({"paused":false}));
+    poll(&mut group, &activity);
+    assert!(group.active().is_none() && group.prepare(false).is_none());
+    send(4, json!({"paused":false,"leave":true}));
+    poll(&mut group, &activity);
+
+    let stt = pin("stt", "");
+    let voice = "A new voice 😃";
+    let tts = pin("tts", voice);
+    let client = Client::open(json!({
+        "llm":llm.pin, "stt":stt.pin, "tts":tts.pin, "voice":voice,
+        "context_budget":{"total_tokens":2048}, "max_output_tokens":128,
+        "output_modalities":["text"], "instructions":"private"
+    }));
+    let reply = read(&client.game);
+    let session = &reply["state"]["session"];
+    assert_eq!(session["llm"], llm.id);
+    assert_eq!(session["stt"], stt.id);
+    assert_eq!(session["tts"], tts.id);
+    assert_eq!(session["audio"]["output"]["voice"], voice);
+    assert_eq!(session["context_budget"]["total_tokens"], 2048);
+    assert_eq!(session["max_output_tokens"], 128);
+    assert_eq!(session["output_modalities"], json!(["text"]));
+    for hidden in ["bb1.", "test/export", "private"] {
+        assert!(!reply.to_string().contains(hidden));
+    }
+}
+
+#[test]
 fn a_memory_wait_allows_another_game_to_prepare_and_play() {
     let activity = Activity::default();
     let folders = [Folder::new(), Folder::new()];

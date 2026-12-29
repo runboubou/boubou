@@ -281,7 +281,21 @@ fn write_peak(record: &File, peak: u64) -> Result<()> {
     Ok(())
 }
 
+/// A fixture resizes a private record without reserving the real model's memory.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn test_record(path: &Path, model: &Model) -> Result<File> {
+    let record = File::create_new(path)?;
+    write_peak(&record, model.peak())?;
+    Ok(record)
+}
+
 fn folder() -> Result<PathBuf> {
+    // Windows known folders ignore HOME. Honor the isolated test process's
+    // data directory so a lock test cannot block another test or a live app.
+    #[cfg(all(test, windows))]
+    if let Some(root) = std::env::var_os("XDG_DATA_HOME") {
+        return Ok(PathBuf::from(root).join("boubou/workers"));
+    }
     Ok(dirs::data_local_dir()
         .context("Cannot find a folder for BouBou's data")?
         .join("boubou/workers"))

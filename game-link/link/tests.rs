@@ -42,6 +42,50 @@ fn read(game: &Game) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+pub(super) fn pin(stage: &str, voice: &str) -> boubou_runtime::models::pin::Record {
+    use boubou_runtime::models::pin::{Manifest, Origin, Part};
+    let (reader, variant, files): (_, _, &[(&str, &str)]) = match stage {
+        "llm" => ("qwen35", "2b", &[("weights", "model-Q4_K_M.gguf")]),
+        "stt" => ("whisper", "tiny", &[("weights", "ggml-tiny-q8_0.bin")]),
+        "tts" => (
+            "kokoro",
+            "en",
+            &[
+                ("graph", "onnx/model.onnx"),
+                ("tokenizer", "tokenizer.json"),
+                ("voice", "voices/af_test.bin"),
+            ],
+        ),
+        _ => unreachable!(),
+    };
+    Manifest {
+        reader: reader.into(),
+        variant: variant.into(),
+        sources: vec![Origin {
+            repo: "test/export".into(),
+            revision: "a".repeat(40),
+        }],
+        files: files
+            .iter()
+            .enumerate()
+            .map(|(index, &(role, path))| Part {
+                role: role.into(),
+                source: 0,
+                path: path.into(),
+                size: 1,
+                sha256: format!("{index:064x}"),
+            })
+            .collect(),
+        voices: if stage == "tts" {
+            vec![voice.into()]
+        } else {
+            vec![]
+        },
+    }
+    .record()
+    .unwrap()
+}
+
 fn hello(load: &str, game: &str) -> String {
     let config = json!({"game":game,"llm":LLM});
     format!(

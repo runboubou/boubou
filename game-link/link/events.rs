@@ -158,7 +158,11 @@ impl Binding {
                 let mut session = self.setup.as_ref().unwrap().models.fields();
                 description.write_parameters(&mut session);
                 self.ready = Some(session);
-                self.out.configure(&self.load, &self.host, self.state());
+                if !self.out.configure(&self.load, &self.host, self.state()) {
+                    self.ready = None;
+                    self.setup = Err(json!({"code":"invalid_request","field":"config"}));
+                    self.activated = false;
+                }
                 self.dirty = true;
                 return Ok(());
             }

@@ -108,7 +108,7 @@ pub fn supported() -> impl Iterator<Item = Model> {
 
 #[derive(clap::Args)]
 pub struct Serve {
-    /// Offer only the listed operations (speech, transcription, detection, realtime), separated by commas.
+    /// Offer only the listed operations (generation, speech, transcription, detection, realtime), separated by commas.
     #[arg(long, value_name = "LIST", value_parser = operations)]
     apis: Option<Apis>,
     /// Use cached assets only. Never download.
@@ -138,13 +138,14 @@ fn operations(list: &str) -> Result<Apis, String> {
     let mut apis = Apis::default();
     for name in list.split(',') {
         let named = match name {
+            "generation" => &mut apis.generation,
             "speech" => &mut apis.speech,
             "transcription" => &mut apis.transcription,
             "detection" => &mut apis.detection,
             "realtime" => &mut apis.realtime,
             _ => {
                 return Err(
-                    "list speech, transcription, detection or realtime, separated by commas".into(),
+                    "list generation, speech, transcription, detection or realtime, separated by commas".into(),
                 );
             }
         };
@@ -276,20 +277,36 @@ pub fn doctor(selection: Selection, cache: &Path) -> Result<()> {
 
 #[test]
 fn filters_name_each_operation_once() {
-    let parse =
-        |list| operations(list).map(|a| (a.speech, a.transcription, a.detection, a.realtime));
-    assert_eq!(parse("speech"), Ok((true, false, false, false)));
-    assert_eq!(parse("transcription"), Ok((false, true, false, false)));
-    assert_eq!(parse("detection"), Ok((false, false, true, false)));
-    assert_eq!(parse("realtime"), Ok((false, false, false, true)));
+    let parse = |list| {
+        operations(list).map(|a| {
+            (
+                a.speech,
+                a.transcription,
+                a.detection,
+                a.realtime,
+                a.generation,
+            )
+        })
+    };
+    assert_eq!(parse("speech"), Ok((true, false, false, false, false)));
+    assert_eq!(
+        parse("transcription"),
+        Ok((false, true, false, false, false))
+    );
+    assert_eq!(parse("detection"), Ok((false, false, true, false, false)));
+    assert_eq!(parse("realtime"), Ok((false, false, false, true, false)));
+    assert_eq!(parse("generation"), Ok((false, false, false, false, true)));
     assert_eq!(
         parse("transcription,speech"),
-        Ok((true, true, false, false))
+        Ok((true, true, false, false, false))
     );
-    assert_eq!(parse("speech,realtime"), Ok((true, false, false, true)));
+    assert_eq!(
+        parse("speech,realtime,generation"),
+        Ok((true, false, false, true, true))
+    );
     for refused in [
         "",
-        "generation",
+        "chat",
         "realtime,detection,realtime",
         "speech,speech",
         "speech,,transcription",

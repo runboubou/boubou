@@ -1,7 +1,7 @@
 //! One WebSocket drives one Rust session. Audio is base64 only on this wire.
 use super::*;
 use boubou_runtime::{
-    models::catalog::{Selection, SelectionError},
+    models::catalog::SelectionError,
     realtime::{Command, Event, Output},
 };
 mod wire;
@@ -26,16 +26,18 @@ impl Request<'_, '_> {
     /// Names the stage field to correct.
     pub(super) fn unselected(&self, client: &mut impl Write, error: SelectionError) -> Result<()> {
         if let Some(reason) = error.hardware {
-            return self.unsupported(client, Unsupported::Hardware(reason));
+            return self.hardware(client, Some(error.field), reason);
         }
         let reason = match error.code {
+            "missing_files" => return self.missing_record(client, error.field),
             "unsupported_model" => MODEL_ERROR,
             "unsupported_backend" => BACKEND_ERROR,
-            _ if error.field == "voice" => {
-                "Specify one built-in voice offered by the selected tts backend."
-            }
+            _ if error.field == "voice" => "Specify one voice offered by the selected tts backend.",
             _ if matches!(error.field, "vad" | "turn") => {
                 "Name one detector per stage with a transcription model (stt)."
+            }
+            _ if matches!(error.field, "llm" | "tts" | "stt") => {
+                "Name each stage once. Use a built-in name, a pin for Desktop preparation or its ID for a check or upgrade."
             }
             _ => "Name each stage once and specify a backend only with its model.",
         };
@@ -50,7 +52,7 @@ impl Request<'_, '_> {
     ) -> Result<()> {
         let fields = form_urlencoded::parse(query.as_bytes())
             .filter(|(key, _)| key != "key" && key != "app_name");
-        let selection = match Selection::resolve(fields) {
+        let selection = match self.desk.runtime.resolve_ids(fields) {
             Ok(selection) => selection,
             Err(error) => return self.unselected(&mut client, error),
         };

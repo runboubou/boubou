@@ -1,18 +1,10 @@
 //! Run this test executable as the peer on a real private worker channel.
 use super::*;
 use crate::protocol::frames::{CANCEL, INVALID_INPUT};
-#[cfg(unix)]
-use std::os::{fd::FromRawFd, unix::net::UnixStream};
-use std::{env, thread};
-
-const CHILD: &str = "BOUBOU_TEST_READER";
+use std::thread;
 
 pub(super) fn start() -> Result<Server> {
-    let mut command = Server::command(env::current_exe()?);
-    command
-        .args(["--exact", thread::current().name().unwrap()])
-        .env(CHILD, "1");
-    crate::workers::test_worker(command)
+    crate::test_support::test_worker(None)
 }
 
 pub fn loaded() -> Result<Server> {
@@ -22,16 +14,8 @@ pub fn loaded() -> Result<Server> {
 }
 
 pub fn responding() -> Result<bool> {
-    if env::var_os(CHILD).is_none() {
+    let Some(mut pipe) = crate::test_support::worker_pipe()? else {
         return Ok(false);
-    }
-    #[cfg(unix)]
-    // SAFETY: the parent passes one connected socket on descriptor four.
-    let mut pipe = unsafe { UnixStream::from_raw_fd(4) };
-    #[cfg(windows)]
-    let mut pipe = {
-        use std::os::windows::io::AsHandle;
-        std::fs::File::from(std::io::stdin().as_handle().try_clone_to_owned()?)
     };
     pipe.write_all(READY)?;
     loop {

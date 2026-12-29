@@ -262,7 +262,7 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
 
     let unknown = |model| form(&wav, &[("model", model)]);
     for (path, body) in [
-        ("/v1/audio/detections", unknown("silero")),
+        ("/v1/audio/detections", unknown("silero-unknown")),
         ("/v1/audio/transcriptions", unknown("whisper-1")),
     ] {
         refused(

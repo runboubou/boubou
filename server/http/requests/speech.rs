@@ -2,7 +2,7 @@ use super::*;
 use boubou_runtime::tts::Sample;
 
 pub(super) enum Voice<'a> {
-    BuiltIn(&'a catalog::Bound<catalog::Speech>, Option<&'a str>),
+    Named(&'a catalog::Bound<catalog::Speech>, Option<&'a str>),
     Reference(Sample<'a>),
 }
 
@@ -27,15 +27,27 @@ impl Request<'_, '_> {
         )
     }
 
+    pub(super) fn hardware(
+        &self,
+        client: &mut impl Write,
+        field: Option<&str>,
+        reason: &str,
+    ) -> Result<()> {
+        let (status, mut error) = Refusal::RunnerUnavailable.details();
+        error["message"] = reason.into();
+        error["param"] = field.into();
+        self.send(client, status, json!({"error": error}))
+    }
+
     pub(super) fn unsupported(&self, client: &mut impl Write, cause: Unsupported) -> Result<()> {
         match cause {
-            Unsupported::Hardware(reason) => self.send(
+            Unsupported::Invalid => self.bad(
                 client,
-                "503 Service Unavailable",
-                json!({"error":{
-                    "type":"server_error","code":"runner_unavailable","param":"llm","message":reason
-                }}),
+                "model",
+                "Use a built-in name, a full pin for preparation or a prepared ID for other requests.",
             ),
+            Unsupported::Missing => self.missing_record(client, "model"),
+            Unsupported::Hardware(reason) => self.hardware(client, Some("model"), reason),
             Unsupported::Model => {
                 self.option_error(client, "model", "unsupported_model", MODEL_ERROR)
             }
@@ -45,6 +57,33 @@ impl Request<'_, '_> {
             Unsupported::Voice => {
                 self.bad(client, "voice", "Choose a voice offered by this backend.")
             }
+        }
+    }
+
+    pub(super) fn missing_record(&self, client: &mut impl Write, field: &str) -> Result<()> {
+        let message = if self.desk.runtime.is_desktop() {
+            "The model record is missing or corrupt. Prepare the original pin again."
+        } else {
+            "The model record is missing or corrupt. Run `boubou pull @file` on the server with the original record."
+        };
+        self.send(
+            client,
+            "503 Service Unavailable",
+            json!({"error":{
+                "type":"server_error","code":"missing_files","param":field,"message":message
+            }}),
+        )
+    }
+
+    fn speaker(
+        &self,
+        model: &str,
+        backend: Option<&str>,
+        voice: Option<&str>,
+    ) -> Result<catalog::Bound<catalog::Speech>, Unsupported> {
+        match self.desk.runtime.resolve_id("speech", model, backend)? {
+            Model::Speech(binding) => binding.with_voice(voice),
+            _ => Err(Unsupported::Model),
         }
     }
 
@@ -65,7 +104,7 @@ impl Request<'_, '_> {
         let Some(id) = model else {
             return self.bad(client, "model", "Specify a speech model.");
         };
-        let binding = match catalog::speech(&id, backend.as_deref()) {
+        let binding = match self.speaker(&id, backend.as_deref(), None) {
             Ok(binding) => binding,
             Err(cause) => return self.unsupported(client, cause),
         };
@@ -143,12 +182,7 @@ impl Request<'_, '_> {
         )
     }
 
-    pub(super) fn speech(&self, mut client: impl Stream, body: &[u8]) -> Result<()> {
-        let data = match parse_json(body) {
-            Ok((data, None)) if data.is_object() => data,
-            Ok((_, Some(key))) => return self.bad(&mut client, &key, "Send each field only once."),
-            _ => return self.bad(&mut client, "body", "Expected a JSON object."),
-        };
+    pub(super) fn speech(&self, mut client: impl Stream, data: Value) -> Result<()> {
         let Some(model) = data["model"].as_str().filter(|s| !s.trim().is_empty()) else {
             return self.bad(&mut client, "model", "Specify a speech model.");
         };
@@ -169,11 +203,10 @@ impl Request<'_, '_> {
         }
         let backend = data["backend"].as_str();
         let named = data["voice"].as_str();
-        let binding =
-            match catalog::speech(model, backend).and_then(|binding| binding.with_voice(named)) {
-                Ok(binding) => binding,
-                Err(error) => return self.unsupported(&mut client, error),
-            };
+        let binding = match self.speaker(model, backend, named) {
+            Ok(binding) => binding,
+            Err(error) => return self.unsupported(&mut client, error),
+        };
         for (key, value) in data.as_object().unwrap() {
             let valid = match key.as_str() {
                 "model" | "backend" | "input" | "voice" => true,
@@ -194,7 +227,7 @@ impl Request<'_, '_> {
         };
         self.native_speech(
             &mut client,
-            Voice::BuiltIn(&binding, data["language"].as_str()),
+            Voice::Named(&binding, data["language"].as_str()),
             text,
             data["response_format"] != "pcm",
             data["stream"] == true,

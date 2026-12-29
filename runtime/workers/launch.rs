@@ -378,7 +378,24 @@ impl Executor {
     }
 }
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn test_worker(command: Command) -> Result<Server> {
+pub(crate) fn test_worker(
+    command: Command,
+    generator: Option<(Model, &std::path::Path)>,
+) -> Result<Server> {
+    let launch = Launch {
+        command,
+        #[cfg(windows)]
+        files: Vec::new(),
+        #[cfg(target_os = "macos")]
+        scratch: None,
+        #[cfg(windows)]
+        guard: None,
+    };
+    if let Some((model, path)) = generator {
+        let server = launch.start(super::budget::test_record(path, &model)?)?;
+        ready(&server, &model, &|| Ok(()))?;
+        return Ok(server);
+    }
     #[cfg(unix)]
     let record = File::open("/dev/null")?;
     #[cfg(windows)]
@@ -392,16 +409,7 @@ pub(crate) fn test_worker(command: Command) -> Result<Server> {
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
             .open(std::env::temp_dir().join(name))?
     };
-    Launch {
-        command,
-        #[cfg(windows)]
-        files: Vec::new(),
-        #[cfg(target_os = "macos")]
-        scratch: None,
-        #[cfg(windows)]
-        guard: None,
-    }
-    .start(record)
+    launch.start(record)
 }
 
 #[cfg(any(test, feature = "test-support"))]

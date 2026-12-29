@@ -45,10 +45,13 @@ On a Mac with Apple silicon or a Windows PC, open BouBou. From the CLI on those 
 
 | Task | Local API | Result |
 | --- | --- | --- |
+| Generate a single reply | [`POST /api/generate`](server/README.md#plain-generation) | Text, streamed by default |
 | Transcribe a recording | `POST /v1/audio/transcriptions` | Text |
 | Read text in a built-in or [reference voice](server/README.md#voice-cloning) | `POST /v1/audio/speech` | WAV or PCM audio |
 | Find speech in a recording | `POST /v1/audio/detections` | Speech intervals |
 | Ask a text question, use tools or talk by voice | [`WebSocket /v1/realtime`](server/README.md#realtime) | Text, proposed calls or audio |
+
+Use the [Node example](server/examples/README.md) to check the host and prepare a built-in or pinned model before sending content.
 
 <details>
 <summary>Try it on a Mac or Linux with curl</summary>

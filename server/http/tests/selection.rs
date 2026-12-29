@@ -3,14 +3,15 @@ use super::*;
 #[test]
 fn filters_limit_discovery_and_requests_without_loading_a_model() {
     use boubou_runtime::Runtime;
-    for (speech, transcription, detection, realtime) in [
-        (true, false, false, false),
-        (false, true, false, false),
-        (true, true, false, false),
-        (false, false, true, false),
-        (false, false, false, true),
-        (false, true, false, true),
-        (true, true, true, true),
+    for (speech, transcription, detection, realtime, generation) in [
+        (true, false, false, false, false),
+        (false, true, false, false, false),
+        (true, true, false, false, false),
+        (false, false, true, false, false),
+        (false, false, false, true, false),
+        (false, true, false, true, false),
+        (false, false, false, false, true),
+        (true, true, true, true, true),
     ] {
         let cache = cache();
         let options = Options {
@@ -19,6 +20,7 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
                 transcription,
                 detection,
                 realtime,
+                generation,
             }),
             ..Options::loopback(0)
         };
@@ -46,6 +48,10 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
         assert_eq!(details["transcription"].is_object(), transcription);
         assert_eq!(details["detection"].is_object(), detection);
         assert_eq!(details["realtime"].is_object(), realtime);
+        assert_eq!(
+            details["generation"]["path"].as_str(),
+            generation.then_some("/api/generate")
+        );
         if realtime {
             assert_eq!(details["realtime"]["max_message_bytes"], 2 << 20);
             assert_eq!(details["realtime"]["max_queued_bytes"], 4 << 20);
@@ -65,7 +71,7 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
         assert_eq!(listed("pocket-tts:english_2026-10"), speech || realtime);
         assert_eq!(listed("whisper-base"), transcription || realtime);
         assert_eq!(listed("silero-vad:5"), detection || realtime);
-        assert_eq!(listed("Qwen3.5-4B-Q4_K_M"), realtime);
+        assert_eq!(listed("Qwen3.5-4B-Q4_K_M"), generation || realtime);
         for model in boubou_runtime::models::catalog::Model::supported() {
             let boubou_runtime::models::catalog::Model::Reference(binding) = model else {
                 continue;
@@ -129,6 +135,7 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
             api_refusal(&ask("GET /v1/audio/voices"), 400, "invalid_request");
         }
         for (line, offered) in [
+            ("POST /api/generate", generation),
             ("POST /v1/audio/speech", speech),
             ("POST /v1/audio/transcriptions", transcription),
         ] {
@@ -141,6 +148,7 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
                 ),
             );
             api_refusal(&reply, 400, "invalid_request");
+            assert!(reply.contains("\r\nx-should-retry: false\r\n"));
             assert_eq!(reply.contains("--apis"), !offered);
         }
         assert!(!cache.join("qwen").exists());

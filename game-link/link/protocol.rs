@@ -278,9 +278,9 @@ pub(super) fn failure_bytes() -> usize {
 }
 
 impl Outbox {
-    /// Reserve the widest possible control snapshot for this session, including
-    /// sequence growth and a key grant even when no microphone is available yet.
-    pub fn configure(&mut self, load: &str, host: &str, mut state: Value) {
+    /// Maximum encoded record length (excluding `"seq":...,`) that fits in a
+    /// worst-case host snapshot, or `None` if even a minimal failure cannot fit.
+    pub fn room(load: &str, host: &str, mut state: Value) -> Option<usize> {
         state["position"] = widest_position().into();
         state["foreground"] = MAX.into();
         state["playing"] = false.into();
@@ -295,7 +295,19 @@ impl Outbox {
         }
         let envelope = header(load, MAX, host, MAX, MAX, &state);
         let framing = format!(r#","records":["seq":{MAX},]}}"#);
-        self.room = HOST_BYTES - envelope.len() - framing.len() - 1;
+        let room = HOST_BYTES.checked_sub(envelope.len() + framing.len() + 1)?;
+        (room >= failure_bytes()).then_some(room)
+    }
+
+    /// Reserve the widest possible control snapshot for this session, including
+    /// sequence growth and a key grant even when no microphone is available yet.
+    pub fn configure(&mut self, load: &str, host: &str, state: Value) -> bool {
+        let Some(room) = Self::room(load, host, state) else {
+            self.room = 0;
+            return false;
+        };
+        self.room = room;
+        true
     }
 
     pub fn acknowledge(&mut self, through: u64, now: Instant) -> bool {
@@ -355,6 +367,9 @@ impl Outbox {
     pub fn snapshot(&mut self, mut head: String, caption: Option<&Caption>) -> Option<String> {
         let at = head.len();
         head.push_str(",\"records\":[");
+        if head.len() + 3 > HOST_BYTES {
+            return None;
+        }
         for (index, record) in self.records.iter_mut().enumerate() {
             let seq = self.ack + index as u64 + 1;
             if seq > MAX {
@@ -482,7 +497,7 @@ mod tests {
                 published: MAX - 1,
                 ..Outbox::default()
             };
-            out.configure("L", "H", state.clone());
+            assert!(out.configure("L", "H", state.clone()));
             event["text"] = "x".repeat(available + extra).into();
             assert_eq!(out.push(MAX, event.clone(), Instant::now()), extra == 0);
             let snapshot = out.snapshot(head.clone(), None).unwrap();
@@ -499,5 +514,22 @@ mod tests {
                 assert!(terminal.get("calls").is_none());
             }
         }
+    }
+
+    #[test]
+    fn readiness_reserves_a_complete_failure_and_never_overflows() {
+        let state = |n| json!({"session":{"audio":{"output":{"voice":"x".repeat(n)}}}});
+        let last = Outbox::room("L", "H", state(0)).unwrap() - failure_bytes();
+        let mut out = Outbox::default();
+        assert!(out.configure("L", "H", state(last)));
+        assert!(!out.configure("L", "H", state(last + 1)));
+        assert!(!out.configure("L", "H", state(HOST_BYTES)));
+        let head = |n| header("L", 1, "H", 0, 0, &state(n));
+        let last = HOST_BYTES - out.snapshot(head(0), None).unwrap().len();
+        assert_eq!(out.snapshot(head(last), None).unwrap().len(), HOST_BYTES);
+        assert!(
+            out.snapshot(head(last + 1), Some(&Caption::new(1)))
+                .is_none()
+        );
     }
 }

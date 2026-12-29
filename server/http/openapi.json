@@ -3,8 +3,8 @@
   "info": {
     "title": "boubou serve",
     "version": "3",
-    "summary": "Local OpenAI-style voice API of `boubou serve`.",
-    "description": "Each request selects its own models. Use GET /models to find this host's supported bindings, then specify the model and optionally its exact backend. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights. Work URLs accept an optional app_name query label for local Desktop activity."
+    "summary": "Local voice and text generation API of `boubou serve`.",
+    "description": "Each request selects its own models. Use GET /models to find this host's supported built-in bindings, then specify a built-in name, short alias or prepared bd1. ID and optionally its exact backend. Full bb1. pins are accepted only by POST /models/prepare. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection, generation and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights. Work URLs accept an optional app_name query label for local Desktop activity."
   },
   "servers": [
     {
@@ -151,7 +151,7 @@
       "post": {
         "operationId": "prepareModels",
         "summary": "Prepare model files for a selection",
-        "description": "On a trusted Desktop loopback origin, check GET /capabilities for the enabled operation and prepare path. Prepare once per host and selection before sending content. Approval, pause, resume and cancel controls stay on Desktop. Disable client retries. Only a 409 busy from this endpoint allows bounded backoff. After a refusal or a lost stream, wait for a deliberate retry.",
+        "description": "On a trusted Desktop loopback origin, check GET /capabilities for the enabled operation, bb1 in model_pins when using dynamic models, and the prepare path. Prepare once per host and selection before sending content. Over HTTP, full bb1. pins are accepted only here. Use the short bd1. ID with content. Approval, pause, resume and cancel controls stay on Desktop. Disable client retries. Only a 409 busy from this endpoint allows bounded backoff. After a refusal or a lost stream, wait for a deliberate retry.",
         "tags": [
           "Discovery"
         ],
@@ -162,7 +162,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "At most 64 KiB of UTF-8 JSON with flat string fields. Rejects content, unknown fields, URLs and paths.",
+          "description": "At most 64 KiB of UTF-8 JSON with flat string fields. Accepts built-in names, short aliases or full bb1. pins. Rejects stored IDs, content, unknown fields, URLs and paths.",
           "content": {
             "application/json": {
               "schema": {
@@ -239,7 +239,7 @@
             "$ref": "#/components/responses/ExcessBody"
           },
           "503": {
-            "description": "The service is stopping or the selection cannot run on this host. A Realtime selection that exceeds physical capacity returns runner_unavailable with the reason before streaming.",
+            "description": "The service is stopping or the selection cannot run on this host. A selection that exceeds physical capacity returns runner_unavailable with the reason before streaming.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -293,6 +293,249 @@
         }
       }
     },
+    "/models/check": {
+      "post": {
+        "operationId": "checkModels",
+        "summary": "Verify local model readiness on a standalone host",
+        "description": "On a standalone host advertising check in GET /capabilities, verify records, worker availability, eligibility and actual local files before sending content. Uses the same selection fields as POST /models/prepare but accepts only built-in names, short aliases or bd1. IDs, never full bb1. pins. Never downloads, repairs records, starts inference or reserves a slot. Recheck after voice changes.",
+        "tags": [
+          "Discovery"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AppName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "At most 64 KiB of UTF-8 JSON with flat string fields. Accepts built-in names, short aliases or bd1. IDs only. Rejects full bb1. pins, content, unknown fields, URLs and paths.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Local verification succeeded for the requested selection at this time. Confirms verified files without reserving capacity or starting inference.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckReady"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadSelection"
+          },
+          "401": {
+            "$ref": "#/components/responses/Authentication"
+          },
+          "403": {
+            "$ref": "#/components/responses/Transport"
+          },
+          "404": {
+            "$ref": "#/components/responses/UnavailableRoute"
+          },
+          "405": {
+            "$ref": "#/components/responses/WrongMethod"
+          },
+          "408": {
+            "$ref": "#/components/responses/UploadTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Busy"
+          },
+          "413": {
+            "$ref": "#/components/responses/ExcessBody"
+          },
+          "503": {
+            "description": "The service is stopping, required assets or records are missing or invalid, the worker is unavailable or the selection exceeds physical capacity.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "shutting_down",
+                            "runner_unavailable",
+                            "missing_files"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "options": {
+        "operationId": "checkModelsPreflight",
+        "summary": "CORS preflight for POST /models/check",
+        "tags": [
+          "Discovery"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "$ref": "#/components/responses/PreflightWrite"
+          }
+        }
+      }
+    },
+    "/api/generate": {
+      "servers": [
+        {
+          "url": "http://127.0.0.1:2682",
+          "description": "Default listener root. /api/generate is served outside /v1."
+        }
+      ],
+      "post": {
+        "operationId": "generateText",
+        "summary": "Generate text for one prompt",
+        "description": "Run a single-turn text generation using a ready built-in name, short alias or prepared bd1. ID and one nonempty prompt. Uses the same Runtime rendering, sampling defaults, context checks, cancellation and admission as a one-turn CLI request. Full bb1. pins and unsupported options are rejected. Disable automatic retries.",
+        "tags": [
+          "Generation"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AppName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "At most 64 KiB of UTF-8 JSON with unique keys. Accepts model, prompt and optional backend and stream.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ordered newline-delimited JSON records over chunked transfer by default (stream omitted or true), ending with a done:true record carrying done_reason of stop or length and a final empty chunk. For stream:false, one complete JSON object with done:true and done_reason. An empty stream or one ending without done:true never implies success. Failures before the first fragment return an HTTP error; failures after streaming starts close the connection without a done:true record or final chunk.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Boubou-Backend": {
+                "$ref": "#/components/headers/BoubouBackend"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerateStreamEvent"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/GenerateResponse"
+                    }
+                  ],
+                  "properties": {
+                    "response": {
+                      "pattern": "\\S"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadSelection"
+          },
+          "401": {
+            "$ref": "#/components/responses/Authentication"
+          },
+          "403": {
+            "$ref": "#/components/responses/Transport"
+          },
+          "405": {
+            "$ref": "#/components/responses/WrongMethod"
+          },
+          "408": {
+            "$ref": "#/components/responses/UploadTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Busy"
+          },
+          "413": {
+            "$ref": "#/components/responses/ExcessBody"
+          },
+          "500": {
+            "$ref": "#/components/responses/InferenceFailure"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/InferenceTimeout"
+          }
+        }
+      },
+      "options": {
+        "operationId": "generateTextPreflight",
+        "summary": "CORS preflight for POST /api/generate",
+        "tags": [
+          "Generation"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "$ref": "#/components/responses/PreflightWrite"
+          }
+        }
+      }
+    },
     "/audio/voices": {
       "get": {
         "operationId": "listVoices",
@@ -300,15 +543,14 @@
         "tags": [
           "Speech"
         ],
-        "description": "List built-in voices for a single speech model and its hardware default or the exact requested backend. Reference models return 400 unsupported_model.",
+        "description": "List the voices declared for this model and backend, including those not yet installed. For a pinned model, pass its prepared ID. Reference models return 400 unsupported_model.",
         "parameters": [
           {
             "name": "model",
             "in": "query",
-            "description": "A model offering built-in speech in GET /models.",
+            "description": "A built-in name, short alias or prepared bd1. ID for a model with declared voices.",
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/components/schemas/ModelId"
             },
             "required": true
           },
@@ -360,7 +602,41 @@
             "$ref": "#/components/responses/WrongMethod"
           },
           "503": {
-            "$ref": "#/components/responses/Shutdown"
+            "description": "The service is stopping or the model record is missing or corrupt.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControlNoStore"
+              },
+              "Access-Control-Allow-Origin": {
+                "$ref": "#/components/headers/AccessControlAllowOrigin"
+              },
+              "Access-Control-Expose-Headers": {
+                "$ref": "#/components/headers/AccessControlExposeHeaders"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ],
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "shutting_down",
+                            "missing_files"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       },
@@ -489,7 +765,7 @@
       "post": {
         "operationId": "createSpeech",
         "summary": "Read text aloud",
-        "description": "Send JSON to use a built-in voice or multipart data to read new text in the voice of a recording. Each request uses the selected model and backend. Apps handle recording, permission, storage and sharing. BouBou accepts the supplied transcript and keeps no reusable voice. Disable automatic retries.",
+        "description": "Send JSON to use a declared voice or multipart data to read new text in the voice of a recording. Each request uses the selected model and backend. Apps handle recording, permission, storage and sharing. BouBou accepts the supplied transcript and keeps no reusable voice. Disable automatic retries.",
         "tags": [
           "Speech"
         ],
@@ -744,10 +1020,9 @@
             "name": "stt",
             "in": "query",
             "required": false,
-            "description": "A model offering transcription in GET /models.",
+            "description": "A built-in model ID, short alias or prepared bd1. ID offering transcription. Full bb1. pins are rejected.",
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/components/schemas/ModelId"
             }
           },
           {
@@ -764,10 +1039,9 @@
             "name": "llm",
             "in": "query",
             "required": false,
-            "description": "A model offering generation in GET /models.",
+            "description": "A built-in model ID, short alias or prepared bd1. ID offering generation. Full bb1. pins are rejected.",
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/components/schemas/ModelId"
             }
           },
           {
@@ -784,10 +1058,9 @@
             "name": "tts",
             "in": "query",
             "required": false,
-            "description": "A model offering built-in voices in GET /models.",
+            "description": "A built-in model ID, short alias or prepared bd1. ID offering declared voices. Full bb1. pins are rejected.",
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/components/schemas/ModelId"
             }
           },
           {
@@ -803,7 +1076,7 @@
           {
             "name": "voice",
             "in": "query",
-            "description": "Initial built-in voice ID from GET /audio/voices. Requires tts. Omission selects the backend's default voice. Check session.audio.output.voice in session.created. Use session.update to change the voice on the same backend.",
+            "description": "Initial declared voice ID from GET /audio/voices. Requires tts. Omission selects the backend's default voice. Check session.audio.output.voice in session.created. Use session.update to change the voice on the same backend.",
             "schema": {
               "type": "string",
               "minLength": 1
@@ -812,10 +1085,9 @@
           {
             "name": "vad",
             "in": "query",
-            "description": "Speech activity detector. Requires stt. Choose a detection backend with turn_completion set to false.",
+            "description": "Speech activity detector (built-in ID, short alias or prepared bd1. ID). Requires stt. Choose a detection backend with turn_completion set to false.",
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/components/schemas/ModelId"
             }
           },
           {
@@ -830,10 +1102,9 @@
           {
             "name": "turn",
             "in": "query",
-            "description": "Turn completion detector. Requires stt. Choose a detection backend with turn_completion set to true.",
+            "description": "Turn completion detector (built-in ID, short alias or prepared bd1. ID). Requires stt. Choose a detection backend with turn_completion set to true.",
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "$ref": "#/components/schemas/ModelId"
             }
           },
           {
@@ -963,7 +1234,7 @@
             "$ref": "#/components/responses/WrongMethod"
           },
           "503": {
-            "description": "The service is stopping, the hardware cannot run a requested model or the selected stages exceed physical capacity.",
+            "description": "The service is stopping, a model record is missing or corrupt, the hardware cannot run a selected model or the stages exceed physical capacity.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -989,7 +1260,9 @@
                         "code": {
                           "enum": [
                             "shutting_down",
-                            "insufficient_capacity"
+                            "insufficient_capacity",
+                            "missing_files",
+                            "runner_unavailable"
                           ]
                         }
                       }
@@ -1137,7 +1410,9 @@
           "detection",
           "speech",
           "transcription",
-          "realtime"
+          "realtime",
+          "generation",
+          "model_pins"
         ],
         "properties": {
           "object": {
@@ -1155,9 +1430,40 @@
           "models": {
             "const": "/v1/models"
           },
+          "model_pins": {
+            "type": "array",
+            "description": "Model pin formats supported on this host. An empty array means built-ins only.",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "bb1"
+              ]
+            }
+          },
           "prepare": {
             "const": "/v1/models/prepare",
-            "description": "Present on a Desktop loopback listener with local approval controls."
+            "description": "Present on a Desktop loopback listener with local approval controls. Mutually exclusive with check."
+          },
+          "check": {
+            "const": "/v1/models/check",
+            "description": "Present on a standalone listener without Desktop approval controls. Mutually exclusive with prepare."
+          },
+          "generation": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Single-turn text generation via POST /api/generate. Null when --apis omits generation or this host has no generation model.",
+            "properties": {
+              "path": {
+                "const": "/api/generate"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false
           },
           "detection": {
             "type": [
@@ -1294,11 +1600,55 @@
             }
           }
         },
-        "additionalProperties": false
+        "additionalProperties": false,
+        "not": {
+          "required": [
+            "prepare",
+            "check"
+          ]
+        }
+      },
+      "BuiltinName": {
+        "type": "string",
+        "description": "A built-in model name or short alias supported for the selected operation.",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        "not": {
+          "pattern": "^b[bd][0-9]+\\."
+        }
+      },
+      "ModelId": {
+        "type": "string",
+        "description": "A built-in name, short alias or prepared ID. The bd1. suffix is a 32-byte SHA-256 digest in unpadded base64url.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/BuiltinName"
+          },
+          {
+            "pattern": "^bd1\\.[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+          }
+        ]
+      },
+      "ModelPin": {
+        "type": "string",
+        "description": "A canonical bb1. pin. Its encoded record must fit 64 KiB, and the entire JSON request including all selected stages must also fit 64 KiB.",
+        "minLength": 6,
+        "maxLength": 65470,
+        "pattern": "^bb1\\.(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?$"
+      },
+      "PrepareModel": {
+        "description": "A built-in name, short alias or full bb1. pin. Stored bd1. IDs are for checks and content.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/BuiltinName"
+          },
+          {
+            "$ref": "#/components/schemas/ModelPin"
+          }
+        ]
       },
       "ModelList": {
         "type": "object",
-        "description": "The models a request can select on this computer, installed or not.",
+        "description": "The finite catalog of supported built-in models, installed or not. Locally stored pins are omitted.",
         "required": [
           "object",
           "data"
@@ -1318,7 +1668,7 @@
       },
       "PrepareRequest": {
         "type": "object",
-        "description": "Flat UTF-8 JSON object with operation and the existing selection fields. Rejects content, unknown fields, URLs and paths.",
+        "description": "Flat UTF-8 JSON object with operation and the existing selection fields. Accepts full bb1. pins for pinned models. Rejects content, unknown fields, URLs and paths.",
         "oneOf": [
           {
             "required": [
@@ -1330,16 +1680,17 @@
                 "type": "string",
                 "enum": [
                   "detection",
+                  "generation",
                   "transcription"
                 ]
               },
               "model": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/components/schemas/PrepareModel"
               },
               "backend": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "\\S"
               }
             },
             "additionalProperties": false
@@ -1354,17 +1705,18 @@
                 "const": "speech"
               },
               "model": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/components/schemas/PrepareModel"
               },
               "backend": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "\\S"
               },
               "voice": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Optional built-in voice ID. Reference speech needs no recording here."
+                "description": "Exact declared voice ID. Omit this field for a reference model.",
+                "pattern": "\\S"
               }
             },
             "additionalProperties": false
@@ -1395,107 +1747,415 @@
                 "const": "realtime"
               },
               "stt": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/components/schemas/PrepareModel"
               },
               "stt_backend": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "\\S"
               },
               "llm": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/components/schemas/PrepareModel"
               },
               "llm_backend": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "\\S"
               },
               "tts": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/components/schemas/PrepareModel"
               },
               "tts_backend": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "\\S"
               },
               "voice": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "\\S"
               },
               "vad": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/components/schemas/PrepareModel"
               },
               "vad_backend": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "\\S"
               },
               "turn": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/components/schemas/PrepareModel"
               },
               "turn_backend": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            },
+            "additionalProperties": false,
+            "dependentRequired": {
+              "stt_backend": [
+                "stt"
+              ],
+              "llm_backend": [
+                "llm"
+              ],
+              "tts_backend": [
+                "tts"
+              ],
+              "vad_backend": [
+                "vad"
+              ],
+              "turn_backend": [
+                "turn"
+              ],
+              "voice": [
+                "tts"
+              ],
+              "vad": [
+                "stt"
+              ],
+              "turn": [
+                "stt"
+              ]
+            }
+          }
+        ]
+      },
+      "CheckRequest": {
+        "type": "object",
+        "description": "Flat UTF-8 JSON object with the same selection fields as PrepareRequest, using built-in names, short aliases or bd1. IDs only. Rejects full bb1. pins, content, unknown fields, URLs and paths.",
+        "oneOf": [
+          {
+            "required": [
+              "operation",
+              "model"
+            ],
+            "properties": {
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "detection",
+                  "generation",
+                  "transcription"
+                ]
+              },
+              "model": {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              "backend": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
               }
             },
             "additionalProperties": false
+          },
+          {
+            "required": [
+              "operation",
+              "model"
+            ],
+            "properties": {
+              "operation": {
+                "const": "speech"
+              },
+              "model": {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              "backend": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "voice": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact declared voice ID. Omit this field for a reference model.",
+                "pattern": "\\S"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "required": [
+              "operation"
+            ],
+            "anyOf": [
+              {
+                "required": [
+                  "stt"
+                ]
+              },
+              {
+                "required": [
+                  "llm"
+                ]
+              },
+              {
+                "required": [
+                  "tts"
+                ]
+              }
+            ],
+            "properties": {
+              "operation": {
+                "const": "realtime"
+              },
+              "stt": {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              "stt_backend": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "llm": {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              "llm_backend": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "tts": {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              "tts_backend": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "voice": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "vad": {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              "vad_backend": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "turn": {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              "turn_backend": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            },
+            "additionalProperties": false,
+            "dependentRequired": {
+              "stt_backend": [
+                "stt"
+              ],
+              "llm_backend": [
+                "llm"
+              ],
+              "tts_backend": [
+                "tts"
+              ],
+              "vad_backend": [
+                "vad"
+              ],
+              "turn_backend": [
+                "turn"
+              ],
+              "voice": [
+                "tts"
+              ],
+              "vad": [
+                "stt"
+              ],
+              "turn": [
+                "stt"
+              ]
+            }
+          }
+        ]
+      },
+      "CheckReady": {
+        "type": "object",
+        "description": "Local verification succeeded for the requested selection.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "const": "ready"
+          }
+        },
+        "additionalProperties": false
+      },
+      "GenerateRequest": {
+        "type": "object",
+        "description": "Send one UTF-8 JSON object with unique keys. Unsupported fields or values return invalid_request.",
+        "required": [
+          "model",
+          "prompt"
+        ],
+        "properties": {
+          "model": {
+            "$ref": "#/components/schemas/ModelId",
+            "description": "A built-in model ID, short alias or prepared bd1. ID offering generation. Full bb1. pins are rejected."
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "One nonempty, nonblank UTF-8 prompt. Must fit both the JSON request body limit and the selected model's actual context budget."
+          },
+          "backend": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Require an exact supported backend or omit this field to use the hardware default.",
+            "pattern": "\\S"
+          },
+          "stream": {
+            "type": "boolean",
+            "default": true,
+            "description": "Stream newline-delimited JSON chunks by default. Set to false for one complete JSON object."
+          }
+        },
+        "additionalProperties": false
+      },
+      "GenerateChunk": {
+        "type": "object",
+        "description": "One non-terminal text fragment in a POST /api/generate NDJSON stream.",
+        "required": [
+          "model",
+          "response",
+          "done"
+        ],
+        "properties": {
+          "model": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "response": {
+            "type": "string",
+            "minLength": 1
+          },
+          "done": {
+            "const": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "GenerateResponse": {
+        "type": "object",
+        "description": "Complete generation response for stream:false, or the terminal done:true record of a streamed response.",
+        "required": [
+          "model",
+          "response",
+          "done",
+          "done_reason"
+        ],
+        "properties": {
+          "model": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "response": {
+            "type": "string",
+            "description": "Complete generated text when stream is false. The terminal streaming record carries an empty response."
+          },
+          "done": {
+            "const": true
+          },
+          "done_reason": {
+            "type": "string",
+            "enum": [
+              "stop",
+              "length"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "GenerateStreamEvent": {
+        "description": "One newline-delimited JSON record streamed by POST /api/generate when stream is omitted or true. An empty stream or one without a terminal done:true record never implies success.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/GenerateChunk"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/GenerateResponse"
+              }
+            ],
+            "properties": {
+              "response": {
+                "const": ""
+              }
+            }
           }
         ]
       },
       "PrepareEvent": {
         "type": "object",
         "description": "One newline-delimited JSON record streamed by POST /models/prepare. Progress states repeat during long waits. Only prepared confirms verified files.",
-        "required": [
-          "state"
-        ],
-        "properties": {
-          "state": {
-            "type": "string",
-            "enum": [
-              "waiting",
-              "downloading",
-              "paused",
-              "verifying",
-              "prepared",
-              "cancelled",
-              "failed"
-            ]
-          },
-          "code": {
-            "enum": [
-              "cancelled",
-              "insufficient_space",
-              "runner_unavailable",
-              "verification_failed",
-              "download_failed",
-              "shutting_down"
-            ]
-          }
-        },
-        "additionalProperties": false,
-        "if": {
-          "properties": {
-            "state": {
-              "enum": [
-                "failed",
-                "cancelled"
-              ]
-            }
-          }
-        },
-        "then": {
-          "required": [
-            "code"
-          ]
-        },
-        "else": {
-          "not": {
+        "oneOf": [
+          {
             "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "downloading",
+                  "paused",
+                  "verifying",
+                  "prepared"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "required": [
+              "state",
               "code"
-            ]
+            ],
+            "properties": {
+              "state": {
+                "const": "cancelled"
+              },
+              "code": {
+                "const": "cancelled"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "required": [
+              "state",
+              "code"
+            ],
+            "properties": {
+              "state": {
+                "const": "failed"
+              },
+              "code": {
+                "type": "string",
+                "enum": [
+                  "insufficient_space",
+                  "runner_unavailable",
+                  "verification_failed",
+                  "download_failed",
+                  "shutting_down",
+                  "unsupported_model"
+                ]
+              }
+            },
+            "additionalProperties": false
           }
-        }
+        ]
       },
       "Model": {
         "type": "object",
@@ -1577,7 +2237,7 @@
       },
       "VoiceList": {
         "type": "object",
-        "description": "Built-in voices for the selected speech model and backend.",
+        "description": "All declared voices for the selected model and backend, in declaration order. See installed on each voice.",
         "required": [
           "voices"
         ],
@@ -1603,7 +2263,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The exact voice ID for synthesis."
+            "description": "Use the exact label, preserving case and spaces."
           },
           "name": {
             "type": "string"
@@ -1647,8 +2307,7 @@
             "description": "Mono 16-bit PCM WAV at 16 kHz. At most 25 MiB and 600 seconds."
           },
           "model": {
-            "type": "string",
-            "minLength": 1
+            "$ref": "#/components/schemas/ModelId"
           },
           "backend": {
             "type": "string",
@@ -1716,9 +2375,8 @@
         ],
         "properties": {
           "model": {
-            "type": "string",
-            "minLength": 1,
-            "description": "Choose a speech model with built-in voices in GET /models."
+            "$ref": "#/components/schemas/ModelId",
+            "description": "Choose a speech model with built-in voices in GET /models or a prepared bd1. ID. Full bb1. pins are rejected."
           },
           "backend": {
             "type": "string",
@@ -1771,7 +2429,7 @@
           "language": {
             "type": "string",
             "minLength": 1,
-            "description": "A language code offered by the selected built-in voice in GET /audio/voices."
+            "description": "A language code offered by the selected declared voice in GET /audio/voices."
           }
         },
         "additionalProperties": false
@@ -1788,9 +2446,8 @@
         ],
         "properties": {
           "model": {
-            "type": "string",
-            "minLength": 1,
-            "description": "Choose a speech backend with a nonempty reference_language_codes list in GET /models."
+            "$ref": "#/components/schemas/ModelId",
+            "description": "Choose a speech backend with a nonempty reference_language_codes list in GET /models. Full bb1. pins are rejected."
           },
           "input": {
             "$ref": "#/components/schemas/SpeechRequest/properties/input"
@@ -1853,9 +2510,8 @@
             "description": "Send at least one frame of WAV, FLAC, MP3 or Ogg (Vorbis or Opus) audio, at most 25 MiB, 600 seconds, 192 kHz and eight channels."
           },
           "model": {
-            "type": "string",
-            "minLength": 1,
-            "description": "Choose a model offering transcription in GET /models."
+            "$ref": "#/components/schemas/ModelId",
+            "description": "Choose a model offering transcription in GET /models or a prepared bd1. ID. Full bb1. pins are rejected."
           },
           "backend": {
             "type": "string",
@@ -2067,7 +2723,7 @@
         }
       },
       "AccessControlExposeHeaders": {
-        "description": "On `/v1` routes, present with `Access-Control-Allow-Origin`. The 404 for a path without `/v1` has it only for a POST to a known audio route.",
+        "description": "On `/v1` routes and `/api/generate`, present with `Access-Control-Allow-Origin`. The 404 for a path without `/v1` has it only for a POST to a known audio route.",
         "schema": {
           "const": "Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate, x-should-retry"
         }
@@ -2095,13 +2751,13 @@
         }
       },
       "BoubouVoice": {
-        "description": "Exact built-in voice ID. Omitted for a reference recording.",
+        "description": "The selected built-in voice ID. Omitted for a pinned model or a reference recording.",
         "schema": {
           "type": "string"
         }
       },
       "ShouldRetry": {
-        "description": "Only on failed audio POSTs, including refusals before upload and paths without `/v1`. Absent from preparation and discovery. Disable automatic retries even if the response is lost.",
+        "description": "Failed audio and generation POSTs return false, including refusals before upload. Disable automatic content retries even when the response is lost. Preparation, checks and discovery omit this header.",
         "schema": {
           "const": "false"
         }
@@ -2257,6 +2913,9 @@
           },
           "Access-Control-Expose-Headers": {
             "$ref": "#/components/headers/AccessControlExposeHeaders"
+          },
+          "x-should-retry": {
+            "$ref": "#/components/headers/ShouldRetry"
           }
         },
         "content": {
@@ -2533,7 +3192,7 @@
         }
       },
       "Busy": {
-        "description": "A preparation slot or the selected worker is busy. Only POST /models/prepare allows bounded backoff. Never replay an audio POST automatically.",
+        "description": "A setup slot or the selected worker is busy. Never replay an audio or generation POST automatically.",
         "headers": {
           "Cache-Control": {
             "$ref": "#/components/headers/CacheControlNoStore"
@@ -2820,6 +3479,9 @@
     },
     {
       "name": "Transcription"
+    },
+    {
+      "name": "Generation"
     },
     {
       "name": "Realtime"

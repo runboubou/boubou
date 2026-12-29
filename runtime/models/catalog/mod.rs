@@ -174,6 +174,8 @@ pub struct Reference {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unsupported {
+    Invalid,
+    Missing,
     Model,
     Backend,
     Voice,
@@ -247,6 +249,7 @@ impl Model {
             "transcription" => recognition(id, backend).map(Self::Recognition),
             "generation" => generation(id, backend).map(Self::Generation),
             "speech" => speech(id, backend).map(Self::Speech),
+            "reference" => reference(id, backend).map(Self::Reference),
             "detection" => detection(id, backend).map(Self::Detector),
             _ => Err(Unsupported::Model),
         }

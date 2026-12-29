@@ -483,7 +483,7 @@ fn session<const N: usize>(
     visit: impl FnOnce(&mut Client, &Controller, Value),
 ) {
     let (mut client, far) = sockets();
-    let models = Selection::resolve(models).unwrap();
+    let models = catalog::Selection::resolve(models).unwrap();
     let accepts_audio = models.stt.is_some();
     let (session, jobs) = controlled(models);
     thread::scope(|scope| {
