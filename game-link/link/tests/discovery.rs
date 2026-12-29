@@ -3,12 +3,7 @@ use desktop::DesktopGroup;
 
 fn poll(group: &mut DesktopGroup) {
     group
-        .poll(
-            Some(&Activity::default()),
-            Waiting::Loading,
-            false,
-            Game::wait,
-        )
+        .poll(&Activity::default(), Waiting::Loading, false, Game::wait)
         .unwrap();
 }
 
@@ -72,7 +67,7 @@ fn two_mod_folders_and_a_generic_app_bind_independently_even_with_the_same_load(
             publish(3, true);
             let activity = Activity::default();
             group
-                .poll(Some(&activity), Waiting::Loading, true, Game::wait)
+                .poll(&activity, Waiting::Loading, true, Game::wait)
                 .unwrap();
             assert!(group.active().is_some());
             poll(&mut group);

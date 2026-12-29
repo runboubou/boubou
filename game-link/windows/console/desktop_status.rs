@@ -11,6 +11,7 @@ pub enum Setup {
         total: u64,
     },
     WaitingForMemory,
+    MissingFiles,
     Paused,
     Ready,
 }

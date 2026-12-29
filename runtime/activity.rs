@@ -21,15 +21,37 @@ pub enum Source {
     Http,
     Realtime,
     Game,
+    Preparation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Waiting,
+    Consent(u64),
+    Paused,
     Loading,
     Verifying,
     Downloading(u64, u64),
     Idle,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command {
+    Approve,
+    Pause,
+    Resume,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Control {
+    pub token: u64,
+    pub action: Command,
+}
+
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +62,7 @@ pub struct Entry {
     pub connected: bool,
     pub active: bool,
     pub phase: Phase,
+    pub control: Option<Control>,
 }
 
 pub struct Snapshot {
@@ -61,6 +84,17 @@ struct Work {
     entry: Entry,
     processing: usize,
     retired: bool,
+    cancelled: bool,
+}
+
+impl Work {
+    fn offer(&mut self, phase: Phase, action: Command) {
+        self.entry.phase = phase;
+        self.entry.control = Some(Control {
+            token: next_id(),
+            action,
+        });
+    }
 }
 
 /// Keep a claim until the last owner, including a cancelled worker, has left.
@@ -81,7 +115,6 @@ impl Activity {
     }
 
     pub fn admit(&self, source: Source, name: Option<String>) -> Option<Operation> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut host = self.0.lock().unwrap();
         if host.closing {
             return None;
@@ -89,18 +122,48 @@ impl Activity {
         host.operations.retain(|op| op.strong_count() != 0);
         let work = Arc::new(Mutex::new(Work {
             entry: Entry {
-                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                id: next_id(),
                 source,
                 name: label(name),
                 connected: false,
                 active: false,
                 phase: Phase::Waiting,
+                control: None,
             },
             processing: 0,
             retired: false,
+            cancelled: false,
         }));
         host.operations.push(Arc::downgrade(&work));
         Some(Operation(work))
+    }
+
+    /// Menus can outlive a prompt, a connection or an entire Runtime.
+    pub fn control(&self, token: u64, action: Command) -> bool {
+        let host = self.0.lock().unwrap();
+        for op in host.operations.iter().filter_map(Weak::upgrade) {
+            let mut work = op.lock().unwrap();
+            let Some(control) = work.entry.control else {
+                continue;
+            };
+            if work.retired || control.token != token {
+                continue;
+            }
+            if action != control.action && action != Command::Cancel {
+                return false;
+            }
+            match action {
+                Command::Approve | Command::Resume => work.offer(Phase::Waiting, Command::Pause),
+                Command::Pause => work.offer(Phase::Paused, Command::Resume),
+                Command::Cancel => {
+                    work.cancelled = true;
+                    work.entry.control = None;
+                    work.entry.phase = Phase::Waiting;
+                }
+            }
+            return true;
+        }
+        false
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -193,13 +256,29 @@ impl Operation {
     }
 
     pub fn set_phase(&self, phase: Phase) {
-        self.0.lock().unwrap().entry.phase = phase;
+        let mut work = self.0.lock().unwrap();
+        if !work.cancelled
+            && !work.retired
+            && !matches!(work.entry.phase, Phase::Consent(_) | Phase::Paused)
+        {
+            work.entry.phase = phase;
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.0.lock().unwrap().entry.phase
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.lock().unwrap().cancelled
     }
 
     pub fn retire(&self) {
         self.0.lock().unwrap().retired = true;
     }
 }
+
+mod preparation;
 
 /// Processing and result delivery can overlap, even within a single reply.
 #[must_use]

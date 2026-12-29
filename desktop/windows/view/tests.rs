@@ -45,7 +45,7 @@ fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
             None,
             step(
                 "BouBou is installed.",
-                "Open an app that uses BouBou. The download starts then.",
+                "Approve or resume app downloads from the BouBou tray icon.",
                 Bar::Hidden,
                 true,
                 None,
@@ -54,14 +54,14 @@ fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
         (
             Some(Setup::Checking),
             None,
-            step("Checking files", keep, Bar::Busy, true, pause),
+            step("Checking files", keep, Bar::Busy, true, None),
         ),
         (
             Some(half),
             None,
             Page {
                 amount: "3.2 of 6.4 GB".into(),
-                ..step("Getting ready", keep, Bar::Percent(50), true, pause)
+                ..step("Getting ready", keep, Bar::Percent(50), true, None)
             },
         ),
         (
@@ -84,6 +84,17 @@ fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
                 Bar::Busy,
                 true,
                 pause,
+            ),
+        ),
+        (
+            Some(Setup::MissingFiles),
+            None,
+            step(
+                "Game files needed",
+                "The game needs files to connect.",
+                Bar::Hidden,
+                true,
+                Some((Action::TryAgain, "Retry game download")),
             ),
         ),
         (Some(Setup::Ready), None, ready),
@@ -138,6 +149,7 @@ fn a_second_click_on_pause_keeps_the_pause() {
         (Action::Pause, Some(Setup::Paused), true),
         (Action::Pause, Some(Setup::Standby), false),
         (Action::Pause, Some(Setup::Ready), false),
+        (Action::Pause, Some(Setup::MissingFiles), false),
         (Action::Pause, None, false),
         (Action::Resume, Some(Setup::Paused), false),
     ] {

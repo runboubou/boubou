@@ -94,7 +94,7 @@ pub fn main() -> ExitCode {
     }
     let _ = tray::COMMANDS.set(send);
     let stop = Arc::new(AtomicBool::new(false));
-    let runtime = Arc::new(Runtime::new(&folder, true));
+    let runtime = Arc::new(Runtime::desktop(&folder));
     let _ = tray::ACTIVITY.set(runtime.activity.clone());
     let game = match options {
         Ok(game) => {

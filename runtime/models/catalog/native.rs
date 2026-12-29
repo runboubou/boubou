@@ -644,7 +644,8 @@ impl Selection {
         value
     }
 
-    pub(crate) fn models(self) -> impl Iterator<Item = Model> {
+    /// The worker bindings needed by this session, excluding embedded stages.
+    pub fn models(self) -> impl Iterator<Item = Model> {
         [
             self.stt.map(Model::Recognition),
             self.llm.map(Model::Generation),

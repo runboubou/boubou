@@ -130,6 +130,8 @@ struct Binding {
     waiting: Waiting,
     dirty: bool,
     operation: Option<Operation>,
+    /// A terminal preparation outcome belongs to this binding until an explicit retry.
+    halted: Option<Waiting>,
     /// A record awaits its first write. Heartbeats alone never set this.
     delivering: bool,
 }
@@ -158,7 +160,15 @@ impl Game {
 
     fn reserved(&self) -> Option<&str> {
         let b = self.binding.as_ref()?;
-        (b.confirmed && b.setup.is_ok()).then_some(&b.host)
+        (b.confirmed && b.setup.is_ok() && b.halted.is_none()).then_some(&b.host)
+    }
+
+    /// Gives up the reservation. Heartbeats, a pause or a gap cannot ask again.
+    pub(crate) fn halt(&mut self, reason: Waiting) {
+        if let Some(b) = &mut self.binding {
+            b.halted = Some(reason);
+            b.release();
+        }
     }
 
     pub(crate) fn operation(&self) -> Option<Operation> {
@@ -167,13 +177,13 @@ impl Game {
 
     /// Protects a confirmed reservation, even while paused, and reports its state.
     /// While maintenance refuses admission, the game keeps waiting.
-    fn track(&mut self, activity: Option<&Activity>) {
+    fn track(&mut self, activity: &Activity) {
         let reserved = self.reserved().is_some();
         let Some(b) = &mut self.binding else { return };
-        let Some(activity) = activity.filter(|_| reserved) else {
+        if !reserved {
             b.release();
             return;
-        };
+        }
         if b.operation.is_none() {
             let name = b.setup.as_ref().ok().map(|setup| setup.game.clone());
             b.operation = activity.admit(Source::Game, name);
@@ -360,6 +370,7 @@ impl Binding {
             waiting: Waiting::Loading,
             dirty: true,
             operation: None,
+            halted: None,
             delivering: false,
         }))
     }
@@ -374,6 +385,7 @@ impl Binding {
     fn usable(&self, now: Instant) -> bool {
         self.confirmed
             && self.setup.is_ok()
+            && self.halted.is_none()
             && !self.input.paused
             && now.duration_since(self.heard) < STALE
     }

@@ -6,13 +6,16 @@ use super::{
 use crate::{activity::Phase, assets, profiles::Download, progress::phase, workers::Server};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub fn desktop_root() -> Result<PathBuf> {
@@ -23,10 +26,70 @@ pub fn desktop_root() -> Result<PathBuf> {
     Ok(data.join("desktop/qwen"))
 }
 
+/// Network bytes still needed for each digest. Files can change after the estimate,
+/// so a transfer checks it again under the writer lock.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Missing(BTreeMap<&'static str, u64>);
+
+impl Missing {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.values().sum()
+    }
+
+    pub(crate) fn covers(&self, needed: &Self) -> bool {
+        needed
+            .0
+            .iter()
+            .all(|(digest, &bytes)| bytes <= self.limit(digest))
+    }
+
+    /// Ask for what the transfer really needs. A digest that is no longer missing stays out.
+    pub(crate) fn expand(&mut self, reason: &Recheck) {
+        if let Some(bytes) = self.0.get_mut(reason.digest.as_str()) {
+            *bytes = reason.bytes.max(*bytes);
+        }
+    }
+
+    fn limit(&self, digest: &str) -> u64 {
+        self.0.get(digest).copied().unwrap_or(0)
+    }
+}
+
+/// A transfer needs more bytes than were approved.
+#[derive(Debug)]
+pub(crate) struct Recheck {
+    pub(super) digest: String,
+    pub(super) bytes: u64,
+}
+
+impl std::fmt::Display for Recheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The download now needs {} bytes.", self.bytes)
+    }
+}
+
+impl std::error::Error for Recheck {}
+
+/// The pinned download, without its URL.
+fn pin(asset: &'static Asset) -> Result<Download<'static>> {
+    Ok(Download {
+        name: Path::new(asset.path)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("Missing model asset name")?,
+        url: "",
+        size: asset.size,
+        sha256: asset.sha256,
+    })
+}
+
 /// Discovery reads metadata. Dispatch verifies all selected digests.
 pub(crate) struct Inventory {
     pub(crate) root: PathBuf,
     pub(crate) offline: bool,
+    pub(crate) desktop: bool,
+    /// Wake unanswered prompts after another consumer publishes local files.
+    pub(crate) published: AtomicU64,
 }
 
 impl Inventory {
@@ -34,6 +97,8 @@ impl Inventory {
         Self {
             root: cache.join("qwen"),
             offline,
+            desktop: false,
+            published: AtomicU64::new(0),
         }
     }
 
@@ -220,6 +285,96 @@ impl Inventory {
         }
         Ok(command)
     }
+
+    /// Fast hint only. Verify again before treating another caller's file as usable.
+    pub(crate) fn may_reuse(&self, models: &[Model], missing: &Missing) -> bool {
+        models.iter().flat_map(|m| m.assets()).any(|asset| {
+            missing.limit(asset.sha256) != 0 && self.copies(&self.root, asset).next().is_some()
+        })
+    }
+
+    /// Estimates what `prepare_files` would download, after verifying local copies.
+    /// Also checks that the drive has room for downloads and copies from the other host.
+    pub(crate) fn missing(
+        &self,
+        models: &[Model],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Missing> {
+        self.missing_assets(models.iter().flat_map(|model| model.assets()), check)
+    }
+
+    fn missing_assets(
+        &self,
+        assets: impl Iterator<Item = &'static Asset>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Missing> {
+        let root = &self.root;
+        let (_, peer) = self.peer();
+        let mut seen = BTreeSet::new();
+        let mut missing = Missing::default();
+        let mut room = 0;
+        for asset in assets {
+            check()?;
+            // The first snapshot receives the download. Later ones reuse it.
+            if !seen.insert(asset.sha256) {
+                continue;
+            }
+            integrity::safe_destination(root, Path::new(asset.path))?;
+            let spec = pin(asset)?;
+            let partial = root.join(format!("{}.part", asset.path));
+            let kept = || {
+                partial
+                    .symlink_metadata()
+                    .map_or(0, |m| m.len().min(asset.size))
+            };
+            // Another writer may be about to publish or replace a full partial.
+            if kept() == asset.size {
+                let _lock = assets::preparation(root, asset.sha256, &|| {
+                    phase(Phase::Waiting);
+                    check()
+                })?;
+                if assets::verified(&partial, &spec, check)?.is_some() {
+                    continue;
+                }
+            }
+            // Read the partial before the final path, so a rename in between is not missed.
+            let kept = kept();
+            if self.reusable(root, asset, &spec, check)?.is_some() {
+                continue;
+            }
+            room += asset.size - kept;
+            let shared = match &peer {
+                Some(peer) => self.reusable(peer, asset, &spec, check)?,
+                None => None,
+            };
+            if shared.is_none() {
+                // A full partial that failed verification starts over.
+                let resumable = if kept < asset.size { kept } else { 0 };
+                missing.0.insert(asset.sha256, asset.size - resumable);
+            }
+        }
+        if room > 0 {
+            fs::create_dir_all(root)?;
+            assets::check_space(root, room)?;
+        }
+        Ok(missing)
+    }
+
+    /// Downloads at most the approved bytes of each digest. Returns `Recheck` before asking a
+    /// server for more. A long transfer elsewhere can be awaited until `check` fails.
+    pub(crate) fn prepare_files(
+        &self,
+        models: &[Model],
+        approved: &Missing,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let assets: Vec<_> = models.iter().flat_map(|model| model.assets()).collect();
+        self.files(&assets, std::time::Duration::MAX, check, &|asset| {
+            Ok(Some(approved.limit(asset.sha256)))
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn native_files(
         &self,
         model: Model,
@@ -227,12 +382,41 @@ impl Inventory {
         lock_wait: std::time::Duration,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<(&'static Asset, fs::File)>> {
+        self.files(&model.assets(), lock_wait, check, &|_| {
+            let offline = prepare.context(crate::workers::InferenceError::MissingFiles)?;
+            Ok((!offline).then_some(u64::MAX))
+        })
+    }
+
+    fn reusable(
+        &self,
+        root: &Path,
+        asset: &'static Asset,
+        spec: &Download<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<fs::File>> {
+        for path in self.copies(root, asset) {
+            if let Some(file) = assets::verified(&path, spec, check)? {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `network` gives the most bytes to download for a missing asset, or None when offline.
+    fn files(
+        &self,
+        assets: &[&'static Asset],
+        lock_wait: std::time::Duration,
+        check: &dyn Fn() -> Result<()>,
+        network: &dyn Fn(&Asset) -> Result<Option<u64>>,
+    ) -> Result<Vec<(&'static Asset, fs::File)>> {
         let root = &self.root;
         let (from_desktop, peer) = self.peer();
         let shared = peer.as_deref();
         let first = shared.filter(|_| from_desktop).unwrap_or(root);
         let mut files = Vec::new();
-        for asset in model.assets() {
+        for &asset in assets {
             check()?;
             let relative = Path::new(asset.path);
             integrity::safe_destination(root, relative)?;
@@ -244,27 +428,15 @@ impl Inventory {
             let (owner, name) = repo.split_once("--").context("Invalid model repository")?;
             let url = format!("https://huggingface.co/{owner}/{name}/resolve/{object}");
             let spec = Download {
-                name: relative
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .context("Missing model asset name")?,
                 url: &url,
-                size: asset.size,
-                sha256: asset.sha256,
+                ..pin(asset)?
             };
             let path = root.join(relative);
-            let open = |cache: &Path| -> Result<Option<fs::File>> {
-                for path in self.copies(cache, asset) {
-                    if let Some(file) = assets::verified(&path, &spec, check)? {
-                        return Ok(Some(file));
-                    }
-                }
-                Ok(None)
-            };
+            let open = |cache: &Path| self.reusable(cache, asset, &spec, check);
             let file = if let Some(file) = open(root)? {
                 file
             } else {
-                let offline = prepare.context(crate::workers::InferenceError::MissingFiles)?;
+                let network = network(asset)?;
                 // Bound contention only. Downloads and worker reads have their own timeouts.
                 let waiting = std::time::Instant::now();
                 let wait = || {
@@ -295,27 +467,23 @@ impl Inventory {
                     continue;
                 }
                 let cached = shared.map(open).transpose()?.flatten();
-                // Count this model's files together, including those already here.
+                // Count the requested files together, including those already here.
                 let done = files.iter().map(|(a, _)| a.size).sum::<u64>();
-                let total = model.assets().iter().map(|a| a.size).sum();
-                let downloading = |bytes: u64| phase(Phase::Downloading(done + bytes, total));
-                if !offline && cached.is_none() {
-                    downloading(0);
-                }
-                assets::fetch_observed(
+                let total = assets.iter().map(|a| a.size).sum();
+                let file = assets::fetch_observed(
                     &spec,
                     path.parent().unwrap(),
-                    offline,
+                    network,
                     cached,
                     &|received| {
                         if let Some(bytes) = received {
-                            downloading(bytes);
+                            phase(Phase::Downloading(done + bytes, total));
                         }
                         check()
                     },
                 )
                 .map_err(|e| {
-                    if offline
+                    if network.is_none()
                         && !e.is::<crate::Cancelled>()
                         && !e.is::<crate::workers::InferenceError>()
                     {
@@ -323,7 +491,9 @@ impl Inventory {
                     } else {
                         e
                     }
-                })?
+                })?;
+                self.published.fetch_add(1, Ordering::Relaxed);
+                file
             };
             files.push((asset, file));
         }

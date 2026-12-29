@@ -18,6 +18,6 @@
 ## Testing and review
 
 - Cover changed behavior and important failures with Rust tests. CI alone cannot verify real microphones or models.
-- Keep private tests in their owning module under `#[cfg(test)]`. Split large suites by behavior into private child modules. Share fixtures in the nearest common parent or across crates via `test-support`. Never widen production visibility for tests.
+- By default, put unit tests in a private `#[cfg(test)] mod tests { ... }` at the end of the file they test. Split large suites by behavior into private child modules. Share fixtures in the nearest common parent or across crates via `test-support`. Never widen production visibility for tests.
 - Reserve package-level `tests/` for public API and binary integration tests. When `lib.rs` or `main.rs` sits beside `Cargo.toml`, give internal test directories another name to avoid Cargo discovery.
 - Run [Quality checks](.github/workflows/quality.yml). Review the final diff and current checks before merging. Self-review suffices unless GitHub requires approval.

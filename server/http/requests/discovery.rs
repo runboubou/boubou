@@ -3,7 +3,8 @@ use super::{native::FORMATS, *};
 use boubou_runtime::{audio, profiles::LANGUAGES, tts, vad};
 use std::collections::HashMap;
 
-pub(super) fn capabilities(allowed: Apis) -> Value {
+pub(super) fn capabilities(desk: &Desk) -> Value {
+    let allowed = desk.apis;
     let mut speech = false;
     let mut transcription = false;
     let mut generation = false;
@@ -27,7 +28,7 @@ pub(super) fn capabilities(allowed: Apis) -> Value {
         (transcription && detector.is_some()).then_some("vad"),
         (transcription && turn).then_some("turn"),
     ];
-    json!({
+    let mut capabilities = json!({
         "object": "boubou.capabilities", "api_version": 3,
         "service": "boubou", "selection": "request", "models": "/v1/models",
         "detection": detector.filter(|_| allowed.detection).map(|model| json!({
@@ -52,7 +53,11 @@ pub(super) fn capabilities(allowed: Apis) -> Value {
             "max_message_bytes": realtime::MAX_READY_MESSAGE,
             "max_queued_bytes": boubou_runtime::realtime::MAX_QUEUED_BYTES
         }))
-    })
+    });
+    if desk.prepares() {
+        capabilities["prepare"] = PREPARE.into();
+    }
+    capabilities
 }
 
 pub(super) fn models(desk: &Desk) -> Value {

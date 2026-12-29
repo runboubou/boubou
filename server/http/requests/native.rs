@@ -14,7 +14,7 @@ fn wave(bytes: Option<usize>) -> [u8; 44] {
     header
 }
 
-fn chunk(client: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn chunk(client: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     write!(client, "{:x}\r\n", bytes.len())?;
     client.write_all(bytes)?;
     client.write_all(b"\r\n")?;

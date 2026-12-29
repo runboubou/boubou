@@ -125,12 +125,23 @@ impl Operations {
         &self,
         model: Model,
         launch: &mut Launch,
-        offline: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        let files =
-            self.files
-                .native_files(model, Some(offline), Duration::from_secs(300), check)?;
+        // A content request must not wait for another consumer's download.
+        let wait = if self.files.desktop {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(300)
+        };
+        let files = match self
+            .files
+            .native_files(model, Some(self.files.offline), wait, check)
+        {
+            Err(e) if self.files.desktop && matches!(e.downcast_ref(), Some(Unavailable::Busy)) => {
+                bail!(InferenceError::MissingFiles)
+            }
+            result => result?,
+        };
         for (asset, file) in files {
             #[cfg(unix)]
             let fd = super::unix::inherit(&mut launch.command, file.as_raw_fd(), None)?;
@@ -158,32 +169,41 @@ impl Operations {
         Ok(())
     }
 
+    fn check_session_capacity(
+        &self,
+        choices: Selection,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        ensure!(choices.check_capacity().is_ok(), Unavailable::Capacity);
+        let needed = choices
+            .models()
+            .map(|m| Peak::new(m, m.peak_for(choices.context_tokens())))
+            .sum();
+        budget::check(needed, self.pool.reclaimable()?, check)
+    }
+
     /// A live caller has to remain interruptible even when a file request
     /// hangs. Keep a separate, fully charged slot for each selected model.
     pub(crate) fn session(
         &self,
         choices: Selection,
-        offline: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let peak = choices.required_memory();
-        check()?;
-        ensure!(choices.check_capacity().is_ok(), Unavailable::Capacity);
+        self.check_session_capacity(choices, check)?;
         let cost = |model: Model| Peak::new(model, model.peak_for(choices.context_tokens()));
-        let needed: Peak = choices.models().map(cost).sum();
-        budget::check(needed, self.pool.reclaimable()?, check)?;
         let _preparing = Preparing;
         // Pin every executable and its libraries before preparing any assets.
         let mut commands = choices
             .models()
             .map(|m| Ok((m, self.executable(m, check).context(m)?)))
             .collect::<Result<Vec<_>>>()?;
-        if !offline {
+        if !self.files.offline {
             self.files.check_space(choices)?;
         }
         for (model, launch) in &mut commands {
-            self.attach_files(*model, launch, offline, check)
-                .context(*model)?;
+            self.attach_files(*model, launch, check).context(*model)?;
         }
         check()?;
         let records = self.with_capacity(|| {
@@ -253,7 +273,7 @@ impl Operations {
                 if !self.files.offline && self.standalone.is_none() {
                     budget::check(needed, self.pool.reclaimable()?, check)?;
                 }
-                self.attach_files(model, &mut launch, self.files.offline, check)?;
+                self.attach_files(model, &mut launch, check)?;
                 check()?;
                 Ok(launch)
             },
@@ -571,17 +591,31 @@ pub(crate) fn ready_reader(server: &Server, check: &dyn Fn() -> Result<()>) -> R
 }
 
 impl crate::Runtime {
-    /// Fetch and verify the selected binding. Offline inspection is read-only.
-    pub fn prepare(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    /// Games check before prompting. Opening the session checks again at use.
+    pub fn check_session_capacity(
+        &self,
+        choices: Selection,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.ops.check_session_capacity(choices, check)
+    }
+
+    pub(crate) fn check_runner(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return check();
         }
-        let _preparing = Preparing;
         let _launch = self.ops.executable(model, check)?;
         #[cfg(windows)]
         if let Some(guard) = &_launch.guard {
             guard.loaded();
         }
+        Ok(())
+    }
+
+    /// Fetch and verify the selected binding. Offline inspection is read-only.
+    pub fn prepare(&self, model: Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        let _preparing = Preparing;
+        self.check_runner(model, check)?;
         self.ops.files.native_files(
             model,
             (!self.ops.files.offline).then_some(false),

@@ -34,7 +34,8 @@ Windows accepts only a keyed loopback request with the listener's exact
 `Host` and a matching `Origin` if present. Use the `127.0.0.1` address
 printed by the service and send `Authorization: Bearer <key>` with the key
 from the indicated file. The Windows service uses verified local assets.
-Run `boubou pull MODEL` to prepare any missing ones before starting work.
+Check [Desktop preparation](#desktop-preparation) or use `boubou pull MODEL`
+for the standalone CLI.
 
 ### Prepare models
 
@@ -51,9 +52,59 @@ any voice on that binding. Check `installed` for the requested voice in
 `GET /v1/audio/voices?model=…` before using it offline. For native workers,
 `loaded` means the worker has opened the model and reported readiness.
 
+#### Desktop preparation
+
+Desktop inference and Realtime use verified local files only and return
+`missing_files` when a selected model or voice is missing, including after a
+Realtime upgrade or voice change. Independent CLI hosts keep their existing
+policies and omit `prepare` from `GET /v1/capabilities`.
+
+Only a Desktop loopback listener with local controls advertises
+`"prepare": "/v1/models/prepare"` in `GET /v1/capabilities`. Send
+`POST /v1/models/prepare` with up to 64 KiB of flat JSON string fields:
+`operation` (`transcription`, `detection`, `speech` or `realtime`, limited to
+enabled `--apis`) plus the existing selection fields (`model`, optional
+`backend` and built-in `voice` for standalone operations, or the Realtime stage
+fields `stt`, `llm`, `tts`, `vad`, `turn`, their `*_backend` fields and
+`voice`). Reference speech needs no recording here. Content, unknown fields,
+URLs and paths are rejected.
+
+Normal HTTP errors apply before streaming, including `409 busy` when
+preparation slots are full. Once admitted, the response streams
+`application/x-ndjson` records with `state` (`waiting`, `downloading`,
+`paused` or `verifying`) and ends with `prepared`, `cancelled` or `failed`.
+A cancelled stream carries code `cancelled`. A failure carries `download_failed`,
+`insufficient_space`, `verification_failed`, `runner_unavailable` or
+`shutting_down`. Only `prepared` confirms verified files. It reserves no
+worker, capacity or session. Approval, pause, resume and cancel controls
+stay local to Desktop. Closing the stream withdraws only this request.
+Already verified models need no preparation call.
+
+```sh
+api=http://127.0.0.1:2682/v1
+# 1. Check whether this listener advertises "prepare": "/v1/models/prepare"
+curl -fsS "$api/capabilities"
+
+# 2. Prepare the selected model before sending input
+curl -fsSN "$api/models/prepare?app_name=ExampleApp" \
+  -H 'Content-Type: application/json' \
+  -d '{"operation":"speech","model":"pocket-tts:english_2026-10","voice":"alba"}'
+# Read each record. Continue only after {"state":"prepared"}.
+
+# 3. After "prepared", send the same model and voice to the existing API
+curl -fsS "$api/audio/speech?app_name=ExampleApp" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"pocket-tts:english_2026-10","voice":"alba","input":"Hello."}' \
+  -o sample.wav
+```
+
+If the stream closes before a final `prepared`, `cancelled` or `failed` record,
+repeat `POST /v1/models/prepare` with the same selection. Already verified
+files finish with `prepared` without prompting again.
+
 ### Desktop activity
 
-Audio POSTs and Realtime upgrades accept an optional `app_name` query
+Audio POSTs, preparation requests and Realtime upgrades accept an optional `app_name` query
 parameter, such as `?app_name=Dictation`. Use a public label because
 clients may log URLs. Send it once, up to 64 UTF-8 bytes, without control
 characters. Absent, blank, repeated or invalid labels appear anonymously.

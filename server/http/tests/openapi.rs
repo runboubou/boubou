@@ -12,6 +12,7 @@ fn spec() -> Value {
 /// An operation as the description keys it: the lowercase method and the path after `/v1`.
 type Operation = (&'static str, &'static str);
 const CAPABILITIES: Operation = ("get", "/capabilities");
+const PREPARE: Operation = ("post", "/models/prepare");
 const MODELS: Operation = ("get", "/models");
 const VOICES: Operation = ("get", "/audio/voices");
 const DETECTIONS: Operation = ("post", "/audio/detections");
@@ -19,7 +20,14 @@ const SPEECH: Operation = ("post", "/audio/speech");
 const TRANSCRIPTIONS: Operation = ("post", "/audio/transcriptions");
 const REALTIME: Operation = ("get", "/realtime");
 
-const SELECTABLE: &[Operation] = &[VOICES, DETECTIONS, SPEECH, TRANSCRIPTIONS, REALTIME];
+const SELECTABLE: &[Operation] = &[
+    VOICES,
+    DETECTIONS,
+    SPEECH,
+    TRANSCRIPTIONS,
+    REALTIME,
+    PREPARE,
+];
 
 /// What `requests` sends besides refusals when each request selects its models.
 const LOCAL: &[(u16, &str, &[Operation])] = &[
@@ -47,6 +55,7 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
     const ALL: &[Operation] = &[
         CAPABILITIES,
         MODELS,
+        PREPARE,
         VOICES,
         DETECTIONS,
         SPEECH,
@@ -65,13 +74,14 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         | Refusal::InvalidKey
         | Refusal::AmbiguousCredentials
         | Refusal::ShuttingDown => ALL,
-        Refusal::NotFound => &[DETECTIONS],
-        Refusal::NotSelected => &[VOICES, SPEECH, TRANSCRIPTIONS, REALTIME],
+        Refusal::NotFound => &[DETECTIONS, PREPARE],
+        Refusal::NotSelected => &[VOICES, SPEECH, TRANSCRIPTIONS, REALTIME, PREPARE],
         Refusal::Framing
         | Refusal::ContentType
         | Refusal::BodyTooLarge
-        | Refusal::UploadTimeout => &[DETECTIONS, SPEECH, TRANSCRIPTIONS],
-        Refusal::Busy | Refusal::RunnerUnavailable => &[SPEECH, TRANSCRIPTIONS, DETECTIONS],
+        | Refusal::UploadTimeout => &[DETECTIONS, SPEECH, TRANSCRIPTIONS, PREPARE],
+        Refusal::Busy => &[SPEECH, TRANSCRIPTIONS, DETECTIONS, PREPARE],
+        Refusal::RunnerUnavailable => &[SPEECH, TRANSCRIPTIONS, DETECTIONS, PREPARE],
     }
 }
 
@@ -149,7 +159,12 @@ fn the_description_lists_each_route_with_the_method_the_gateway_takes() {
     assert_eq!(spec["servers"][0]["url"], "http://127.0.0.1:2682/v1");
     let paths = spec["paths"].as_object().unwrap();
     let cache = cache();
-    let door = offline(&cache);
+    let door = Door::open(
+        &Options::loopback(0),
+        &cache,
+        Arc::new(Runtime::desktop(&cache)),
+    )
+    .unwrap();
     let link = &door.links.here;
     for (path, item) in paths {
         let ask = |method: &str| {
@@ -278,7 +293,12 @@ fn discovery_models_and_voices_match_their_schemas() {
             apis,
             ..Options::loopback(0)
         };
-        let door = Door::open(&options, &cache, local_service(&cache)).unwrap();
+        let runtime = if apis.is_none() {
+            Arc::new(Runtime::desktop(&cache))
+        } else {
+            local_service(&cache)
+        };
+        let door = Door::open(&options, &cache, runtime).unwrap();
         let link = &door.links.here;
         for (path, query) in [
             ("/capabilities", ""),
