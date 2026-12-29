@@ -100,7 +100,7 @@ fn tokenizer(bytes: &[u8], config: &TTSConfig) -> Result<ptts::tok::Tok> {
 // select one explicitly. The decoder context excludes the current frame.
 fn layout_config(layout: &str) -> Result<TTSConfig> {
     use ptts::flow_lm::FlowType;
-    let mut config: TTSConfig = serde_json::from_str(include_str!("english.json"))?;
+    let mut config: TTSConfig = serde_json::from_str(include_str!("base_config.json"))?;
     let lm = &mut config.flow_lm;
     let codec = &mut config.mimi;
     match layout {
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn a_valid_tokenizer_for_a_different_vocabulary_is_not_a_match() -> Result<()> {
-        let config: TTSConfig = serde_json::from_str(include_str!("english.json"))?;
+        let config: TTSConfig = serde_json::from_str(include_str!("base_config.json"))?;
         let other=br#"{"version":"1.0","added_tokens":[],"model":{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["a",-1.0]]}}"#;
         ptts::tok::Tok::from_bytes(other)?;
         assert!(tokenizer(other, &config).is_err());
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn stock_voices_use_the_filled_key_and_value_planes_in_every_layer() -> Result<()> {
-        let mut config: TTSConfig = serde_json::from_str(include_str!("english.json"))?;
+        let mut config: TTSConfig = serde_json::from_str(include_str!("base_config.json"))?;
         config.flow_lm.num_layers = 1;
         config.flow_lm.num_heads = 1;
         config.flow_lm.d_model = 2;

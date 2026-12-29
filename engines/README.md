@@ -77,7 +77,7 @@ Run `./workers/tree/boubou.exe pull <model>` for [each requested model](../serve
    to an immutable revision, size and SHA-256. Files can come from different revisions. Snapshots in one cache reuse a file with the same size and digest.
 2. **Verify and load.** [Preparation](../runtime/models/install.rs) verifies the assets and opens read-only descriptors.
    [Workers](worker.rs) check the bytes they consume. Keep format checks with [Whisper](whisper/recognition.rs),
-   [Parakeet](onnx/recognition.rs), [Qwen](llama/generation.rs) or [Pocket](pocket/main.rs). A new tokenizer, decoder or voice format needs a matching implementation.
+   [Parakeet](onnx/parakeet.rs), [Qwen3.5](llama/qwen35.rs) or [Pocket](pocket/main.rs). A new tokenizer, decoder or voice format needs a matching implementation.
 3. **Exercise the public path.** Test discovery, missing or corrupt files, incompatible exports, a clean download and offline inference.
    Compare standalone and session selections. Add fixtures beside the [asset checks](../runtime/models/catalog/native/assets.rs).
 

@@ -1,7 +1,7 @@
 //! One verified native reader per process. A reference request gets a fresh worker.
 #[path = "../frames.rs"]
 mod frames;
-mod omni;
+mod omnivoice;
 mod protocol;
 #[path = "../resample.rs"]
 mod resample;
@@ -53,7 +53,7 @@ fn main() -> std::process::ExitCode {
                     .ok()
                     .context("Expected four VoxCPM2 files")?,
             ),
-            "omni-stock" | "omni" => omni::serve(
+            "omni-stock" | "omni" => omnivoice::serve(
                 files
                     .try_into()
                     .ok()

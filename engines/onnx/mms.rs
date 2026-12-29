@@ -115,7 +115,7 @@ fn ids(chunk: &str, vocab: &HashMap<char, i64>) -> Vec<i64> {
 
 /// Model-ready chunks, each with the silence that follows it.
 fn chunks(text: &str, vocab: &HashMap<char, i64>) -> Result<Vec<(String, usize)>> {
-    let text = crate::english::normalize(text);
+    let text = crate::english_normalization::normalize(text);
     let chars: Vec<char> = text.chars().collect();
     let letter = |i: usize| chars.get(i).is_some_and(char::is_ascii_lowercase);
     let (mut chunks, mut phrase) = (Vec::new(), String::new());
