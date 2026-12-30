@@ -102,7 +102,11 @@ fn a_loss_during_a_reply_drops_the_rest_of_it_and_the_next_one_plays() {
         rig.sink.device().pending -= 700 * MS;
         let tail = rig.now + Duration::from_millis(100);
         rig.sink.device().capture_after = Some(tail);
+        let overlapping = Instant::now();
         rig.lose();
+        let later = Instant::now() + Duration::from_millis(1);
+        assert!(rig.queue.blocks_capture(overlapping));
+        assert!(!rig.queue.blocks_capture(later));
         assert!(!rig.sink.available());
         assert_eq!(rig.sink.capture_after(), Some(tail));
         assert!(!rig.queue.full(), "keep reading while the device reopens");
