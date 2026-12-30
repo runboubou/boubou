@@ -410,7 +410,7 @@ impl Executor {
     fn launch_probe(
         &self,
         model: &Model,
-        file: &File,
+        mut file: &File,
         request: Option<Peak>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
@@ -451,7 +451,10 @@ impl Executor {
             // Keep the charge until the whole process group has exited.
             owner.retiring_probes.lock().unwrap().push(worker);
         }
-        result.and(stopped)
+        result.and(stopped)?;
+        // On macOS the inspector and the next reader share the file offset.
+        std::io::Seek::rewind(&mut file)?;
+        Ok(())
     }
 
     pub(super) fn attach_files(

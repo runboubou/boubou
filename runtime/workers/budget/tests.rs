@@ -527,3 +527,19 @@ fn a_process_limit_applies_to_one_reader_at_a_time() {
     assert_eq!(together.ram, 5);
     assert_eq!(together.largest_reader, 3);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hub_decoder_already_needs_the_process_limit_before_pinning() -> Result<()> {
+    use crate::models::catalog::Bound;
+    let pinned = crate::test_support::gguf().record()?.model(None, None)?;
+    let Model::Generation(llm) = &pinned else {
+        unreachable!()
+    };
+    let unpinned = Model::Generation(Bound::builtin(llm));
+    assert!(unpinned.pin().is_none());
+    assert_eq!(Peak::new(&unpinned, 7).largest_reader, 7);
+    assert_eq!(Peak::new(&pinned, 7).largest_reader, 7);
+    assert_eq!(Peak::new(&SPEECH, 7).largest_reader, 0);
+    Ok(())
+}

@@ -172,7 +172,13 @@ impl Peak {
             ram: host_bytes(bytes, cuda),
             vram: cuda.then_some(bytes),
             #[cfg(target_os = "linux")]
-            largest_reader: if model.pin().is_some() { bytes } else { 0 },
+            // A new GGUF has no pin until its bytes have been checked.
+            largest_reader: if model.pin().is_some()
+                || matches!(model, Model::Generation(llm) if llm.text_only()) {
+                bytes
+            } else {
+                0
+            },
         }
     }
 }

@@ -66,6 +66,7 @@ read -r line <&4
         inventory.probe_new(&model, &files, &|m, file| {
             host.executor.probe(m, file, check)
         })?;
+        assert_eq!(std::io::Seek::stream_position(&mut &files[0].1)?, 0);
         pending.publish(check)
     };
     let rejected = prepare("gguf/1 invalid\n", &|| Ok(())).unwrap_err();
