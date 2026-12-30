@@ -79,6 +79,8 @@ A complete reply has `"done":true`. A `done_reason` of `length` means it reached
 
 ## Speech and recordings
 
+Transcription returns a final result for each file. For live captions, use [Realtime](realtime/README.md#speech-tools-and-history) with a recognizer whose backend reports `incremental:true` in `GET /v1/models`.
+
 Speech returns a WAV by default. For playback during synthesis, set `"stream":true` and choose a backend whose `incremental` is true in `GET /v1/models`. Some models generate more slowly than they play, so buffer if gaps matter. Discard output that ends early. See `createSpeech` in [OpenAPI](openapi.json) for model limits.
 
 ### Voice cloning

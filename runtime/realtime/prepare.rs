@@ -215,6 +215,7 @@ impl State {
     fn apply(&mut self, request: Option<String>, settings: Settings, edit: Update) {
         if edit.resets_input(&self.settings) {
             self.clear_audio();
+            self.preview = None;
         } else if let Some(vad) = &settings.detect {
             self.audio.trim_idle(vad);
         }

@@ -6,7 +6,7 @@ use Value::{Bytes, Fixed, Int};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
-/// Nodes, names and shapes. Observed exports need up to 15 MB.
+/// Nodes, names and shapes. Observed exports need up to 19 MB.
 const MAX_STRUCTURE: u64 = 32 << 20;
 const MAX_NODES: usize = 16_384;
 const MAX_DEPTH: usize = 4;
@@ -97,8 +97,80 @@ fn profile(role: &str) -> Result<(u64, &'static [Io], &'static [Io])> {
                 ("output_states_2", F32, &[2, 1, 640]),
             ],
         ),
+        // `zipformer` lists the exact layouts.
+        "zipformer_encoder" => (128 << 20, &[], &[]),
+        "zipformer_decoder" => (4 << 20, &[], &[]),
+        "zipformer_joiner" => (2 << 20, &[], &[]),
         _ => bail!("Unknown ONNX role {role}"),
     })
+}
+
+/// Model symbols of the streaming Zipformer2 export, before `#0` and `#1`.
+const ZIPFORMER_SYMBOLS: usize = 500;
+
+/// Accepted inputs and outputs of a Zipformer2 graph, in feed order. The reader
+/// takes its state layout from them, so sizes must be literal. A negative size
+/// may also be symbolic, as exported for the batch and inferred output lengths.
+fn zipformer(role: &str) -> Vec<[Vec<Outlet>; 2]> {
+    let io = |name: &str, kind, dims: &[i64]| (name.to_owned(), kind, dims.to_vec());
+    match role {
+        "zipformer_encoder" => [128, 64]
+            .map(|left| [zipformer_state(left, false), zipformer_state(left, true)])
+            .into(),
+        "zipformer_decoder" => vec![[
+            vec![io("y", I64, &[-1, 2])],
+            vec![io("decoder_out", F32, &[-1, 512])],
+        ]],
+        "zipformer_joiner" => vec![[
+            vec![
+                io("encoder_out", F32, &[-1, 512]),
+                io("decoder_out", F32, &[-1, 512]),
+            ],
+            vec![io("logit", F32, &[-1, ZIPFORMER_SYMBOLS as i64])],
+        ]],
+        _ => Vec::new(),
+    }
+}
+
+/// One side of the 16-layer encoder: 45 feature frames in or 8 encoded frames
+/// out, then the state. `left` is the context of the first stack in frames.
+fn zipformer_state(left: i64, output: bool) -> Vec<Outlet> {
+    let (prefix, sign, first) = if output {
+        ("new_", -1, ("encoder_out", vec![-1, -8, 512]))
+    } else {
+        ("", 1, ("x", vec![-1, 45, 80]))
+    };
+    let mut state = Vec::new();
+    // Layers, downsampling, attention heads, width and convolution history.
+    for (layers, factor, heads, width, history) in [
+        (2, 1, 4, 192, 15),
+        (2, 2, 4, 256, 15),
+        (3, 4, 4, 384, 7),
+        (4, 8, 8, 512, 7),
+        (3, 4, 4, 384, 7),
+        (2, 2, 4, 256, 15),
+    ] {
+        let left = sign * left / factor;
+        for _ in 0..layers {
+            let layer = state.len() / 6;
+            state.extend(
+                [
+                    ("key", vec![left, -1, 32 * heads]),
+                    ("nonlin_attn", vec![1, -1, left, width * 3 / 4]),
+                    ("val1", vec![left, -1, 12 * heads]),
+                    ("val2", vec![left, -1, 12 * heads]),
+                    ("conv1", vec![-1, width, history]),
+                    ("conv2", vec![-1, width, history]),
+                ]
+                .map(|(name, dims)| (format!("{prefix}cached_{name}_{layer}"), F32, dims)),
+            );
+        }
+    }
+    let embed = vec![-1, sign * 128, sign * 3, sign * 19];
+    state.insert(0, (first.0.to_owned(), F32, first.1));
+    state.push((format!("{prefix}embed_states"), F32, embed));
+    state.push((format!("{prefix}processed_lens"), I64, vec![-1]));
+    state
 }
 
 /// Check the reader layout, skip tensor bodies and rewind the handle.
@@ -113,17 +185,23 @@ pub fn stream(
         file.seek(SeekFrom::End(0))? <= size,
         "Oversized ONNX {role}"
     );
-    let scan = Scan::model(&mut file, role == "kokoro", check)?;
+    let scan = Scan::model(&mut file, role, check)?;
     ensure!(
         !scan.kokoro || scan.symbols,
         "Missing Kokoro symbol embedding"
     );
-    ensure!(
+    let compatible = if role.starts_with("zipformer_") {
+        scan.integer_matmul
+            && scan.signed_weights
+            && zipformer(role).iter().any(|[inputs, outputs]| {
+                exact(&scan.inputs, inputs) && exact(&scan.outputs, outputs)
+            })
+    } else {
         scan.inputs.len() == inputs.len()
             && fits(&scan.inputs, inputs)
-            && fits(&scan.outputs, outputs),
-        "Incompatible ONNX {role}"
-    );
+            && fits(&scan.outputs, outputs)
+    };
+    ensure!(compatible, "Incompatible ONNX {role}");
     let width = scan
         .outputs
         .iter()
@@ -156,6 +234,31 @@ pub fn vocabulary(joint: Option<i64>, text: &[u8]) -> Result<Vec<&str>> {
         "Incompatible TDT vocabulary"
     );
     Ok(pieces)
+}
+
+/// Zipformer2 symbols from `symbol id` lines in id order, matching the joint
+/// output. Trailing `#0`, `#1`... disambiguation tags are omitted.
+pub fn zipformer_tokens(text: &[u8]) -> Result<Vec<&str>> {
+    let mut symbols = Vec::new();
+    for (i, line) in str::from_utf8(text)?.lines().enumerate() {
+        let (symbol, id) = line
+            .rsplit_once(' ')
+            .context("Invalid Zipformer vocabulary")?;
+        // The worker reply ends its text with NUL.
+        ensure!(
+            id.parse() == Ok(i) && !symbol.is_empty() && !symbol.contains(char::is_control),
+            "Invalid Zipformer vocabulary"
+        );
+        match i.checked_sub(ZIPFORMER_SYMBOLS) {
+            None => symbols.push(symbol),
+            Some(tag) => ensure!(symbol == format!("#{tag}"), "Unexpected Zipformer symbol"),
+        }
+    }
+    ensure!(
+        symbols.len() == ZIPFORMER_SYMBOLS && symbols[..3] == ["<blk>", "<sos/eos>", "<unk>"],
+        "Incompatible Zipformer vocabulary"
+    );
+    Ok(symbols)
 }
 
 /// Apply the same symbol and index checks before staging a voice and loading it.
@@ -206,6 +309,18 @@ fn fits(declared: &[Outlet], wanted: &[Io]) -> bool {
         .all(|io| wanted.iter().any(|other| other.0 == io.0 && matches(other)))
 }
 
+/// Same names, order and types, and sizes as described at `zipformer`.
+fn exact(declared: &[Outlet], wanted: &[Outlet]) -> bool {
+    declared.len() == wanted.len()
+        && declared.iter().zip(wanted).all(|(d, w)| {
+            (&d.0, d.1, d.2.len()) == (&w.0, w.1, w.2.len())
+                && d.2
+                    .iter()
+                    .zip(&w.2)
+                    .all(|(&g, &e)| g == e.abs() || g == -1 && e < 0)
+        })
+}
+
 #[derive(Clone, Copy)]
 enum Value {
     Int(u64),
@@ -223,6 +338,9 @@ struct Scan<'a, R> {
     at: u64,
     check: &'a dyn Fn() -> Result<()>,
     kokoro: bool,
+    max_outlets: usize,
+    integer_matmul: bool,
+    signed_weights: bool,
     /// Found Kokoro's 178 symbols of 512 values. Kitten shares its interface
     /// but embeds narrower ones.
     symbols: bool,
@@ -234,7 +352,7 @@ struct Scan<'a, R> {
 }
 
 impl<'a, R: Read + Seek> Scan<'a, R> {
-    fn model(mut source: R, kokoro: bool, check: &'a dyn Fn() -> Result<()>) -> Result<Self> {
+    fn model(mut source: R, role: &str, check: &'a dyn Fn() -> Result<()>) -> Result<Self> {
         let end = source.seek(SeekFrom::End(0))?;
         source.rewind()?;
         let mut source = BufReader::with_capacity(64 << 10, source);
@@ -247,7 +365,15 @@ impl<'a, R: Read + Seek> Scan<'a, R> {
             source,
             at: 0,
             check,
-            kokoro,
+            kokoro: role == "kokoro",
+            integer_matmul: false,
+            signed_weights: false,
+            // This encoder passes its state through 98 of them.
+            max_outlets: if role == "zipformer_encoder" {
+                99
+            } else {
+                MAX_OUTLETS
+            },
             symbols: false,
             nodes: 0,
             weights: 0,
@@ -381,7 +507,7 @@ impl<'a, R: Read + Seek> Scan<'a, R> {
                             11 => &mut scan.inputs,
                             _ => &mut scan.outputs,
                         };
-                        ensure!(outlets.len() < MAX_OUTLETS, "Too many ONNX outlets");
+                        ensure!(outlets.len() < scan.max_outlets, "Too many ONNX outlets");
                         ensure!(
                             !outlets.iter().any(|o| o.0 == outlet.0),
                             "Duplicate ONNX outlet"
@@ -460,6 +586,7 @@ impl<'a, R: Read + Seek> Scan<'a, R> {
             Ok(())
         })?;
         let has = |ops: &str| ops.split_whitespace().any(|name| name == op);
+        self.integer_matmul |= op == "MatMulInteger";
         ensure!(
             match domain.as_str() {
                 "" | "ai.onnx" => has(STANDARD) || self.kokoro && has(KOKORO),
@@ -505,6 +632,7 @@ impl<'a, R: Read + Seek> Scan<'a, R> {
             },
         )?;
         self.symbols |= dims == [178, 512];
+        self.signed_weights |= kind == 3 && dims.len() == 2;
         let elements = dims
             .iter()
             .try_fold(1u64, |n, &dim| {
@@ -626,6 +754,100 @@ mod tests {
         assert!(graph(&kokoro(512), "kokoro").is_err());
     }
 
+    /// Declares a layout as exported, with every size that may be symbolic so.
+    fn layout(sides: &[Vec<Outlet>; 2]) -> Vec<u8> {
+        with_matrix(sides, "MatMulInteger", 3)
+    }
+
+    fn with_matrix([inputs, outputs]: &[Vec<Outlet>; 2], op: &str, kind: u64) -> Vec<u8> {
+        let side = |field, list: &[Outlet]| -> Vec<u8> {
+            list.iter()
+                .flat_map(|(name, kind, dims)| declare(field, name, *kind, dims))
+                .collect()
+        };
+        let weights = [int(1, 1), int(1, 1), int(2, kind), bytes(9, [1])].concat();
+        let graph = [
+            node("", op, &[]),
+            bytes(5, weights),
+            side(11, inputs),
+            side(12, outputs),
+        ]
+        .concat();
+        [int(1, 8), bytes(7, graph)].concat()
+    }
+
+    #[test]
+    fn a_zipformer_encoder_has_one_ordered_layout_per_context() {
+        let role = "zipformer_encoder";
+        let [long, short] = zipformer(role).try_into().unwrap();
+        for sides in [&long, &short] {
+            assert_eq!(sides.each_ref().map(Vec::len), [99, 99]);
+            graph(&layout(sides), role).unwrap();
+            assert!(graph(&with_matrix(sides, "MatMulInteger", 2), role).is_err());
+            assert!(graph(&with_matrix(sides, "MatMul", 3), role).is_err());
+        }
+        // Spot checks against the export, whose other sizes are derived.
+        let named = |name: &str| long.iter().flatten().find(|o| o.0 == name).unwrap();
+        assert_eq!(long[0][43], *named("cached_key_7"));
+        assert_eq!(named("cached_key_7").2, [16, -1, 256]);
+        assert_eq!(named("cached_nonlin_attn_15").2, [1, -1, 64, 192]);
+        assert_eq!(named("new_cached_val2_4").2, [-32, -1, 48]);
+        assert_eq!(named("cached_conv1_3").2, [-1, 256, 15]);
+
+        // Inferred lengths may be literal, but only with the right size.
+        let refused = |edit: &dyn Fn(&mut [Vec<Outlet>; 2])| {
+            let mut sides = long.clone();
+            edit(&mut sides);
+            graph(&layout(&sides), role).is_err()
+        };
+        assert!(!refused(&|s| s[1][1].2 = vec![128, 1, 128]));
+        assert!(refused(&|s| s[1][1].2 = vec![64, 1, 128]));
+        assert!(refused(&|s| s[1][0].2 = vec![-1, 16, 512]));
+        // Contexts must agree, and state sizes must be known before a run.
+        assert!(refused(&|s| s[0][1] = short[0][1].clone()));
+        assert!(refused(&|s| s[0][1].2[0] = -1));
+        assert!(refused(&|s| s[0][0].2[1] = -1));
+        assert!(refused(&|s| s[0][5].2[0] = 2));
+        assert!(refused(&|s| s[0][98].1 = I32));
+        assert!(refused(&|s| s[0].swap(3, 4)));
+        assert!(refused(&|s| s[1].swap(3, 4)));
+        assert!(refused(&|s| drop(s[1].pop())));
+        assert!(refused(&|s| s[1].push(("extra".into(), F32, vec![1]))));
+        let other = [false, true].map(|output| zipformer_state(32, output));
+        assert!(graph(&layout(&other), role).is_err());
+    }
+
+    #[test]
+    fn zipformer_graphs_share_their_widths() {
+        for (role, field, index) in [
+            ("zipformer_decoder", 0, 0),
+            ("zipformer_decoder", 1, 0),
+            ("zipformer_joiner", 0, 0),
+            ("zipformer_joiner", 0, 1),
+            ("zipformer_joiner", 1, 0),
+        ] {
+            let mut sides = zipformer(role).remove(0);
+            graph(&layout(&sides), role).unwrap();
+            let width = sides[field][index].2[1];
+            for other in [-1, width - 1] {
+                sides[field][index].2[1] = other;
+                assert!(graph(&layout(&sides), role).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn other_readers_keep_their_outlet_limit() {
+        let extra = |count| -> Vec<u8> {
+            (0..count)
+                .flat_map(|i| declare(12, &format!("extra{i}"), F32, &[]))
+                .collect()
+        };
+        // Silero declares two outputs itself.
+        graph(&export("silero", &extra(MAX_OUTLETS - 2)), "silero").unwrap();
+        assert!(graph(&export("silero", &extra(MAX_OUTLETS - 1)), "silero").is_err());
+    }
+
     #[test]
     fn only_embedded_tensors_and_known_operators_are_accepted() {
         let tensor = [int(1, 2), int(2, F32), bytes(9, [0; 8])].concat();
@@ -741,6 +963,35 @@ mod tests {
         assert!(vocabulary(Some(9), text.as_bytes()).is_err());
         for text in ["<unk> 0\n<blk> 1\na 2", "a 1\nb 0\n<blk> 2", "a b c", ""] {
             assert!(vocabulary(Some(8), text.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn zipformer_symbols_are_ordered_and_exclude_disambiguation_tags() {
+        let mut lines: Vec<_> = (0..502).map(|i| format!("\u{2581}s{i} {i}")).collect();
+        for (i, line) in ["<blk> 0", "<sos/eos> 1", "<unk> 2"].iter().enumerate() {
+            lines[i] = line.to_string();
+        }
+        lines[500] = "#0 500".into();
+        lines[501] = "#1 501".into();
+        let text = lines.join("\n");
+        let symbols = zipformer_tokens(text.as_bytes()).unwrap();
+        assert_eq!((symbols.len(), symbols[499]), (500, "\u{2581}s499"));
+        assert!(zipformer_tokens(lines[..499].join("\n").as_bytes()).is_err());
+        for (i, line) in [
+            (0, "<blank> 0"),
+            (2, "<unk> 3"),
+            (7, " 7"),
+            (7, "a\0b 7"),
+            (500, "extra 500"),
+            (501, "#2 501"),
+        ] {
+            let mut lines = lines.clone();
+            lines[i] = line.into();
+            assert!(
+                zipformer_tokens(lines.join("\n").as_bytes()).is_err(),
+                "{line:?}"
+            );
         }
     }
 

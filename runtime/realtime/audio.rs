@@ -84,6 +84,12 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
+    /// Only the assigned prefix is stable. Pending scores and rate conversion
+    /// can still change which samples belong to this turn.
+    pub fn assigned(&self) -> &[i16] {
+        &self.samples
+    }
+
     // An idle detector needs at least a voiced frame and a quiet one
     // to commit a turn. Preserve that decision across a later reset.
     pub fn may_end(&self, selection: &Selection) -> bool {

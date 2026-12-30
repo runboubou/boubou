@@ -631,6 +631,9 @@ impl Serialize for Description {
         if let Some(voice) = &self.settings.voice {
             session["streaming"] = json!({"say":true, "tts":voice.incremental()});
         }
+        if let Some(stt) = &self.models.stt {
+            session["streaming"]["stt"] = stt.incremental().into();
+        }
         session["id"] = self.id.clone().into();
         session["position"] = self.position.clone().into();
         session["type"] = "realtime".into();

@@ -7,6 +7,7 @@ mod conversation;
 mod detection;
 mod input;
 mod playback;
+mod preview;
 mod request;
 mod tools;
 

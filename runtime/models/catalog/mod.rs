@@ -115,6 +115,7 @@ pub struct Recognizer {
 pub(crate) enum Decoder {
     Whisper(usize),
     Parakeet,
+    Zipformer,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

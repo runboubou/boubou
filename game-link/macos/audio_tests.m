@@ -48,10 +48,17 @@ static void releaseAfterGap(bool gap, size_t limit) {
         AudioTimeStamp stamp = { .mFlags = kAudioTimeStampHostTimeValid,
             .mHostTime = mic->began + [AVAudioTime hostTimeForSeconds:late ? 0.08 : 0.02 * i] };
         capture((__bridge void *)mic, NULL, &buffer, &stamp, 0, NULL);
+        if (i != 1) continue;
+        // Poll during the second packet. The half sample absorbs clock rounding.
+        confirmDown(mic, mic->began + [AVAudioTime hostTimeForSeconds:480.5 / 16000]);
+        require(bou_mic_peek((__bridge void *)mic, 480) == mic->samples, "missing held speech");
+        require(!bou_mic_peek((__bridge void *)mic, 481), "previewed unconfirmed speech");
+        confirmDown(mic, mic->deadline);
     }
-    int16_t output[960];
-    size_t count = heldSamples(mic, output);
+    const int16_t *output;
+    size_t count = heldSamples(mic, &output);
     require(!mic->failed && count > 0 && (gap || count == limit), "lost a continuous hold");
+    require(output == mic->samples && (count < 480) == gap, "a late gap must shorten the previewed clip");
     for (size_t i = 0; i < count; i++) require(output[i] == 1, "captured post-release speech");
     require(mic->packet != 0, "missing capture progress");
     mic->packet -= [AVAudioTime hostTimeForSeconds:0.3];

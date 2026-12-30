@@ -95,6 +95,7 @@ pub fn alias(name: &str) -> &str {
         "whisper:tiny" => "whisper-tiny",
         "whisper:turbo" => "whisper-large-v3-turbo",
         "parakeet" => super::PARAKEET,
+        "zipformer2" => super::ZIPFORMER,
         "phonon" => "phonon:31m-en",
         "kokoro" => "kokoro:82m",
         "silero" => "silero-vad:5",
@@ -254,6 +255,16 @@ impl Manifest {
                         ("vocab", MIB),
                     ],
                 ),
+                ("zipformer2", "int8") => (
+                    "transcription",
+                    super::ZIPFORMER,
+                    &[
+                        ("encoder", 128 * MIB),
+                        ("decoder", 4 * MIB),
+                        ("joiner", 2 * MIB),
+                        ("vocab", MIB),
+                    ],
+                ),
                 ("silero", "16k") => ("detection", "silero-vad:5", &[("graph", 4 * MIB)]),
                 ("kokoro", "en") => (
                     "speech",
@@ -328,6 +339,17 @@ impl Manifest {
                     .zip(names)
                     .all(|(f, n)| f.path.strip_prefix(root) == Some(n)),
                 "Select a complete TDT bundle in one directory"
+            );
+        }
+        if self.reader == "zipformer2" {
+            let siblings = zipformer_siblings(&self.files[0].path)
+                .context("Expected a streaming Zipformer2 encoder")?;
+            ensure!(
+                self.files[1..]
+                    .iter()
+                    .zip(&siblings)
+                    .all(|(f, (_, path))| f.path == *path),
+                "Select one complete Zipformer2 export in one directory"
             );
         }
         if self.reader == "qwen35" {
@@ -441,6 +463,23 @@ fn phonon() -> Manifest {
         files,
         voices: vec![],
     }
+}
+
+/// The other files of a Zipformer2 chunk-16 export. Variants with different
+/// left contexts can share a folder and its tokens, so the encoder's name selects one.
+fn zipformer_siblings(encoder: &str) -> Option<[(&'static str, String); 3]> {
+    let (dir, name) = encoder.split_at(encoder.rfind('/').map_or(0, |i| i + 1));
+    let export = name.strip_prefix("encoder-")?;
+    let (_, left) = export
+        .strip_suffix(".int8.onnx")?
+        .rsplit_once("-chunk-16-left-")?;
+    matches!(left, "64" | "128").then(|| {
+        [
+            ("decoder", format!("{dir}decoder-{export}")),
+            ("joiner", format!("{dir}joiner-{export}")),
+            ("vocab", format!("{dir}tokens.txt")),
+        ]
+    })
 }
 
 /// Keep the filename chosen for a quantization in sync with the GGML header check.

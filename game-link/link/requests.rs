@@ -343,6 +343,9 @@ impl Binding {
         }
         self.cancellations(host, now)?;
         self.submit_clip(host.session())?;
+        if self.voice.held.is_none() && self.voice.clip.is_none() {
+            host.session().discard_clip_preview();
+        }
         let reports = host.check()?;
         self.playback(host, reports, false)?;
         self.expire(host.session(), Instant::now())?;

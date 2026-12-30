@@ -64,6 +64,7 @@ impl State {
             self.barrier(at, "response_cancelled");
         }
         if matches!(request.command, Command::Transcribe(_)) {
+            self.discard_clip(request.id.as_ref());
             self.refuse(request.id, "transcription_cancelled", "audio");
         } else {
             self.refuse(request.id, "response_cancelled", "response");

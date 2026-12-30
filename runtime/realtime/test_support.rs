@@ -37,7 +37,7 @@ impl Controller {
     pub fn next(&self) -> Option<(Job, Work)> {
         let slot = self.work.try_recv().ok()?;
         let (cancelled, work) = slot.lock().unwrap().take().unwrap();
-        let results = if matches!(work, Work::Detect(..)) {
+        let results = if work.during_capture() {
             &self.scores
         } else {
             &self.updates

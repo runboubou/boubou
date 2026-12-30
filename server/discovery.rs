@@ -175,7 +175,7 @@ pub(crate) fn models(req: &Request<'_, '_>) -> Value {
             Model::Recognition(b) => {
                 let hints = b.languages().filter(|code| b.accepts_language(code));
                 json!({
-                    "formats": FORMATS, "incremental": false, "sample_rate_hz": 16000,
+                    "formats": FORMATS, "incremental": b.incremental(), "sample_rate_hz": 16000,
                     "max_seconds": audio::MAX_SECONDS, "language_codes": hints.collect::<Vec<_>>(),
                     "automatic_language_codes": b.languages().collect::<Vec<_>>(),
                     "temperature": catalog::Recognizer::TEMPERATURE

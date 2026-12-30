@@ -11,7 +11,7 @@ mod unix;
 mod windows;
 
 use crate::{
-    AfterVerification,
+    AfterVerification, Unavailable,
     activity::Preparing,
     models::{
         cache::Inventory,
@@ -232,18 +232,19 @@ impl Executor {
 
     pub(crate) fn lease(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<Lease<'_>> {
         let lease = self.acquire(model, model.peak(), check)?;
-        if let Err(error) = budget::check(
-            Peak::new(model, 0),
-            Target::worker(lease.worker()),
-            self.idle_pool().as_deref().map(Recovery::Reclaim),
-            check,
-        )
-        .and_then(|_| check())
-        {
-            lease.release_unused();
-            return Err(error);
-        }
-        Ok(lease)
+        let idle = self.idle_pool();
+        lease.recheck(idle.as_deref().map(Recovery::Reclaim), check)
+    }
+
+    /// Optional session work borrows only a ready, idle worker. It never
+    /// loads a model or retires another worker to make room.
+    pub(crate) fn preview_lease(
+        &self,
+        model: &Model,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Lease<'_>> {
+        let lease = self.pool.acquire_idle(model).ok_or(Unavailable::Busy)?;
+        lease.recheck(None, check)
     }
 
     pub(crate) fn language_request(
@@ -302,4 +303,69 @@ fn reserved_reader(model: &Model, bytes: u64) -> Result<Server> {
     )?;
     ready_reader(&worker, &|| Ok(()))?;
     Ok(worker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        models::catalog,
+        protocol::frames::header,
+        test_support::{passed_alone, responding_to_speech},
+    };
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn a_preview_borrows_only_a_ready_worker_and_never_reclaims_another() -> Result<()> {
+        if responding_to_speech()? || passed_alone() {
+            return Ok(());
+        }
+        let model = Model::Recognition(catalog::recognition("whisper-base", None).unwrap());
+        let files = Executor::new(Path::new("unused"), Mode::Offline);
+        let session = Executor {
+            pool: Arc::new(Pool::new(model.host_peak(0))),
+            files: files.files.clone(),
+            mode: files.mode,
+            standalone: Some(Arc::downgrade(&files.pool)),
+        };
+        let active = || Ok(());
+        let refused = |check: &dyn Fn() -> Result<()>| {
+            let error = session.preview_lease(&model, check).err().unwrap();
+            error.downcast::<Unavailable>()
+        };
+        assert!(matches!(refused(&active)?, Unavailable::Busy));
+
+        for (executor, bytes) in [(&session, 1), (&files, u64::MAX)] {
+            let worker = reserved_reader(&model, 1)?;
+            budget::shrink(worker.reservation(), bytes)?;
+            executor.pool.acquire(&model, 1, || Ok(worker))?.release();
+        }
+        let [ready, other] = [&session, &files].map(|e| e.pool.candidates());
+        assert!(matches!(refused(&active)?, Unavailable::Capacity));
+        assert!(refused(&|| Err(crate::Cancelled.into())).is_err());
+        assert!(session.pool.candidates() == ready && files.pool.candidates() == other);
+
+        // Required work can reclaim the file worker that blocked the preview.
+        session.lease(&model, &active)?.release();
+        assert!(!files.pool.loaded(&model));
+
+        let lease = session.preview_lease(&model, &active)?;
+        assert!(matches!(refused(&active)?, Unavailable::Busy));
+        let mut socket = lease.worker().stream();
+        socket.write_all(&header(1, 4))?;
+        socket.write_all(b"exit")?;
+        lease.release();
+        let until = Instant::now() + Duration::from_secs(5);
+        while session.pool.loaded(&model) {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Leave a crashed worker for the reaper instead of stopping it here.
+        assert!(matches!(refused(&active)?, Unavailable::Busy));
+        assert_eq!(session.pool.candidates().len(), 1);
+        Ok(())
+    }
 }

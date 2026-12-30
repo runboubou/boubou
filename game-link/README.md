@@ -117,6 +117,10 @@ Use scan codes for keys and add 128 for an extended key, or use mouse buttons
 valid clip once. Release before pressing again. Losing focus, access, timing or
 the device during capture discards the clip.
 
+With a recognizer such as `zipformer2:en`, BouBou can start decoding during
+the hold. The app still gets only the final result. A short hold or a busy
+worker may require all the decoding after release.
+
 The transcript stays out of the conversation and authorizes nothing. Ignore it
 or pass its press once as `source` within five seconds. A newer question
 retires an older source even with `after`. Recording a tool exchange alone

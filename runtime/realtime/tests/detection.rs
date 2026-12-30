@@ -416,3 +416,66 @@ fn a_late_transcript_cannot_answer_for_a_newer_failed_capture() {
         assert_eq!(contents(&prompt), ["first", "fresh"]);
     }
 }
+
+fn hear(d: &Driver, pcm: &[i16], scores: &[f32]) -> Vec<Event> {
+    d.append(pcm.to_vec());
+    let score = |batch: &[f32]| {
+        let (job, _) = check(d, VAD.1);
+        d.idle(); // Unscored audio must not reach the recognizer.
+        d.finish(&job, ResultPart::Scores(vec![0; STATE_BYTES], batch.into()))
+    };
+    scores.chunks(8).flat_map(score).collect()
+}
+
+fn advance(d: &Driver, expected: &[i16], from: &[u8], end: bool) -> Job {
+    let (job, Work::Advance { pcm, state, last }) = d.job() else {
+        panic!()
+    };
+    assert!(pcm == expected && state == from && last == end);
+    job
+}
+
+#[test]
+fn a_detected_turn_finishes_its_draft_before_the_next_and_a_cutoff_discards_it() {
+    let stt = ("stt", crate::models::ZIPFORMER);
+    let models = Selection::resolve([stt, VAD, TURN, ("llm", "Qwen3.5-4B-Q4_K_M")]).unwrap();
+    let d = Driver::new(models);
+    d.update(json!({"audio":{"input":{"format":{"rate":16000},"turn_detection":{"silence_duration_ms":32,"prefix_padding_ms":480,"interrupt_response":false}}}}));
+    let pcm: Vec<_> = (0..56 * WINDOW).map(|i| i as i16).collect();
+    let at = |from, to| &pcm[from * WINDOW..to * WINDOW];
+    let preview = |text: &str, state| ResultPart::Preview(text.into(), vec![state]);
+    let complete = |p| d.finish(&check(&d, TURN.1).0, ResultPart::Scores(vec![], vec![p]));
+    // The idle pre-roll already fills a step, but nobody has spoken.
+    assert!(hear(&d, at(0, 20), &[0.; 20]).is_empty());
+    d.idle();
+    let id = started(&hear(&d, at(20, 21), &[1.])).0;
+    let turn = at(5, 31);
+    let events = d.finish(&advance(&d, &turn[..7320], &[], false), preview("ONE", 1));
+    one!(events, Output::Interim { item_id, text } => assert_eq!((item_id, &**text), (&id, "ONE")));
+    hear(&d, at(21, 22), &[0.]);
+    assert!(complete(0.5).is_empty());
+    hear(&d, at(22, 30), &[1.; 8]);
+    let step = advance(&d, &turn[5000..12440], &[1], false);
+    // One batch ends this turn and starts the next while a step is running.
+    hear(&d, at(30, 32), &[0., 1.]);
+    let events = complete(0.9);
+    assert_eq!((&stopped(&events).0, &committed(&events)), (&id, &id));
+    let next = started(&events).0;
+    assert!(d.finish(&step, preview("LATE", 2)).is_empty());
+    let last = advance(&d, &turn[10120..], &[2], true);
+    assert!(hear(&d, at(32, 46), &[1.; 14]).is_empty());
+    d.idle();
+    let events = d.finish(&last, ResultPart::Transcript("DONE".into(), None));
+    assert_eq!(transcript(&events), id);
+    created(&d.count(20));
+    let step = advance(&d, &at(31, 46)[..7320], &[], false);
+    assert!(matches!(d.job().1, Work::Generate(_)));
+    d.finish(&step, preview("NEXT", 3));
+    hear(&d, at(46, 56), &[1.; 10]);
+    let step = advance(&d, &at(31, 56)[5000..12440], &[3], false);
+    let events = hear(&d, &[0; 913 * WINDOW], &[1.; 913]);
+    assert_eq!(error(&events).0, "audio_too_long");
+    assert_eq!(stopped(&events).0, next);
+    one!(events, Output::Discarded { item_id } => assert_eq!(item_id, &next));
+    assert!(step.cancelled());
+}

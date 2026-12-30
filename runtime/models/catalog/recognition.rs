@@ -62,6 +62,34 @@ pub(super) const RECOGNIZERS: &[Recognizer] = &[
         peak: 3 << 30,
         decoder: Decoder::Parakeet,
     },
+    Recognizer {
+        model: crate::models::ZIPFORMER,
+        backend: "onnxruntime",
+        files: &[
+            Asset {
+                path: "hub/models--csukuangfj--sherpa-onnx-streaming-zipformer-en-2023-06-26/snapshots/672fbf1b30579d6585301139bb363f42a0ad4a24/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                size: 71083163,
+                sha256: "563fde436d16cf7607cf408cd6b30909819d03162652ef389c2450ced3f45ac1",
+            },
+            Asset {
+                path: "hub/models--csukuangfj--sherpa-onnx-streaming-zipformer-en-2023-06-26/snapshots/672fbf1b30579d6585301139bb363f42a0ad4a24/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                size: 1307236,
+                sha256: "98da299f471e38bb4e1a8df579b8cc9122d6039576a77e357b3c60f17dd83b02",
+            },
+            Asset {
+                path: "hub/models--csukuangfj--sherpa-onnx-streaming-zipformer-en-2023-06-26/snapshots/672fbf1b30579d6585301139bb363f42a0ad4a24/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                size: 259335,
+                sha256: "d944208d660d67c8d72cd2acaeac971fa5ceb8c80e76c1968148846fedd6e297",
+            },
+            Asset {
+                path: "hub/models--csukuangfj--sherpa-onnx-streaming-zipformer-en-2023-06-26/snapshots/672fbf1b30579d6585301139bb363f42a0ad4a24/tokens.txt",
+                size: 5048,
+                sha256: "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
+            },
+        ],
+        peak: 1 << 30,
+        decoder: Decoder::Zipformer,
+    },
 ];
 
 impl Bound<Recognizer> {
@@ -73,22 +101,28 @@ impl Bound<Recognizer> {
 impl Recognizer {
     // The native Whisper binding runs greedy decoding without retries.
     pub const TEMPERATURE: f64 = 0.;
+
+    /// Can advance a live turn before the recording ends.
+    pub fn incremental(&self) -> bool {
+        self.decoder == Decoder::Zipformer
+    }
 }
 
 impl Bound<Recognizer> {
-    /// Automatic language detection is separate from support for a language hint.
+    /// Supported without a hint. A monolingual model need not detect a language.
     pub fn languages(&self) -> impl Iterator<Item = &'static str> {
         let count = match self.decoder {
             Decoder::Whisper(n) => n,
-            Decoder::Parakeet => 0,
+            Decoder::Parakeet | Decoder::Zipformer => 0,
         };
-        // A TDT export can have a different training language from the
-        // curated Parakeet model. Its decoder accepts no language hints.
-        let curated_tdt = count == 0 && self.pin().is_none();
+        // Pinned transducers can use other training languages.
+        let curated_tdt = self.decoder == Decoder::Parakeet && self.pin().is_none();
+        let english = self.decoder == Decoder::Zipformer && self.pin().is_none();
         crate::models::languages::LANGUAGES[..count]
             .iter()
             .map(|pair| pair.0)
             .chain(crate::models::languages::parakeet_languages().filter(move |_| curated_tdt))
+            .chain(english.then_some("en"))
     }
 
     pub fn accepts_language(&self, language: &str) -> bool {

@@ -149,6 +149,10 @@ Smart Turn evaluates the last eight seconds at most once per silence. If the spe
 
 An optional `after` guards the commit. A stale commit discards its own clip. Once `input_audio_buffer.committed` arrives, cancelling the reply leaves recognition intact.
 
+**Live captions.** Try `ws://127.0.0.1:2682/v1/realtime?stt=zipformer2:en`. With either turn mode, check `session.streaming.stt` in `session.created` or `session.updated`. If true, the session can recognize buffered speech before commit. Short turns and busy workers may skip drafts. Whisper and Parakeet run once after commit.
+
+On `conversation.item.input_audio_transcription.interim`, replace the draft for `item_id` with the entire `transcript`, even if shorter or empty. The commit uses the same ID. Keep only the text from `.completed`. Remove a draft on `.discarded`, `.failed` or disconnect. Only final words can enter history or start a reply.
+
 **Bad audio.** Audio over 30 seconds during detection reports `audio_too_long`. Send `input_audio_buffer.clear` before resuming. A malformed chunk invalidates the current capture. Automatic detection resumes after a pause. In manual mode, clear the buffer or wait for the failed commit before sending fresh audio.
 
 ### Playback and interruption
