@@ -1,6 +1,19 @@
 //! Authenticate before model selection or preparation.
-use super::{KEY_PROTOCOL, Refusal, Transport, protocols, same};
+use super::{
+    Refusal, Transport,
+    websocket::{KEY_PROTOCOL, protocols},
+};
 use std::{borrow::Cow, net::SocketAddr};
+
+/// Compares without stopping at the first difference.
+fn same(given: &str, key: &str) -> bool {
+    given.len() == key.len()
+        && given
+            .bytes()
+            .zip(key.bytes())
+            .fold(0, |difference, (a, b)| difference | (a ^ b))
+            == 0
+}
 
 /// The Windows listener checks this even with a valid key.
 pub(super) fn local_address(headers: &[httparse::Header<'_>], transport: &Transport) -> bool {

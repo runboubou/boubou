@@ -299,7 +299,7 @@ test("invalid local input makes no request", async (t) => {
   createClient("https://example.com/v1/");
   createClient("http://[::1]:2682");
   const client = createClient(address);
-  for (const bad of [null, "", pin, record.id, { ...record, pin: `${pin}A` }, { ...record, id: "bd1.other" }]) {
+  for (const bad of [null, "", pin, record.id, " " + pin, "@model.json", "./model.json", { ...record, pin: `${pin}A` }, { ...record, id: "bd1.other" }]) {
     await assert.rejects(client.generate(bad, "Hi"), TypeError);
   }
   await assert.rejects(client.generate(record, " "), TypeError);
@@ -308,18 +308,44 @@ test("invalid local input makes no request", async (t) => {
 });
 
 test("the example runs from a terminal", async (t) => {
-  const { address, replies, seen } = await host(t);
+  const { address, replies, seen, paths } = await host(t);
   const folder = await mkdtemp(join(tmpdir(), "boubou-example-"));
   t.after(() => rm(folder, { recursive: true }));
-  const [model, sample] = [join(folder, "model.json"), join(folder, "sample.wav")];
-  await Promise.all([writeFile(model, JSON.stringify(record)), writeFile(sample, audio)]);
+  const files = {
+    "model.json": JSON.stringify(record),
+    "sample.wav": audio,
+    "broken.json": "{",
+    "name.json": '"qwen3.5:2b"',
+    "changed.json": JSON.stringify({ ...record, pin: `${pin}A` }),
+  };
+  await Promise.all(Object.entries(files).map(([name, content]) => writeFile(join(folder, name), content)));
   const run = (...args) => promisify(execFile)(process.execPath,
-    [fileURLToPath(new URL("client.mjs", import.meta.url)), address, ...args]);
-  await assert.rejects(run("generate", model, "Explain", "gravity"), { code: 2, stderr: /^Usage: / });
+    [fileURLToPath(new URL("client.mjs", import.meta.url)), address, ...args], { cwd: folder });
+  await assert.rejects(run("generate", "@model.json", "Explain", "gravity"), { code: 2, stderr: /^Usage: / });
+  await assert.rejects(run("chat", "@model.json", "Hi"), { code: 2, stderr: /^Usage: / });
   assert.deepEqual(seen, []);
-  assert.equal((await run("transcribe", model, sample)).stdout, "Hello.\n");
-  assert.equal((await run("generate", model, "Explain gravity")).stdout, "Mass attracts.\n");
-  await assert.rejects(run("chat", model, "Hi"), { code: 2, stderr: /^Usage: / });
+
+  for (const [method, input, route, output, alias] of [
+    ["transcribe", "sample.wav", TRANSCRIBE, "Hello.\n", "whisper"],
+    ["generate", "@model.json", GENERATE, "Mass attracts.\n", "qwen3.5:2b"], // The prompt stays literal.
+  ]) {
+    for (const [model, setup, id] of [[alias, alias, alias], ["@model.json", pin, record.id]]) {
+      replies[GENERATE] = [200, { ...answer, model: id }];
+      assert.equal((await run(method, model, input)).stdout, output);
+      assert.equal(JSON.parse(seen[1].body).model, setup);
+      const { body } = seen[2];
+      if (method === "generate") assert.deepEqual(JSON.parse(body), { model: id, prompt: input, stream: false });
+      else for (const part of [id, audio]) assert.ok(body.includes(`\r\n\r\n${part}\r\n`));
+      assert.deepEqual(paths(), [CAPABILITIES, PREPARE, route]);
+    }
+  }
+
+  await assert.rejects(run("generate", "model.json", "Hi"), { code: 1, stderr: /Use @file\.json/ });
+  assert.deepEqual(paths(), []);
+  for (const model of ["@", "@missing.json", "@broken.json", "@name.json", "@changed.json"]) {
+    await assert.rejects(run("generate", model, "Hi"), { code: 1 }, model);
+    assert.deepEqual(paths(), [], model);
+  }
   replies[GENERATE] = [503, refusal("missing_files")];
-  await assert.rejects(run("generate", model, "Hi"), { code: 1, stderr: /^Approve the download in BouBou\.\nprepared\nmissing_files: missing_files\n$/ });
+  await assert.rejects(run("generate", "@model.json", "Hi"), { code: 1, stderr: /^Approve the download in BouBou\.\nprepared\nmissing_files: missing_files\n$/ });
 });

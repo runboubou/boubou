@@ -8,6 +8,7 @@ mod policy;
 mod selection;
 mod shared;
 use super::*;
+use crate::routes::{CHECK, PREPARE};
 
 /// A cache folder of this test's own.
 pub(super) fn cache() -> std::path::PathBuf {

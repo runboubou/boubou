@@ -1,10 +1,57 @@
 //! Describe the same bindings used for inference, without fetching files or starting workers.
-use super::{native::FORMATS, *};
-use boubou_runtime::{audio, models::languages::LANGUAGES, tts, vad};
-use std::collections::HashMap;
+use crate::{
+    http::Request,
+    realtime::MAX_READY_MESSAGE,
+    routes::{CHECK, GENERATE, PREPARE},
+    transcription::FORMATS,
+};
+use anyhow::Result;
+use boubou_runtime::{
+    Runtime, audio,
+    models::{
+        MAX_INPUT_CHARS,
+        catalog::{self, Model},
+        languages::LANGUAGES,
+        pin,
+    },
+    tts, vad,
+};
+use serde_json::{Value, json};
+use std::{collections::HashMap, io::Write};
 
-pub(super) fn capabilities(desk: &Desk) -> Value {
-    let allowed = desk.apis;
+impl Request<'_, '_> {
+    pub(crate) fn voices(&self, client: &mut impl Write) -> Result<()> {
+        let mut model = None;
+        let mut backend = None;
+        for (key, value) in self.options() {
+            let slot = match key.as_ref() {
+                "model" => &mut model,
+                "backend" => &mut backend,
+                _ => return self.bad(client, "query", "Use model and optional backend."),
+            };
+            if value.trim().is_empty() || slot.replace(value).is_some() {
+                return self.bad(client, &key, "Specify a non-empty value once.");
+            }
+        }
+        let Some(id) = model else {
+            return self.bad(client, "model", "Specify a speech model.");
+        };
+        let binding = match self.speaker(&id, backend.as_deref(), None) {
+            Ok(binding) => binding,
+            Err(cause) => return self.unsupported(client, cause),
+        };
+        let voices = voices(self.runtime(), &binding);
+        self.complete(
+            client,
+            "application/json",
+            binding.backend,
+            &voices.to_string(),
+        )
+    }
+}
+
+pub(crate) fn capabilities(req: &Request<'_, '_>) -> Value {
+    let allowed = req.apis();
     let mut speech = false;
     let mut transcription = false;
     let mut generation = false;
@@ -52,19 +99,19 @@ pub(super) fn capabilities(desk: &Desk) -> Value {
             "sample_rates_hz": [16000, 24000], "default_sample_rate_hz": 24000,
             "max_turn_seconds": audio::MAX_TURN_SAMPLES / 16000,
             "min_commit_ms": audio::MIN_TURN_SAMPLES / 16,
-            "max_message_bytes": realtime::MAX_READY_MESSAGE,
+            "max_message_bytes": MAX_READY_MESSAGE,
             "max_queued_bytes": boubou_runtime::realtime::MAX_QUEUED_BYTES
         }))
     });
-    if desk.prepares() {
+    if req.prepares() {
         capabilities["prepare"] = PREPARE.into();
-    } else if !desk.runtime.is_desktop() {
+    } else if !req.runtime().is_desktop() {
         capabilities["check"] = CHECK.into();
     }
     capabilities
 }
 
-pub(super) fn models(desk: &Desk) -> Value {
+pub(crate) fn models(req: &Request<'_, '_>) -> Value {
     let mut data = Vec::new();
     let mut indices = HashMap::new();
     let mut offer = |id: &str,
@@ -95,7 +142,7 @@ pub(super) fn models(desk: &Desk) -> Value {
             .unwrap()
             .push(binding);
     };
-    let allowed = desk.apis;
+    let allowed = req.apis();
     for model in Model::supported() {
         if match model {
             Model::Reference(_) => !allowed.speech,
@@ -150,13 +197,13 @@ pub(super) fn models(desk: &Desk) -> Value {
             model.operation(),
             model.backend(),
             binding,
-            desk.runtime.state(&model),
+            req.runtime().state(&model),
         );
     }
     json!({"object": "list", "data": data})
 }
 
-pub(super) fn voices(runtime: &Runtime, binding: &catalog::Bound<catalog::Speech>) -> Value {
+fn voices(runtime: &Runtime, binding: &catalog::Bound<catalog::Speech>) -> Value {
     let builtin = !pin::valid_id(binding.id());
     let voices = binding.variants().map(|voice| {
         let id = voice.voice();

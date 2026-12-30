@@ -1,12 +1,12 @@
-//! `server/http/openapi.json` describes the API this gateway serves. These tests fail when a route,
+//! `server/openapi.json` describes the API this gateway serves. These tests fail when a route,
 //! refusal, error code or discovery field changes without it.
 
 use super::*;
 use serde_json::{Value, json};
 
-const SPEC: &str = include_str!("../openapi.json");
+const SPEC: &str = include_str!("../../openapi.json");
 fn spec() -> Value {
-    serde_json::from_str(SPEC).expect("server/http/openapi.json is JSON")
+    serde_json::from_str(SPEC).expect("server/openapi.json is JSON")
 }
 
 /// An operation as the description keys it: the lowercase method and its OpenAPI path key.
@@ -33,7 +33,7 @@ const SELECTABLE: &[Operation] = &[
     GENERATE,
 ];
 
-/// What `requests` sends besides refusals when each request selects its models.
+/// What the server sends besides refusals when each request selects its models.
 const LOCAL: &[(u16, &str, &[Operation])] = &[
     (400, "unsupported_model", SELECTABLE),
     (400, "unsupported_backend", SELECTABLE),
