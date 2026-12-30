@@ -103,29 +103,22 @@ impl Reply {
     /// Estimate a live cut without moving any completed sentence boundary.
     pub fn report(&mut self, heard: Heard) -> (String, u64) {
         let (frames, ms) = self.playback.offset(heard).unwrap();
-        // The last delivered frame can precede the converter's tail.
-        // Only a fully played, finished passage has a known text boundary.
-        self.playback.prefix = if frames != 0
-            && frames == self.playback.samples
-            && self.synthesis.is_none()
-            && self.speech_error.is_none()
-        {
-            self.sent
-        } else {
-            0
-        };
+        self.heard = Some((heard, frames));
         if self.synthesis.is_some() {
             self.playback.unfinished();
+        } else if self.speech_error.is_none() {
+            self.confirm_drain();
         }
-        self.heard = Some((heard, frames));
-        (self.heard_text(frames), ms)
+        (self.playback.heard(frames), ms)
     }
 
-    fn heard_text(&self, frames: usize) -> String {
-        if self.playback.prefix != 0 {
-            self.text[..self.playback.prefix].trim().to_owned()
-        } else {
-            self.playback.heard(frames)
+    // Either the worker or the player can report completion first.
+    fn confirm_drain(&mut self) {
+        if let Some((_, frames)) = self.heard
+            && frames == self.playback.samples
+            && frames > self.playback.passage_start()
+        {
+            self.playback.drained = Some((frames, self.sent));
         }
     }
 
@@ -496,12 +489,12 @@ impl State {
             }
             ResultPart::Spoken => {
                 let end = r.convert.boundary(r.playback.samples);
-                let before = r.playback.sentences.iter().rev().nth(1).map_or(0, |s| s.1);
-                if end == before {
+                if end == r.playback.passage_start() {
                     r.speech_error = Some("inference_failed");
                 } else {
                     r.synthesis = None;
                     r.playback.sentences.last_mut().unwrap().1 = end;
+                    r.confirm_drain();
                 }
             }
             other if r.synthesis.as_ref().is_some_and(|t| t.owns(source)) => {
@@ -635,7 +628,7 @@ impl State {
                 } else {
                     r.playback.samples
                 };
-                r.text = r.heard_text(frames);
+                r.text = r.playback.heard(frames);
                 if let Some(answer) = &mut item {
                     answer.set_transcript(r.text.clone());
                 }

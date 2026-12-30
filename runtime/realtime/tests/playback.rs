@@ -789,7 +789,8 @@ fn a_playback_report_freezes_the_words_without_moving_the_next_passage() {
         let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
         d.speak(&d.voice().0, vec![1; if more { 24000 } else { 300 }]);
         let events = d.send(report(&item, Heard::Millis(u64::MAX)));
-        let heard = one!(events, Output::Truncated { text, .. } => text.clone());
+        let (heard, ms) = one!(events, Output::Truncated { text, audio_end_ms, .. } =>
+            (text.clone(), *audio_end_ms));
         assert_eq!(heard, "Alpha beta gamma delta.");
         if more {
             d.send(fragment(
@@ -800,6 +801,10 @@ fn a_playback_report_freezes_the_words_without_moving_the_next_passage() {
         }
         let events = d.send(fragment(&line, None));
         let answer = done(&events, Status::Completed);
+        let position = d.session.position();
+        let events = d.send(report(&item, Heard::Millis(ms)));
+        one!(events, Output::Truncated { text, .. } => assert_eq!(text, &heard));
+        assert_eq!(d.session.position(), position);
         if more {
             let events = d.send(report(&item, Heard::Millis(1000)));
             one!(events, Output::Truncated { text, .. } => assert_eq!(text, &heard));
@@ -807,5 +812,29 @@ fn a_playback_report_freezes_the_words_without_moving_the_next_passage() {
         assert_eq!(answer, heard);
         let (_, prompt) = d.continuation();
         assert_eq!(contents(&prompt), [heard.as_str()]);
+    }
+}
+
+#[test]
+fn a_drain_just_before_the_worker_finishes_keeps_the_last_word() {
+    for (rate, text) in [
+        (16000, "Please take your seat"),
+        (24000, "Please take your seat "),
+    ] {
+        let d = Driver::new(all());
+        d.update(json!({"audio":{"output":{"format":{"rate":rate}}}}));
+        let line = d.open(Some(&d.session.position()));
+        let events = d.send(fragment(&line, Some(text)));
+        let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+        d.send(fragment(&line, None));
+        let (voice, _) = d.voice();
+        d.finish(&voice, ResultPart::Pcm(vec![1; 24000]));
+        let events = d.send(report(&item, Heard::Millis(u64::MAX)));
+        let ms = one!(events, Output::Truncated { audio_end_ms, .. } => *audio_end_ms);
+        let events = d.finish(&voice, ResultPart::Spoken);
+        assert_eq!(done(&events, Status::Completed), "Please take your seat");
+        let position = d.session.position();
+        d.send(report(&item, Heard::Millis(ms)));
+        assert_eq!(d.session.position(), position);
     }
 }
