@@ -19,7 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 llama-cpp-2 = { version = "=0.1.161", default-features = false }
 llama-cpp-sys-2 = "=0.1.161"
-minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "serde", "json", "multi_template", "fuel", "loop_controls"] }
+minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "serde", "json", "multi_template", "fuel", "loop_controls", "unstable_machinery"] }
 minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]

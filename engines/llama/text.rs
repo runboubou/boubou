@@ -77,6 +77,30 @@ fn controls<'a>(
     Ok(controls)
 }
 
+// Transformers marks training spans with generation blocks. Like llama.cpp,
+// ignore the tags during inference. Turn only real statements into comments
+// so whitespace controls, raw blocks and quoted examples stay intact.
+fn inference_source(source: String, syntax: &SyntaxConfig) -> Result<String> {
+    use minijinja::machinery::{Token, tokenize};
+
+    if !source.contains("endgeneration") {
+        return Ok(source);
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    let mut tokens = tokenize(&source, false, syntax.clone());
+    while let Some(item) = tokens.next() {
+        if let (Token::BlockStart, start) = item?
+            && let Some((Token::Ident("generation" | "endgeneration"), _)) =
+                tokens.next().transpose()?
+            && let Some((Token::BlockEnd, end)) = tokens.next().transpose()?
+        {
+            bytes[start.start_offset as usize + 1] = b'#';
+            bytes[end.end_offset as usize - 2] = b'#';
+        }
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
 impl Template {
     pub(super) fn new(
         mut env: Environment<'static>,
@@ -146,6 +170,7 @@ impl Template {
             });
         #[cfg(unix)]
         format.env.add_function("strftime_now", now);
+        let source = inference_source(source, format.env.syntax())?;
         format.env.add_template_owned("chat", source)?;
         let probes = ["bb_user_7", "bb_system_5", "bb_assistant_3"];
         let user = || Message {
@@ -165,6 +190,16 @@ impl Template {
         // them dynamically or mention unrelated XML in an unused tools branch.
         let instructions = format.render(&[system, user()]).ok();
         let history = format.render(&[user(), assistant, user()]).ok();
+        // Compare the generation prompt with a completed turn. A recipient
+        // emitted by the model requires a separate decoder before streaming.
+        if let Some((past, _)) = &history
+            && let Some(reply) = past.strip_prefix(&rendered)
+        {
+            ensure!(
+                !reply.starts_with(" to=user<|message|>"),
+                "Unsupported recipient-directed output"
+            );
+        }
         let mut sample = rendered.clone();
         for (text, _) in instructions.iter().chain(&history) {
             sample.push('\0');
@@ -529,6 +564,35 @@ mod tests {
             assert!(now(invalid).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn generation_annotations_preserve_whitespace_and_literal_text() -> Result<()> {
+        let chat = template(concat!(
+            "{{ '{% generation %}' }}   {%- generation -%}  ",
+            "{{ messages[0].content }}{% endgeneration %}\n",
+            "{% raw %}{% endgeneration %}{% endraw %}"
+        ))?;
+        let request = prompt(vec![json!({"role":"user","content":"答"})]);
+        assert_eq!(
+            chat.prepare(&request)?.0,
+            "{% generation %}答{% endgeneration %}"
+        );
+        assert!(
+            template("{% generation bad %}{{ messages[0].content }}{% endgeneration %}").is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_required_recipient_but_allows_a_prefilled_one() {
+        let source = concat!(
+            "{% for m in messages %}<|start|>{{ m.role }}",
+            "{% if m.role == 'assistant' %} to=user{% endif %}",
+            "<|message|>{{ m.content }}<|eot|>{% endfor %}<|start|>assistant"
+        );
+        assert!(template(source).is_err());
+        assert!(template(&format!("{source} to=user<|message|>")).is_ok());
     }
 
     #[test]
