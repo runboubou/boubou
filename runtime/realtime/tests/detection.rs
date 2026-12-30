@@ -5,6 +5,7 @@ use crate::{
 };
 
 mod ordering;
+mod rejection;
 
 const STT: (&str, &str) = ("stt", "whisper-base");
 const VAD: (&str, &str) = ("vad", "silero-vad:5");

@@ -114,8 +114,9 @@ impl Request {
 
 enum Input {
     Request(Request),
-    // Preserve the capture's place in the queue while scoring its samples.
-    Listening,
+    // Reserve the capture's place while scoring. A later rejection must
+    // leave a failure here unless detection produces a complete turn.
+    Listening { damaged: bool },
     Failed(&'static str),
     Discard(InvalidInput, &'static str),
     Capture(Capture),
@@ -262,17 +263,7 @@ impl Session {
             state.check_reader()?;
             state.receive(update)?;
         }
-        while state.checking.is_none()
-            && let Some(at) = state.waiting.iter().position(Input::audio)
-            && state.can_capture(at)
-            && let Some(Input::Request(Request {
-                command: Command::Append(pcm),
-                ..
-            })) = state.waiting.remove(at)
-        {
-            state.check_reader()?;
-            state.append(pcm, at)?;
-        }
+        state.drain_audio(false)?;
         if !output_ready {
             // A final waiting for the last speculative step can start even
             // when a full player prevents delivery of its result.
@@ -381,10 +372,10 @@ impl State {
 
     fn dispatch(&mut self, input: Input, at: usize) -> Result<()> {
         let request = match input {
-            Input::Listening => unreachable!("pending capture blocks dispatch"),
+            Input::Listening { .. } => unreachable!("pending capture blocks dispatch"),
             Input::Discard(kind, code) => {
-                self.discard_audio(kind);
                 self.barrier(at, code);
+                self.discard_audio(kind);
                 return Ok(());
             }
             Input::Failed(code) => {
