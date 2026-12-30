@@ -14,10 +14,15 @@ on:
       - 'cli/**'
       - 'packaging/build-macos.py'
       - 'packaging/native-notices.lock'
-      - 'tests/**'
+      - 'tests/smoke/**'
       - 'engines/**'
       - '.github/scripts/*windows*'
       - '.github/workflows/*windows*'
+      - '!server/examples/**'
+      - '!game-link/lua/**'
+      - '!game-link/macos/**'
+      - '!desktop/macos/**'
+      - '!**/README.md'
   # Keeps on main the build cache that pull requests read.
   push:
     branches: [main]

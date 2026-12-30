@@ -46,7 +46,7 @@ jobs:
       contents: read
       actions: read
       statuses: read
-    uses: ./.github/workflows/qwen-macos.yml
+    uses: ./.github/workflows/native-cli.yml
     with:
       all_recognizers: true
 

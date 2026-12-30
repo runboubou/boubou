@@ -105,7 +105,7 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       # Python also succeeds when tests are skipped. A full run ends in a bare OK, or in "skipped 0".
-      - name: Review gate
+      - name: Run CI script tests
         run: |
           set -o pipefail
           python3 -I -B .github/scripts/native_candidate_evidence.py --help > /dev/null

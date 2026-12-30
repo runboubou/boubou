@@ -3,7 +3,7 @@ name: Retry
 # Give a job that never got a runner one more chance. Never replay a failed test.
 on:
   workflow_run:
-    workflows: [Quality, Packages, Native CLI acceptance]
+    workflows: [Quality, Packages, Native CLI acceptance, Worker isolation]
     types: [completed]
 
 permissions: {}
