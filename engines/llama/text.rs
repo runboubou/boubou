@@ -47,7 +47,9 @@ fn controls<'a>(
     let mut markers = Vec::new();
     for (attr, eog, bytes) in tokens {
         has_end |= eog;
-        if eog || attr.intersects(Control | Unknown) {
+        // Generation stops by ID. Only special-token spellings need
+        // escaping on input. An ordinary token such as "$" can end output.
+        if attr.intersects(Control | Unknown) || (eog && attr.contains(UserDefined)) {
             markers.push(str::from_utf8(bytes)?);
         } else if attr.contains(UserDefined) {
             // llama.cpp matches USER_DEFINED before tokenization too. This
@@ -190,15 +192,21 @@ impl Template {
         // them dynamically or mention unrelated XML in an unused tools branch.
         let instructions = format.render(&[system, user()]).ok();
         let history = format.render(&[user(), assistant, user()]).ok();
-        // Compare the generation prompt with a completed turn. A recipient
-        // emitted by the model requires a separate decoder before streaming.
+        // Compare the generation prompt with a completed turn. Do not
+        // stream a recipient or channel envelope as ordinary answer text.
         if let Some((past, _)) = &history
-            && let Some(reply) = past.strip_prefix(&rendered)
+            && let Some((head, _)) = past.split_once(probes[2])
         {
-            ensure!(
-                !reply.starts_with(" to=user<|message|>"),
-                "Unsupported recipient-directed output"
-            );
+            for header in [
+                " to=user<|message|>",
+                "<|channel|>final<|message|>",
+                ">>>all\n",
+            ] {
+                ensure!(
+                    !head.ends_with(header) || rendered.ends_with(header),
+                    "Unsupported assistant output header"
+                );
+            }
         }
         let mut sample = rendered.clone();
         for (text, _) in instructions.iter().chain(&history) {
@@ -567,6 +575,20 @@ mod tests {
     }
 
     #[test]
+    fn normal_end_tokens_are_not_input_controls() -> Result<()> {
+        use llama_cpp_2::token_type::LlamaTokenAttr::Normal;
+        let markers = controls(
+            "",
+            [(Normal, "$"), (UserDefined, "<end>"), (Control, "</s>")]
+                .into_iter()
+                .map(|(attr, text)| (LlamaTokenAttrs(attr.into()), true, text.as_bytes())),
+        )?;
+        assert!(!markers.is_match("$5"));
+        assert!(markers.is_match("<end>") && markers.is_match("</s>"));
+        Ok(())
+    }
+
+    #[test]
     fn generation_annotations_preserve_whitespace_and_literal_text() -> Result<()> {
         let chat = template(concat!(
             "{{ '{% generation %}' }}   {%- generation -%}  ",
@@ -585,14 +607,26 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_required_recipient_but_allows_a_prefilled_one() {
-        let source = concat!(
+    fn rejects_required_output_headers_but_allows_prefilled_ones() {
+        let turns = concat!(
             "{% for m in messages %}<|start|>{{ m.role }}",
-            "{% if m.role == 'assistant' %} to=user{% endif %}",
-            "<|message|>{{ m.content }}<|eot|>{% endfor %}<|start|>assistant"
+            "{% if m.role == 'assistant' %}HEADER{% endif %}",
+            "{{ m.content }}<|eot|>{% endfor %}<|start|>assistant"
         );
-        assert!(template(source).is_err());
-        assert!(template(&format!("{source} to=user<|message|>")).is_ok());
+        for (prefill, rest) in [
+            ("", " to=user<|message|>"),
+            ("", "<|channel|>final<|message|>"),
+            (">>>", "all\n"),
+        ] {
+            let source = turns.replace("HEADER", &format!("{prefill}{rest}"));
+            let check = |suffix: &str| {
+                template(&format!(
+                    "{source}{prefill}{{% if add_generation_prompt %}}{suffix}{{% endif %}}"
+                ))
+            };
+            assert!(check("").is_err());
+            assert!(check(rest).is_ok());
+        }
     }
 
     #[test]

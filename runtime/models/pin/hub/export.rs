@@ -98,31 +98,34 @@ impl<'a> Export<'a> {
     // stripped, so vendor mixes stay with their model without becoming its default.
     fn gguf(path: &'a str, base: &'a str, label: &str, exact: bool) -> Option<Self> {
         let lower = path.to_ascii_lowercase();
-        // llama.cpp names separate draft files with these prefixes. A full
-        // model can include MTP in its name. Keep exact selections verifiable.
-        let name = lower.rsplit('/').next().unwrap();
-        if !exact
-            && ["mtp-", "eagle3-", "dflash-", "dspark-"]
-                .iter()
-                .any(|p| name.starts_with(p))
-        {
-            return None;
-        }
         // A directory can hint at a sidecar during discovery. It cannot
         // disqualify an explicitly chosen decoder inside that directory.
         let mut stem = &lower[..base.len()];
         if exact {
             stem = stem.rsplit('/').next().unwrap();
         }
-        let tokens: Vec<_> = stem.split(['/', '-', '.', '_', ' ']).collect();
+        let separators = ['/', '-', '.', '_', ' '];
+        let tokens: Vec<_> = stem.split(separators).collect();
         let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         if matches!(tokens[..], [.., part, "of", count] if number(part) && number(count))
-            || tokens.iter().any(|t| {
-                matches!(*t, "mmproj" | "projector")
-                    || (!exact && (*t == "adapter" || (*t == "imatrix" && label.is_empty())))
-            })
+            || tokens.iter().any(|t| matches!(*t, "mmproj" | "projector"))
         {
             return None;
+        }
+        if !exact {
+            // A complete model can mention MTP, calibration or a merged
+            // LoRA. Skip common companion filenames, not every occurrence.
+            let name = lower.rsplit('/').next().unwrap();
+            let draft = ["mtp-", "eagle3-", "dflash-", "dspark-"]
+                .iter()
+                .any(|p| name.starts_with(p));
+            let training_file = label.is_empty()
+                && (matches!(name.split(separators).next(), Some("imatrix" | "lora"))
+                    || matches!(tokens[..], [.., "imatrix" | "lora"])
+                    || matches!(tokens[..], [.., "lora", r] if r.strip_prefix('r').is_some_and(number)));
+            if draft || training_file || tokens.contains(&"adapter") {
+                return None;
+            }
         }
         let mut export = Self::new("gguf", "", "weights", path);
         export.quant = file_type(label);

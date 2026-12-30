@@ -39,6 +39,8 @@ Use a public repo, file or folder on Hugging Face. Paste its HTTPS page or type 
 
 A single candidate runs directly. For several quantizations of the same GGUF, BouBou prefers a unique standard `Q4_K_M`. An explicit file, quantization, backend or voice must match exactly. When several choices remain, use the terminal menu or copy one of the commands printed to stderr. Scripts never have to answer a prompt. Only the selected files download.
 
+If discovery skips a complete GGUF in an adapter or projector folder, paste the file's page URL. BouBou checks the file itself. Adapters, projectors and individual shards cannot run on their own.
+
 After the first successful setup, repeat the same command offline. Even online, BouBou skips the Hub and shows the saved file and revision on stderr. Equivalent links share a name in this cache. A bare repository, an explicit file or quantization and a different `--voice` each have their own selection.
 
 ```sh

@@ -131,6 +131,7 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
         "adapter/merged-Q4_K_M.gguf",
         "projector/merged-Q4_K_M.gguf",
         "nested/mmproj/merged-Q4_K_M.gguf",
+        "lora/model-LoRA.gguf",
         "fine-tune/merged-adapter-Q4_K_M.gguf",
         "My Tune/model-Q4_K_M-imatrix.gguf",
         "My Tune/model-Q4_K_M-00001-of-00002.gguf",
@@ -155,6 +156,7 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
         "adapter/merged-Q4_K_M.gguf",
         "projector/merged-Q4_K_M.gguf",
         "nested/mmproj/merged-Q4_K_M.gguf",
+        "lora/model-LoRA.gguf",
         "fine-tune/merged-adapter-Q4_K_M.gguf",
         "My Tune/model-Q4_K_M-imatrix.gguf",
         "My Tune/model-UD-Q4_K_M.gguf",
@@ -187,6 +189,29 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
             },
             &get,
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn gguf_discovery_distinguishes_training_labels_from_companions() -> Result<()> {
+    for model in [
+        "Model-iMatrix-NVFP4-MTP.gguf",
+        "Model-LoRA-Tune-Q4_K_M.gguf",
+        "Model-LoRA-Q4_K_M.gguf",
+        "Model-LoRA-F16.gguf",
+    ] {
+        let files = listing(&[
+            model,
+            "nested/imatrix-model.gguf",
+            "model.imatrix.gguf",
+            "lora/Model-LoRA.gguf",
+            "Model-LoRA-r16.gguf",
+            "LoRA-adapted.gguf",
+        ]);
+        let get = |_: &str, _| Ok(serde_json::to_vec(&files)?);
+        let selected = resolve_with("hf.co/org/Export", &[], &mut no_choice, &get)?;
+        assert_eq!(selected.files[0].path, model);
     }
     Ok(())
 }
