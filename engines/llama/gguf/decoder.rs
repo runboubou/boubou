@@ -315,7 +315,8 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
         matches!(
             name,
             "token_embd.weight" | "per_layer_token_embd.weight" | "output.weight"
-        )
+        ) || name.ends_with(".nextn.embed_tokens.weight")
+            || name.ends_with(".nextn.shared_head_head.weight")
     };
     ensure!(
         dimensions("feed_forward_length")?.is_none_or(|ff| ff.iter().all(|&n| n <= MAX_PROJECTION))
@@ -387,7 +388,8 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     // They cannot by themselves show the precision of the decoder blocks.
     let blocks = || {
         weights.iter().filter_map(|(name, t)| {
-            (name.starts_with("blk.") && t.shape.len() >= 2).then_some(t.kind)
+            (name.starts_with("blk.") && t.shape.len() >= 2 && !vocab_matrix(name))
+                .then_some(t.kind)
         })
     };
     let storage = match layout.quant {
@@ -656,7 +658,7 @@ mod tests {
 
     #[test]
     fn prefill_limits_apply_to_projections_as_well_as_cache_widths() -> Result<()> {
-        let limit = (64 << 20) / (4 * super::super::BATCH_TOKENS);
+        let limit = MAX_PROJECTION;
         let mut g = scan(|_| {})?;
         g.kv_heads = 1;
         g.key = limit / g.heads;
@@ -666,29 +668,25 @@ mod tests {
         g.value = 64;
         g.key += 1;
         assert!(Layout::parse(&g.variant()).is_err());
-        // A fused block projection can be wider than its individual heads.
-        let projection = |n| {
+        // Fused and shared projections can exceed an individual head.
+        // Vocabulary rows, including optional prediction heads, are not
+        // intermediate channels.
+        let matrix = |name: &str, rows| {
             scan_with(
                 |_| {},
                 |weights| {
-                    weights.get_mut("blk.0.attn_q.weight").unwrap().shape[1] = n;
+                    let mut tensor = weights.remove("blk.0.attn_q.weight").unwrap();
+                    tensor.shape[1] = rows;
+                    weights.insert(name.into(), tensor);
                 },
             )
         };
-        projection(u64::from(limit))?;
-        assert!(projection(u64::from(limit) + 1).is_err());
-        // Some shared input projections live outside blk.N.
-        assert!(
-            scan_with(
-                |_| {},
-                |weights| {
-                    let mut proj = weights.remove("blk.0.attn_q.weight").unwrap();
-                    proj.shape[1] = u64::from(limit) + 1;
-                    weights.insert("per_layer_model_proj.weight".into(), proj);
-                }
-            )
-            .is_err()
-        );
+        let n = u64::from(limit);
+        matrix("blk.0.attn_q.weight", n)?;
+        assert!(matrix("blk.0.attn_q.weight", n + 1).is_err());
+        assert!(matrix("per_layer_model_proj.weight", n + 1).is_err());
+        matrix("blk.1.nextn.embed_tokens.weight", 248320)?;
+        matrix("blk.1.nextn.shared_head_head.weight", 248320)?;
         Ok(())
     }
 

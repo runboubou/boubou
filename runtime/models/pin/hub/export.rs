@@ -97,8 +97,20 @@ impl<'a> Export<'a> {
     // Keep the directory, size and fine-tune in the base. Only a quantization label is
     // stripped, so vendor mixes stay with their model without becoming its default.
     fn gguf(path: &'a str, base: &'a str, label: &str, exact: bool) -> Option<Self> {
-        let lower = base.to_ascii_lowercase();
-        let tokens: Vec<_> = lower.split(['/', '-', '.', '_', ' ']).collect();
+        let lower = path.to_ascii_lowercase();
+        // llama.cpp names separate draft files with these prefixes. A full
+        // model can include MTP in its name. Keep exact selections verifiable.
+        let name = lower.rsplit('/').next().unwrap();
+        if !exact
+            && ["mtp-", "eagle3-", "dflash-", "dspark-"]
+                .iter()
+                .any(|p| name.starts_with(p))
+        {
+            return None;
+        }
+        let tokens: Vec<_> = lower[..base.len()]
+            .split(['/', '-', '.', '_', ' '])
+            .collect();
         let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         if matches!(tokens[..], [.., part, "of", count] if number(part) && number(count))
             || tokens.iter().any(|t| {

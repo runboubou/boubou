@@ -123,6 +123,10 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
         "My Tune/model-Q8_0.gguf",
         "My Tune/model-UD-Q4_K_M.gguf",
         "My Tune/mmproj-Q4_K_M.gguf",
+        "My Tune/mtp-model-Q8_0.gguf",
+        "My Tune/dflash-model-Q4_K_M.gguf",
+        "MTP/eagle3-model-Q4_K_M.gguf",
+        "dspark-model-Q8_0.gguf",
         "My Tune/model.imatrix.gguf",
         "adapter/merged-Q4_K_M.gguf",
         "fine-tune/merged-adapter-Q4_K_M.gguf",
@@ -131,8 +135,8 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
         "My Tune/model-Q4_K_M.gguf",
         "My Tune 2/model-27B.Q4_K_M.gguf",
         "My Tune 2/model.Q4_K_M.gguf",
-        "Other/model.Q8_0.gguf",
-        "Other/model-UD-Q4_K_M.gguf",
+        "Other/model-MTP-tune.Q8_0.gguf",
+        "Other/model-MTP-tune-UD-Q4_K_M.gguf",
     ]);
     let get = |_: &str, _| Ok(serde_json::to_vec(&listing)?);
     let select = |s: &str| resolve_with(s, &[], &mut no_choice, &get);
@@ -145,6 +149,7 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
     assert_eq!(model, select(&update.source)?);
     assert!(select("https://huggingface.co/org/Export/blob/main/My%20Tune").is_err());
     for path in [
+        "My Tune/mtp-model-Q8_0.gguf",
         "adapter/merged-Q4_K_M.gguf",
         "fine-tune/merged-adapter-Q4_K_M.gguf",
     ] {
