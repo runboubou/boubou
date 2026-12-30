@@ -188,7 +188,7 @@ pub(crate) fn models(req: &Request<'_, '_>) -> Value {
                     "default_context_tokens": b.defaults.total, "default_max_output_tokens": b.defaults.output,
                     "default_temperature": temperature, "default_top_p": top_p,
                     "max_prompt_bytes": boubou_runtime::generation::MAX_PROMPT,
-                    "incremental": true, "tools": true
+                    "incremental": true, "tools": b.supports_tools()
                 })
             }
         };

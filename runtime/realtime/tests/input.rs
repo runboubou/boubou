@@ -102,6 +102,19 @@ fn cancel_before_recognition_preserves_public_input_but_starts_no_reply() {
 }
 
 #[test]
+fn record_preflight_matches_the_queue_with_a_stale_position_and_no_llm() {
+    let d = Driver::new(Selection::resolve([("stt", "whisper-base")]).unwrap());
+    let item = Item::try_from(user("new")).unwrap();
+    let refused = d.session.validate_record(&item, Some("old")).unwrap_err();
+    let events = d.send(Command::Record {
+        item,
+        after: Some("old".into()),
+    });
+    assert_eq!(error(&events), ("stale_position", "after"));
+    assert_eq!((refused.code, refused.field), error(&events));
+}
+
+#[test]
 fn stale_commits_end_their_own_audio_before_the_next_turn() {
     for queued in [false, true] {
         let d = Driver::new(all());

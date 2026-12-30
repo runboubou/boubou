@@ -38,6 +38,13 @@ fn budget_updates_confirm_the_binding_and_count_the_exact_next_prompt() {
 
     assert!(apply(2000, "lose").is_empty());
     assert_eq!(error(&d.count(2500)).0, "input_too_long");
+    assert!(apply(65536, "unsupported").is_empty());
+    let (id, _) = d.job();
+    let refused = d.finish(
+        &id,
+        ResultPart::from(anyhow::Error::from(crate::InferenceError::InvalidInput)),
+    );
+    assert_eq!(error(&refused), ("invalid_value", "llm"));
     assert!(apply(65536, "lose").is_empty());
     let (id, _) = d.job();
     assert_eq!(
@@ -243,28 +250,30 @@ fn playback_corrections_bypass_a_blocked_reader_and_recount_after_resize() {
 
 #[test]
 fn stopping_playback_rechecks_a_refused_settings_count_after_the_resize_settles() {
-    let d = Driver::new(all());
-    let (generate, _) = d.continuation();
-    let (voice, _) = d.read(&generate, "Unheard.");
-    d.finish(&voice, ResultPart::Pcm(vec![200; 48000]));
-    done(&d.finish(&voice, ResultPart::Spoken), Status::Completed);
+    for old_result in [ResultPart::Count(Some(510)), ResultPart::InvalidInput] {
+        let d = Driver::new(all());
+        let (generate, _) = d.continuation();
+        let (voice, _) = d.read(&generate, "Unheard.");
+        d.finish(&voice, ResultPart::Pcm(vec![200; 48000]));
+        done(&d.finish(&voice, ResultPart::Spoken), Status::Completed);
 
-    d.send(update(json!({"context_budget":{"total_tokens":512},
+        d.send(update(json!({"context_budget":{"total_tokens":512},
         "max_output_tokens":64})));
-    let (old, Work::Count(prompt)) = d.job() else {
-        panic!()
-    };
-    assert_eq!(contents(&prompt), ["Unheard."]);
-    d.cancel();
-    assert!(!old.cancelled());
-    assert!(d.finish(&old, ResultPart::Count(Some(510))).is_empty());
-    let (new, Work::Count(prompt)) = d.job() else {
-        panic!()
-    };
-    assert!(prompt.messages.is_empty());
-    updated(&d.finish(&new, ResultPart::Count(Some(20))));
-    let (_, prompt) = d.continuation();
-    assert_eq!(prompt.context_tokens, 512);
+        let (old, Work::Count(prompt)) = d.job() else {
+            panic!()
+        };
+        assert_eq!(contents(&prompt), ["Unheard."]);
+        d.cancel();
+        assert!(!old.cancelled());
+        assert!(d.finish(&old, old_result).is_empty());
+        let (new, Work::Count(prompt)) = d.job() else {
+            panic!()
+        };
+        assert!(prompt.messages.is_empty());
+        updated(&d.finish(&new, ResultPart::Count(Some(20))));
+        let (_, prompt) = d.continuation();
+        assert_eq!(prompt.context_tokens, 512);
+    }
 }
 
 #[test]

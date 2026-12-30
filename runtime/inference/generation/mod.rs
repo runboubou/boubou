@@ -30,9 +30,13 @@ pub fn valid_parameters(schema: &Value) -> bool {
 }
 
 pub(crate) fn validate_tools(
+    model: &LanguageModel,
     tools: &[Value],
     choice: &Value,
 ) -> std::result::Result<(), &'static str> {
+    if !model.supports_tools() && !tools.is_empty() {
+        return Err("tools");
+    }
     let mut names = HashSet::new();
     for tool in tools {
         let name = tool["name"].as_str().ok_or("tools")?;
@@ -308,9 +312,14 @@ impl Runtime {
         emit: impl FnMut(&str) -> Result<()>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Finish> {
-        validate_tools(&prompt.tools, &prompt.tool_choice)
+        validate_tools(binding, &prompt.tools, &prompt.tool_choice)
             .map_err(|field| anyhow::anyhow!("Invalid {field}"))?;
         validate_messages(&prompt.messages)?;
+        // Every valid group of calls has an output.
+        ensure!(
+            binding.supports_tools() || prompt.messages.iter().all(|m| m["role"] != "tool"),
+            "This model does not support function calls"
+        );
         let finish = self.executor.generate(binding, prompt, emit, check)?;
         Ok(finish.resolve(&prompt.tools, &prompt.tool_choice))
     }

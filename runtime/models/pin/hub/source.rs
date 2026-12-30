@@ -1,4 +1,7 @@
-use super::{Choice, Invalid, Manifest, Origin, Part, valid_path, valid_repo, valid_revision};
+use super::{
+    Choice, Invalid, Manifest, Origin, Part, export::file_type, valid_path, valid_repo,
+    valid_revision,
+};
 use crate::digest::{hex, sha256};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -19,7 +22,8 @@ pub(super) struct Source {
     pub repo: String,
     revision: Option<String>,
     pub path: String,
-    pub quant: Option<String>,
+    /// The llama.h file type, shared by GGML and GGUF exports.
+    pub quant: Option<u32>,
     scope: Scope,
 }
 
@@ -41,27 +45,23 @@ impl Source {
         };
         let (owner, rest) = name.split_once('/').context(FORMAT)?;
         let (repo, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        let (repo, quant) = repo.split_once(':').map_or((repo, None), |(repo, q)| {
-            (repo, Some(q.to_ascii_uppercase()))
-        });
+        let (repo, quant) = repo
+            .split_once(':')
+            .map_or((repo, None), |(repo, q)| (repo, Some(q)));
         let (repo, mut revision) = repo
             .split_once('@')
             .map_or((repo, None), |(repo, r)| (repo, Some(r)));
         let repo = format!("{owner}/{repo}");
         ensure!(valid_repo(&repo), "{FORMAT}");
-        if let Some(q) = &quant {
-            ensure!(
-                matches!(
-                    q.as_str(),
-                    "Q4_K_M" | "Q5_K_M" | "Q8_0" | "Q5_0" | "Q5_1" | "F16"
-                ),
-                "Unsupported quantization. Select an exact supported file."
-            );
-            ensure!(
-                tail.is_empty(),
-                "Use a repository quantization or an exact path."
-            );
-        }
+        let quant = quant
+            .map(|q| {
+                ensure!(
+                    tail.is_empty(),
+                    "Use a repository quantization or an exact path."
+                );
+                file_type(q).context("Unsupported quantization. Select an exact supported file.")
+            })
+            .transpose()?;
         let (path, scope) = if web && !tail.is_empty() {
             ensure!(revision.is_none(), "{FORMAT}");
             let (page, tail) = tail.split_once('/').context(FORMAT)?;
@@ -110,6 +110,7 @@ impl Source {
             self.revision,
             self.path,
             self.quant
+                .map(|n| super::super::inspect::gguf::FILE_TYPES[n as usize])
         ])
     }
 
@@ -182,7 +183,6 @@ impl Source {
                 revision: listing.sha,
             },
             files,
-            gguf: listing.gguf,
             tags: listing.tags,
         })
     }
@@ -267,16 +267,9 @@ struct Listing {
     sha: String,
     private: bool,
     gated: serde_json::Value,
-    gguf: Option<Gguf>,
     #[serde(default)]
     tags: Vec<String>,
     siblings: Vec<Blob>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Gguf {
-    pub architecture: Option<String>,
-    pub total: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -296,7 +289,6 @@ struct Lfs {
 
 pub(super) struct Repo {
     pub origin: Origin,
-    pub gguf: Option<Gguf>,
     pub tags: Vec<String>,
     files: BTreeMap<String, Blob>,
 }
@@ -331,37 +323,22 @@ impl Repo {
         format!("hf.co/{}@{}/{path}", self.origin.repo, self.origin.revision)
     }
 
-    pub fn git(&self, path: &str, get: &Get<'_>) -> Result<Vec<u8>> {
-        let file = self
-            .files
-            .get(path)
-            .ok_or_else(|| Invalid(format!("Missing {path}.")))?;
-        let size = file.size;
-        ensure!(
-            file.lfs.is_none() && size <= 4 << 20 && valid_revision(&file.id),
-            "Invalid or oversized Git object for {path}."
-        );
-        let url = format!("{}/raw/{}/{path}", self.origin.repo, self.origin.revision);
-        let bytes = get(&url, size).with_context(|| format!("Cannot read {path}."))?;
-        let id = Sha1::new()
-            .chain_update(format!("blob {size}\0"))
-            .chain_update(&bytes)
-            .finalize();
-        ensure!(
-            bytes.len() as u64 == size && hex(&id) == file.id,
-            "Git verification failed for {path}."
-        );
-        Ok(bytes)
+    pub fn part(&self, source: usize, role: &str, path: &str, get: &Get<'_>) -> Result<Part> {
+        let (mut part, git) = self.metadata(source, role, path)?;
+        if let Some(id) = git {
+            part.read_git(&self.origin, id, get)?;
+        }
+        Ok(part)
     }
 
-    pub fn part(&self, source: usize, role: &str, path: &str, get: &Get<'_>) -> Result<Part> {
+    pub fn metadata(&self, source: usize, role: &str, path: &str) -> Result<(Part, Option<&str>)> {
         let file = self
             .files
             .get(path)
             .ok_or_else(|| Invalid(format!("Missing {role} file {path}.")))?;
         let size = file.size;
         ensure!(size > 0, "Empty {role} file {path}.");
-        let sha256 = if let Some(lfs) = &file.lfs {
+        let (sha256, git) = if let Some(lfs) = &file.lfs {
             ensure!(
                 lfs.size == size
                     && lfs.sha256.len() == 64
@@ -371,16 +348,46 @@ impl Repo {
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
                 "Invalid Git LFS metadata for {path}."
             );
-            lfs.sha256.clone()
+            (lfs.sha256.clone(), None)
         } else {
-            sha256(&self.git(path, get)?[..])?
+            ensure!(
+                size <= 4 << 20 && valid_revision(&file.id),
+                "Invalid or oversized Git object for {path}."
+            );
+            (String::new(), Some(file.id.as_str()))
         };
-        Ok(Part {
-            role: role.into(),
-            source,
-            path: path.into(),
-            size,
-            sha256,
-        })
+        Ok((
+            Part {
+                role: role.into(),
+                source,
+                path: path.into(),
+                size,
+                sha256,
+            },
+            git,
+        ))
+    }
+}
+
+impl Part {
+    pub(super) fn read_git(
+        &mut self,
+        origin: &Origin,
+        expected: &str,
+        get: &Get<'_>,
+    ) -> Result<Vec<u8>> {
+        let (path, size) = (&self.path, self.size);
+        let url = format!("{}/raw/{}/{path}", origin.repo, origin.revision);
+        let bytes = get(&url, size).with_context(|| format!("Cannot read {path}."))?;
+        let id = Sha1::new()
+            .chain_update(format!("blob {size}\0"))
+            .chain_update(&bytes)
+            .finalize();
+        ensure!(
+            bytes.len() as u64 == size && hex(&id) == expected,
+            "Git verification failed for {path}."
+        );
+        self.sha256 = sha256(&bytes[..])?;
+        Ok(bytes)
     }
 }

@@ -117,9 +117,7 @@ impl Run {
                 return Err(error).context("Choose a smaller model or free memory");
             }
             return match error.downcast_ref() {
-                Some(InferenceError::InvalidInput) => {
-                    Err(Usage::new("The model cannot read this input.").into())
-                }
+                Some(InferenceError::InvalidInput) => Err(Usage::new(UNREADABLE_INPUT).into()),
                 Some(InferenceError::MissingFiles) => {
                     if let Some(record) = saved {
                         return Err(pin::repair(error, &record.id, cache));
@@ -152,24 +150,21 @@ impl Run {
         }
         let trial = if let Some(name) = name.filter(|_| saved.is_none()) {
             let prompt = self.input.as_deref() != Some(OsStr::new("-"));
-            let manifest = pin::resolve_hub("run", name.request(), prompt, check)?;
-            Some(manifest)
+            Some((
+                name,
+                pin::resolve_hub("run", name.request(), backend, prompt, check)?,
+            ))
         } else {
             None
         };
-        let record = match (&trial, saved) {
-            (Some(manifest), _) => Some(manifest.record()?),
-            (_, Some(record)) => Some(record.clone()),
-            _ => pin::local_record(runtime, cache, source, check)?,
+        let record = match name {
+            Some(_) => saved.cloned(),
+            None => pin::local_record(runtime, cache, source, check)?,
         };
-        let mut model = if let Some(record) = &record {
-            record.model(backend, None).map_err(|error| {
-                if backend.is_some() && record.model(None, None).is_ok() {
-                    Usage::new("Unsupported backend for this model.").into()
-                } else {
-                    error
-                }
-            })?
+        let mut model = if let Some((_, candidate)) = &trial {
+            candidate.preview().clone()
+        } else if let Some(record) = &record {
+            record.model(backend, None).map_err(pin::usage)?
         } else {
             models::builtin(source, backend).map_err(|reason| match reason {
                 Unsupported::Hardware(_) if voice.is_some() || self.output.is_some() => {
@@ -187,22 +182,24 @@ impl Run {
         }
 
         // A saved name is checked by the worker launch path. Never re-download on a hit.
-        let mut started = false;
-        let mut prepare = || -> Result<()> {
+        let mut reproduction = None;
+        let mut prepare = || -> Result<Option<_>> {
+            if let Some((name, candidate)) = &trial {
+                stderr(pin::summary(candidate.manifest()))?;
+                let prepared = runtime.prepare_hub(candidate, check)?;
+                let id = prepared.model().id();
+                pin::remember(name, id, check)?;
+                reproduction = Some(pin::reproduction(candidate.manifest(), id, cache));
+                return Ok(Some(prepared));
+            }
             if let Some(record) = saved {
                 stderr(pin::summary(&record.manifest()?))?;
-            } else if let Some(manifest) = &trial {
-                stderr(pin::summary(manifest))?;
             }
             model.check_capacity()?;
             if record.is_some() && !self.offline {
                 runtime.prepare(&model, check)?;
-                if let Some(name) = name {
-                    pin::remember(name, model.id(), check)?;
-                }
             }
-            started = true;
-            Ok(())
+            Ok(None)
         };
         match &model {
             Model::Reference(_) => bail!(Usage::new(
@@ -236,7 +233,7 @@ impl Run {
             }
             Model::Detector(binding) => {
                 let bytes = recording(self.input, check)?;
-                if record.is_some() {
+                if trial.is_some() || record.is_some() {
                     validate_wav(&bytes)?;
                 }
                 prepare()?;
@@ -260,20 +257,24 @@ impl Run {
                     self.input,
                     out,
                     check,
-                    |selection| {
-                        prepare()?;
-                        runtime.open(selection, check)
+                    |selection| match prepare()? {
+                        Some(prepared) => prepared.open(check),
+                        None => {
+                            let session = runtime.open(selection.clone(), check)?;
+                            Ok((selection, session))
+                        }
                     },
                 )?;
             }
         }
-        if started && let Some(manifest) = trial {
-            stderr(pin::reproduction(&manifest, model.id(), cache))?;
+        if let Some(notice) = reproduction {
+            stderr(notice)?;
         }
         Ok(())
     }
 }
 
+const UNREADABLE_INPUT: &str = "The model cannot read this input.";
 const SPEECH_ONLY: Usage = Usage::new("Only speech models accept --voice or -o.");
 const INVALID_WAV: Usage = Usage::new("Use a mono 16 kHz PCM16 WAV up to 600 seconds.");
 

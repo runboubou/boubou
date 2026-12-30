@@ -36,13 +36,14 @@ Only after `files_ready`, when play is running and interaction is possible,
 open a fresh normal session with current settings. It can start before
 the first key press. A game that can already play can skip file-only setup.
 
-Before starting models, BouBou keeps waiting on `busy` or `waiting_for_memory`.
-If contention or memory pressure interrupts startup after verification, it
-waits and retries once automatically on that load, then stops with plain
+BouBou keeps waiting on `busy` or `waiting_for_memory` during preflight.
+If contention or memory pressure interrupts a reader check or startup after
+verification, BouBou retries once on that load, then stops with plain
 `failed` (no `code`). A failed memory check also stops with plain `failed`,
 including during `prepare_only`. When `failed` includes `code` and `field`
 (such as an over-budget selection or an older v3 host rejecting the
 configuration), explain how to check the settings or update BouBou and stop.
+For `unsupported_model` on `selection`, choose a compatible export.
 On `missing_files` or plain `failed`, use Retry in BouBou or open a fresh load
 to recheck.
 
@@ -74,6 +75,9 @@ alias or a canonical `bb1.` pin from `boubou pin` in the
 `prepare_only` and playable loads. No HTTP lookup is needed. For a pinned speech
 model, set `voice` to one of its declared speaker labels or omit `voice` to use
 the first declared speaker.
+
+A [text-only GGUF](../runtime/models/README.md#gguf-text) can answer dialogue
+without tools. Keep function offers and exchanges out of those requests.
 
 Keep each record within 64 KiB and the full opening frame within 4 MiB.
 The host checks the 128 KiB response limit before preparation. Once ready,

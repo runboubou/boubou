@@ -22,7 +22,10 @@ pub use settings::{Description, Update};
 use crate::{
     Runtime,
     generation::{Finish, Prompt},
-    models::catalog::{Bound, Detector, Selection},
+    models::{
+        cache::Verified,
+        catalog::{Bound, Detector, Selection},
+    },
 };
 use anyhow::{Result, ensure};
 use audio::{Boundary, Buffer};
@@ -50,8 +53,17 @@ pub struct Session(RefCell<State>);
 
 impl Runtime {
     pub fn open(&self, selection: Selection, check: &dyn Fn() -> Result<()>) -> Result<Session> {
+        self.open_with(selection, &Verified::default(), check)
+    }
+
+    pub(crate) fn open_with(
+        &self,
+        selection: Selection,
+        verified: &Verified,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Session> {
         ensure!(selection.models().next().is_some(), "Select a model");
-        let executor = self.session_workers(&selection, check)?;
+        let executor = self.session_workers(&selection, verified, check)?;
         let jobs = Jobs::start(executor, selection.clone())?;
         Ok(Session::new(selection, jobs))
     }

@@ -176,6 +176,8 @@ The note is a user-role message in the model prompt only and counts toward the b
 
 ### Tools
 
+Choose a model with function support. A [text-only GGUF](../../runtime/models/README.md#gguf-text) rejects tool offers, required calls and function exchanges before dispatch. An empty tool list with `"auto"` or `"none"` is valid.
+
 Supply function definitions in `tools` on the session or one response. Set `tool_choice` to `"auto"`, `"none"`, `"required"` or a named function.
 
 Read completed `function_call` items only from `response.output` in `response.done`. Calls have no events of their own. A successful generation returns its whole verified batch even if synthesis fails, with `status: "failed"` and `status_details.error.param: "tts"`. Cancellation, incomplete generation or an invalid call leaves no proposals.
@@ -204,7 +206,9 @@ Use `conversation.item.create` to add input without a reply. By default, truncat
 
 ## Choose a context budget
 
-Qwen defaults to 8,192 tokens for the rendered prompt and reply together, with 1,024 reserved for the reply. In `GET /v1/models`, `operations.generation.backends` lists the selected binding's defaults, its `context_tokens` ceiling and `max_prompt_bytes`, the limit on the serialized worker request.
+Built-in Qwen models default to 8,192 tokens for the prompt and reply, including 1,024 reserved for the reply. For built-ins, `operations.generation.backends` in `GET /v1/models` lists the defaults, the `context_tokens` ceiling and the `max_prompt_bytes` request limit.
+
+Stored IDs are unlisted. Read the current budget from `session.context_budget`. A GGUF text model can have a smaller trained context.
 
 To change the budget, send both limits in one update.
 
@@ -218,7 +222,7 @@ An update that cannot apply is refused without changing the session.
 
 | `error.code` | Cause |
 | --- | --- |
-| `invalid_value` | Out of range. The error includes `minimum` and `maximum`. |
+| `invalid_value` | A budget outside the allowed range includes `minimum` and `maximum`. With `param: "llm"`, the model cannot represent the input. |
 | `input_too_long` | The prompt cannot fit |
 | `insufficient_capacity` | Not enough memory |
 

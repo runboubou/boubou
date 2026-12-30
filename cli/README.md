@@ -21,27 +21,33 @@ Use a CLI build that includes `run` and keep the [matching workers](../engines/R
 
 Audio inputs can be up to 25 MiB and 600 seconds long. Quote text and paths containing spaces. Put `--` before input beginning with a hyphen. Use `-` for standard input, or omit the input when piping. Explicit input takes precedence. For sensitive text, a pipe avoids putting it in shell history or process arguments.
 
-In a terminal, omit the chat prompt to start a conversation. Each line starts a turn. Pipe long prompts to avoid terminal line limits. The session retains history within the model’s context budget. A turn that exceeds the context or produces an incomplete answer returns to the prompt. Partial answers stay out of history. End input to leave, or press Ctrl-C to interrupt. A single question supplied as an argument or through stdin can use all the tokens left after counting the prompt.
+In a terminal, omit the chat prompt to start a conversation. Each line starts a turn. The session retains history within the model’s context budget. An oversized turn or an answer cut short by the output limit returns to the prompt. Partial answers stay out of history. Inference errors end the session, including a GGUF reply that ends inside a reasoning block. End input to leave, or press Ctrl-C to interrupt.
+
+Pipe long prompts to avoid terminal line limits. A single question supplied as an argument or through stdin can use all the tokens left after counting the prompt.
 
 Only speech runs accept `--voice` and `-o`. Use the default voice or name a built-in one. For a reference recording, use the [speech API](../server/README.md#voice-cloning). BouBou saves `boubou.wav` in the working directory, then `boubou-2.wav` and so on. Supply a new path with `-o`. On Windows, choose a volume that supports private access control lists (ACLs). BouBou never replaces an existing file or plays the audio. With redirected stdout, `-o -` emits the complete WAV alone. Prefer a path if your shell converts binary output to text.
 
 ## Try a Hugging Face model
 
 ```sh
-boubou run hf.co/unsloth/Qwen3.5-2B-GGUF "Explain gravity"
-boubou run hf.co/unsloth/Qwen3.5-2B-GGUF:Q8_0 "Explain gravity"
+boubou run hf.co/unsloth/SmolLM3-3B-GGUF "Explain gravity"
+boubou run hf.co/unsloth/gemma-3-1b-it-GGUF:Q5_K_M "What makes rainbows?"
 boubou run https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny-q8_0.bin sample.wav
 ```
+
+For text chat, try a single-file GGUF with a built-in chat template. The family can be absent from `boubou list`. BouBou checks the selected file with the installed llama.cpp worker. No model settings are required. After an online `pull`, check the reported chat capabilities. An update can change them. Use `boubou doctor @writer.json` to check an exact version locally.
 
 Use a public repo, file or folder on Hugging Face. Paste its HTTPS page or type `hf.co/owner/repo[@commit][/path]`. For a fixed revision, use the full 40-character commit.
 
 A single candidate runs directly. For several quantizations of the same GGUF, BouBou prefers a unique standard `Q4_K_M`. An explicit file, quantization, backend or voice must match exactly. When several choices remain, use the terminal menu or copy one of the commands printed to stderr. Scripts never have to answer a prompt. Only the selected files download.
 
+If discovery skips a complete GGUF in an adapter or projector folder, paste the file's page URL. BouBou checks the file itself. Adapters, projectors and individual shards cannot run on their own.
+
 After the first successful setup, repeat the same command offline. Even online, BouBou skips the Hub and shows the saved file and revision on stderr. Equivalent links share a name in this cache. A bare repository, an explicit file or quantization and a different `--voice` each have their own selection.
 
 ```sh
-boubou doctor hf.co/unsloth/Qwen3.5-2B-GGUF
-boubou pull hf.co/unsloth/Qwen3.5-2B-GGUF
+boubou doctor hf.co/unsloth/SmolLM3-3B-GGUF
+boubou pull hf.co/unsloth/SmolLM3-3B-GGUF
 ```
 
 `doctor` checks the local copy. `pull` checks for an update to the selected file and speaker. If the update fails, the previous version stays available. Use `pull --offline` to verify it locally or `pull ID` to repair that exact version online. Older caches without saved names need one online setup by name. Existing IDs and JSON still work offline with the files present.
@@ -51,6 +57,8 @@ The [reader and device requirements](../runtime/models/README.md) cover Apple si
 ## Save an exact version
 
 ```sh
+boubou pin hf.co/unsloth/SmolLM3-3B-GGUF -o writer.json
+boubou run @writer.json "Explain gravity" --offline
 boubou pin hf.co/ggerganov/whisper.cpp/ggml-tiny-q8_0.bin -o stt.json
 boubou doctor @stt.json
 boubou run @stt.json sample.wav --offline

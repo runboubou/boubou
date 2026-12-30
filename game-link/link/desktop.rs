@@ -124,6 +124,7 @@ pub(crate) enum Waiting {
     FilesReady,
     Loading,
     Download(u64, u64),
+    Transfer,
     Busy,
     Memory,
     MissingFiles,
@@ -143,7 +144,7 @@ impl Waiting {
             Self::Download(done, total) => {
                 json!({"status":"downloading","downloaded":done,"total":total})
             }
-            Self::Busy => json!({"status":"busy"}),
+            Self::Transfer | Self::Busy => json!({"status":"busy"}),
             Self::Memory => json!({"status":"waiting_for_memory"}),
             Self::MissingFiles => json!({"status":"missing_files"}),
             Self::Paused => json!({"status":"paused"}),
@@ -233,9 +234,15 @@ impl Game {
                 phase => phase.map_or(Waiting::Resource, Waiting::preparing),
             },
             Files::Ready if b.prepare_only() => Waiting::FilesReady,
-            _ if matches!(fallback, Waiting::Paused | Waiting::Busy) => fallback,
+            _ if fallback == Waiting::Paused => fallback,
+            // File preparation is independent of the game using the session.
             Files::Needed => b.deferred.map_or(Waiting::Resource, |(_, reason)| reason),
-            _ if b.activated || matches!(fallback, Waiting::Verifying | Waiting::Loading) => {
+            _ if b.activated
+                || matches!(
+                    fallback,
+                    Waiting::Busy | Waiting::Verifying | Waiting::Loading
+                ) =>
+            {
                 fallback
             }
             _ => b.deferred.map_or(fallback, |(_, reason)| reason),
@@ -260,10 +267,20 @@ impl Game {
 
     /// Only completed refusals after verification spend this load's retry.
     pub(crate) fn admission_refused(&mut self, error: &anyhow::Error) -> bool {
+        if error.is::<boubou_runtime::models::pin::Incompatible>() {
+            self.binding
+                .as_mut()
+                .unwrap()
+                .refuse_selection("unsupported_model");
+            return true;
+        }
         let Some(cause) = error.downcast_ref::<Unavailable>() else {
             return false;
         };
         let binding = self.binding.as_mut().unwrap();
+        if matches!(binding.files, Files::Preparing | Files::Probing) {
+            binding.files = Files::Needed;
+        }
         let wait = match cause {
             Unavailable::Capacity => Waiting::Memory,
             Unavailable::Busy => Waiting::Busy,
@@ -283,8 +300,9 @@ impl Game {
     pub(crate) fn waiting_for_memory(&self) -> bool {
         self.binding.as_ref().is_some_and(|b| {
             !b.activated
-                && b.usable(Instant::now())
-                && matches!(b.deferred, Some((_, Waiting::Memory)))
+                && (b.usable(Instant::now())
+                    || b.prepare_only() && b.operation.is_some() && b.heard.elapsed() < STALE)
+                && self.pending(Waiting::Resource) == Waiting::Memory
         })
     }
 }
@@ -390,8 +408,11 @@ impl DesktopGroup {
                     && b.operation.is_some()
                     && b.heard.elapsed() < STALE
                     && (b.prepare_only() || !b.input.paused)
-                    // An external writer may have finished since a local miss.
-                    && (!local_only || b.deferred.is_none_or(|(until, _)| Instant::now() >= until))
+                    // A transfer slot can resolve a local miss immediately.
+                    // Reader admission must back off in both queues.
+                    && b.deferred.is_none_or(|(until, reason)| {
+                        !local_only && reason == Waiting::Transfer || Instant::now() >= until
+                    })
             })
             .min_by_key(|b| {
                 let next = b.deferred.filter(|_| local_only).map(|(until, _)| until);
@@ -402,21 +423,29 @@ impl DesktopGroup {
         } else {
             Files::Preparing
         };
-        b.deferred = None;
+        let operation = b.operation.clone()?;
+        // Keep the previous wait until the retry reports its own phase.
+        if matches!(b.deferred.take(), Some((_, Waiting::Memory))) {
+            operation.set_phase(Phase::Idle);
+        }
         Some((
             b.host.clone(),
             b.setup.as_ref().ok()?.models.clone(),
-            b.operation.clone()?,
+            operation,
         ))
     }
 
+    pub(crate) fn file_game(&mut self, host: &str) -> Option<&mut Game> {
+        self.games.iter_mut().find(|g| g.reserved() == Some(host))
+    }
+
     pub(crate) fn finish_files(&mut self, host: &str, result: Waiting) -> Option<&mut Game> {
-        let game = self.games.iter_mut().find(|g| g.reserved() == Some(host))?;
+        let game = self.file_game(host)?;
         match result {
             Waiting::FilesReady => game.binding.as_mut()?.files = Files::Ready,
             Waiting::Busy => {
                 game.request_files();
-                game.defer(Waiting::Busy);
+                game.defer(Waiting::Transfer);
             }
             reason => game.halt(reason),
         }

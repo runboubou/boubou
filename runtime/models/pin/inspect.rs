@@ -1,7 +1,7 @@
 //! Check the bytes in the verified handles before storing a selection.
 //! Workers repeat the relevant checks on their own handles before native load.
 #[path = "../../../engines/llama/gguf.rs"]
-mod gguf;
+pub(super) mod gguf;
 #[path = "../../../engines/onnx/inspect.rs"]
 mod onnx;
 #[path = "../../../engines/pocket/phonon.rs"]
@@ -9,7 +9,7 @@ pub(super) mod phonon;
 #[path = "../../../engines/whisper/ggml.rs"]
 mod whisper;
 
-use super::{Asset, Pin, Record, hub};
+use super::{Asset, Pin, hub};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
@@ -31,11 +31,7 @@ pub(crate) fn files(
     files: &mut [(Asset<&str>, File)],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    let manifest = Record {
-        id: pin.id.clone(),
-        pin: pin.encoded.clone(),
-    }
-    .manifest()?;
+    let manifest = pin.record().manifest()?;
     let mut bytes = |i: usize| -> Result<Vec<u8>> {
         let (asset, file) = &mut files[i];
         let size = usize::try_from(asset.size)?;
@@ -58,6 +54,10 @@ pub(crate) fn files(
         })
     };
     match manifest.reader.as_str() {
+        "gguf" => {
+            let layout = gguf::layout(&mut files[0].1).context(Incompatible)?;
+            ensure!(layout.variant() == manifest.variant, Incompatible);
+        }
         "qwen35" => {
             let quant = gguf::inspect(&mut files[0].1, &manifest.variant).context(Incompatible)?;
             ensure!(
@@ -71,7 +71,7 @@ pub(crate) fn files(
                 whisper::scan(std::io::BufReader::new(&mut *file), &manifest.variant)
                     .context(Incompatible)?;
             file.rewind()?;
-            if let Some((variant, _, kind)) = super::whisper_export(&manifest.files[0].path) {
+            if let Some((variant, kind)) = super::whisper_export(&manifest.files[0].path) {
                 ensure!(
                     variant == manifest.variant && precision == kind,
                     Incompatible

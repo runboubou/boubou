@@ -48,7 +48,7 @@ impl Bound<Speech> {
     pub fn supported_languages(&self) -> impl Iterator<Item = &'static str> {
         let mut seen = std::collections::HashSet::new();
         self.variants()
-            .flat_map(|b| b.profile.languages())
+            .flat_map(|b| b.languages())
             .filter(move |code| seen.insert(*code))
     }
 
@@ -89,7 +89,7 @@ impl Speech {
     /// Use the voice's native speed.
     pub const SPEED: u8 = 1;
 
-    pub fn languages(&self) -> impl Iterator<Item = &'static str> {
+    pub fn languages(&self) -> impl Iterator<Item = &'static str> + use<> {
         self.languages.iter().copied()
     }
 

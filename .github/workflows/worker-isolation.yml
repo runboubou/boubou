@@ -9,7 +9,6 @@ on:
       - 'engines/worker.rs'
       - 'engines/isolate.rs'
       - 'engines/isolate/**'
-      - 'engines/linux.rs'
 
 permissions:
   contents: read

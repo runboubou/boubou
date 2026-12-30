@@ -2,6 +2,174 @@ use super::*;
 use crate::activity::{Activity, Source};
 use std::{env, sync::atomic::AtomicUsize};
 
+#[cfg(unix)]
+#[test]
+fn a_new_text_record_needs_an_explicit_isolated_probe_result() -> Result<()> {
+    use crate::{
+        Cancelled,
+        models::pin::{self, Incompatible},
+        test_support::{isolated_host, write_program},
+    };
+    if !pin::supported() {
+        return Ok(());
+    }
+    let Some(dir) = isolated_host()? else {
+        return Ok(());
+    };
+    let host = crate::Runtime::new(&dir, true);
+    let inventory = &host.executor.files;
+    let manifest = crate::test_support::gguf();
+    let mut pending = manifest.clone();
+    pending.variant.clear();
+    let online = crate::Runtime::new(&dir, false);
+    assert!(pin::hub::Candidate::new(pending.clone(), None, Some("other")).is_err());
+    let choice = pin::hub::Candidate::new(pending, None, Some("llama.cpp"))?;
+    assert!(choice.manifest().record().is_err());
+    assert!(!host.can_reuse(choice.preview()));
+    // A preview is useful for sizing, but must fail before looking for a
+    // worker or claiming space. No executable is installed at this point.
+    let Model::Generation(preview) = choice.preview() else {
+        unreachable!()
+    };
+    let selection = crate::models::catalog::Selection::from(preview.clone());
+    for error in [
+        host.prepare(choice.preview(), &|| Ok(())).unwrap_err(),
+        host.verify(choice.preview(), &|| Ok(())).unwrap_err(),
+        host.check_session_capacity(&selection, &|| Ok(()))
+            .unwrap_err(),
+        host.generate_text(preview, "hello", |_| panic!(), &|| Ok(()))
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            error.root_cause().to_string(),
+            "Prepare this selection before opening it"
+        );
+    }
+    assert!(
+        online
+            .prepare_hub(&choice, &|| Err(Cancelled.into()))
+            .err()
+            .unwrap()
+            .is::<Cancelled>()
+    );
+    assert!(host.prepare_hub(&choice, &|| panic!("offline")).is_err());
+    assert!(!inventory.root.exists());
+    let digest = &manifest.files[0].sha256;
+    let variant = &manifest.variant;
+    let path = inventory.root.join("blobs").join(digest);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, b"gguf")?;
+    let record = manifest.record()?;
+    let model = record.model(None, None)?;
+    let worker = dir.join("boubou-llama");
+    // Exercise the boundary after host inspection. The fake reader checks
+    // the handle and launch arguments, without loading weights.
+    let prepare = |reply: &str, check: &dyn Fn() -> Result<()>| {
+        write_program(
+            &worker,
+            &format!(
+                r#"#!/bin/sh
+[ "$1" = --bb1 ] && [ "$6" = probe ] && [ "$7" = '{variant}' ] &&
+[ "$8" = '{}' ] && [ "$9" = "$BOUBOU_MODEL_FDS" ] && [ "${{10}}" = 4 ] && [ "${{11}}" = '{digest}' ] &&
+[ "$(cat /dev/fd/$9)" = gguf ] || exit 1
+printf 'bb1\n{reply}' >&4
+[ '{reply}' != 'gguf/1 ' ] || : > "$0.partial"
+read -r line <&4
+"#,
+                crate::protocol::llama::TEXT_VERSION
+            ),
+        );
+        let pending = records::Pending::begin(
+            &inventory.root,
+            std::slice::from_ref(&model),
+            Duration::ZERO,
+            check,
+        )?;
+        let files = [(model.assets()[0], fs::File::open(&path)?)];
+        inventory.probe_new(&model, &files, &|m, file| {
+            host.executor.probe(m, file, check)
+        })?;
+        assert_eq!(std::io::Seek::stream_position(&mut &files[0].1)?, 0);
+        pending.publish(check)
+    };
+    let rejected = prepare("gguf/1 invalid\n", &|| Ok(())).unwrap_err();
+    assert!(rejected.is::<Incompatible>() && rejected.is::<Model>());
+    let ambiguous = prepare("gguf/1 ambiguous\n", &|| Ok(())).unwrap_err();
+    assert!(
+        ambiguous.is::<Incompatible>()
+            && ambiguous.is::<crate::protocol::llama::AmbiguousReasoning>()
+    );
+    let wrong = prepare("llama/4\n", &|| Ok(())).unwrap_err();
+    assert!(!wrong.is::<Incompatible>() && wrong.is::<Model>());
+    let partial = dir.join("boubou-llama.partial");
+    let reservation = dirs::data_local_dir().unwrap().join("boubou/workers/0");
+    let cancel = prepare("gguf/1 ", &|| {
+        if partial.exists() {
+            assert!(fs2::FileExt::try_lock_exclusive(&fs::File::open(&reservation)?).is_err());
+            anyhow::bail!(Cancelled);
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(cancel.is::<Cancelled>());
+    fs2::FileExt::try_lock_exclusive(&fs::File::open(&reservation)?)?;
+    assert!(records::ids(&inventory.root)?.is_empty());
+    let error = host.verify(&model, &|| Ok(())).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(InferenceError::MissingFiles)
+    ));
+    prepare("gguf/1 ready\n", &|| Ok(()))?;
+    assert_eq!(records::load(&inventory.root, &record.id)?, record);
+    // A verified local selection does not need another probe or write.
+    use std::os::unix::fs::PermissionsExt;
+    let lock = inventory.root.join("install.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o400))?;
+    let check = || Ok(());
+    let cached = || {
+        inventory.author(
+            model.assets()[0],
+            None,
+            |_| Ok(model.clone()),
+            &|_, _| panic!("unexpected probe"),
+            &check,
+        )
+    };
+    cached()?;
+    fs::remove_file(&lock)?;
+    let mode = fs::metadata(&inventory.root)?.permissions();
+    fs::set_permissions(&inventory.root, fs::Permissions::from_mode(0o500))?;
+    let result = cached();
+    // Only this launch keeps the verified file. Removing the path must not
+    // bypass inspection of the deliberately invalid GGUF fixture.
+    fs::remove_file(path)?;
+    if !lock.exists() {
+        // A missing file on an unwritable volume needs a writable cache.
+        let missing = cached().err().unwrap();
+        assert_eq!(
+            missing.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    fs::set_permissions(&inventory.root, mode)?;
+    let (selected, verified) = result?;
+    let Model::Generation(llm) = selected else {
+        unreachable!()
+    };
+    let selection = crate::models::catalog::Selection::from(llm);
+    let error = host
+        .open_with(selection.clone(), &verified, &check)
+        .err()
+        .unwrap();
+    assert!(error.is::<Incompatible>());
+    let error = host.open(selection, &check).err().unwrap();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(InferenceError::MissingFiles)
+    ));
+    Ok(())
+}
+
 #[test]
 fn progress_counts_a_matching_pin_in_another_snapshot_only_when_complete() -> Result<()> {
     use crate::models::catalog::{Selection, reference};
@@ -74,7 +242,7 @@ fn missing_bytes_follow_verified_files_and_count_each_digest_once() -> Result<()
     let missing = || {
         inventory.missing_assets(
             [first, second].into_iter(),
-            &mut Verified::new(),
+            &mut Verified::default(),
             &|| Ok(()),
         )
     };
@@ -120,10 +288,10 @@ fn preparation_rechecks_a_larger_download_and_stays_cancellable() -> Result<()> 
     let transfer = |grant: &Missing, check: &dyn Fn() -> Result<()>| {
         inventory.files(
             &model.assets(),
-            &Verified::new(),
+            &Verified::default(),
             Duration::MAX,
             check,
-            &|asset| Ok(Some(grant.limit(asset.sha256))),
+            Access::Approved(grant),
         )
     };
     let error = transfer(&approved, &|| Ok(())).unwrap_err();

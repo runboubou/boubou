@@ -549,12 +549,13 @@ impl Settings {
         {
             return Err("reply_language");
         }
-        if update
-            .0
-            .iter()
-            .any(|e| matches!(e, Setting::Tools(_) | Setting::Choice(_)))
+        if let Some(binding) = &models.llm
+            && update
+                .0
+                .iter()
+                .any(|e| matches!(e, Setting::Tools(_) | Setting::Choice(_)))
         {
-            crate::generation::validate_tools(&self.tools, &self.choice)?;
+            crate::generation::validate_tools(binding, &self.tools, &self.choice)?;
         }
         Ok(())
     }

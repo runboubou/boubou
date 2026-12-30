@@ -4,6 +4,7 @@ pub mod hub;
 pub(super) mod inspect;
 mod resolve;
 pub use inspect::Incompatible;
+pub(super) use inspect::gguf::{BATCH_TOKENS, Layout};
 
 use super::catalog::{self, Asset, Model, Pin, Speaker, Unsupported};
 use anyhow::{Context, Result, bail, ensure};
@@ -29,6 +30,25 @@ pub fn supported() -> bool {
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     cfg!(all(target_os = "macos", target_arch = "aarch64"))
+}
+
+/// The pin format alone does not qualify a particular worker placement.
+pub(crate) fn require_isolation(cuda: bool) -> Result<()> {
+    if !supported() {
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            bail!(
+                "External models need Landlock ABI 3 or later and seccomp. Use `boubou list` for built-in models."
+            );
+        }
+        bail!(
+            "External models require Apple silicon or x86-64 Linux. Use `boubou list` for built-in models."
+        );
+    }
+    ensure!(
+        !cuda,
+        "This build selected CUDA. External GGUF models on Linux need the CPU build. Use `boubou list` for built-in models."
+    );
+    Ok(())
 }
 
 pub const MAX_RECORD: usize = 64 * 1024;
@@ -145,6 +165,15 @@ fn identity(pin: &str) -> String {
     format!("bd1.{}", B64.encode(Sha256::digest(pin.as_bytes())))
 }
 
+impl Pin {
+    pub(crate) fn record(&self) -> Record {
+        Record {
+            id: self.id.clone(),
+            pin: self.encoded.clone(),
+        }
+    }
+}
+
 impl Record {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() <= MAX_RECORD, "Model record exceeds 64 KiB");
@@ -164,6 +193,10 @@ impl Record {
     }
 
     pub fn manifest(&self) -> Result<Manifest> {
+        Ok(self.checked()?.0)
+    }
+
+    fn checked(&self) -> Result<(Manifest, Profile)> {
         ensure!(self.pin.len() <= MAX_PIN, "Model record exceeds 64 KiB");
         ensure!(
             identity(&self.pin) == self.id,
@@ -179,16 +212,13 @@ impl Record {
             serde_json::to_vec(&manifest)? == bytes,
             "Noncanonical model pin"
         );
-        manifest.profile()?;
-        Ok(manifest)
+        let profile = manifest.profile()?;
+        Ok((manifest, profile))
     }
 
     pub fn model(&self, backend: Option<&str>, voice: Option<&str>) -> Result<Model> {
-        let model = self.manifest()?.bind(self, backend).map_err(|e| match e {
-            Unsupported::Hardware(reason) => anyhow::anyhow!(reason),
-            Unsupported::Backend => anyhow::anyhow!("Unsupported backend for this model"),
-            _ => anyhow::anyhow!("Unsupported model"),
-        })?;
+        let (manifest, profile) = self.checked()?;
+        let model = manifest.bind(self, profile, backend)?;
         match (model, voice) {
             (model, None) => Ok(model),
             (Model::Speech(s), Some(label)) => s
@@ -205,13 +235,20 @@ impl Record {
 struct Profile {
     operation: &'static str,
     template: &'static str,
+    layout: Option<Layout>,
     roles: &'static [(&'static str, u64)],
 }
 
 const MIB: u64 = 1024 * 1024;
+const GGUF: &[(&str, u64)] = &[("weights", 64 << 30)];
+
 impl Manifest {
     pub fn record(&self) -> Result<Record> {
         self.profile()?;
+        self.encode()
+    }
+
+    fn encode(&self) -> Result<Record> {
         let pin = format!("bb1.{}", B64.encode(serde_json::to_vec(self)?));
         ensure!(pin.len() <= MAX_PIN, "Model record exceeds 64 KiB");
         Ok(Record {
@@ -223,6 +260,7 @@ impl Manifest {
     fn profile(&self) -> Result<Profile> {
         let (operation, template, roles): (_, _, &'static [(&str, u64)]) =
             match (self.reader.as_str(), self.variant.as_str()) {
+                ("gguf", _) => ("generation", "", GGUF),
                 ("qwen35", "0.8b" | "2b") => (
                     "generation",
                     "Qwen3.5-2B-Q4_K_M",
@@ -283,6 +321,28 @@ impl Manifest {
                 ),
                 _ => return Err(Incompatible).context("Unsupported reader or model variant"),
             };
+        self.validate(operation, roles)?;
+        let layout = if self.reader == "gguf" {
+            let file = &self.files[0];
+            let layout = Layout::parse(&self.variant).context(Incompatible)?;
+            ensure!(layout.stage <= file.size, Incompatible);
+            if hub::gguf_quant(&file.path).is_some_and(|kind| kind != layout.quant) {
+                return Err(Incompatible)
+                    .context("The GGUF quantization does not match the selected file");
+            }
+            Some(layout)
+        } else {
+            None
+        };
+        Ok(Profile {
+            operation,
+            template,
+            layout,
+            roles,
+        })
+    }
+
+    fn validate(&self, operation: &str, roles: &[(&str, u64)]) -> Result<()> {
         let phonon = self.reader == "phonon";
         ensure!(
             self.sources.len() == if phonon { 2 } else { 1 }
@@ -389,26 +449,37 @@ impl Manifest {
                 ensure!(stem.is_some_and(|s| !s.contains('/') && matches!(s.split_once('_'), Some(("af" | "am" | "bf" | "bm", name)) if !name.is_empty())), "Expected an English Kokoro speaker");
             }
         }
-        Ok(Profile {
-            operation,
-            template,
-            roles,
-        })
+        Ok(())
     }
 
-    fn bind(&self, record: &Record, backend: Option<&str>) -> Result<Model, Unsupported> {
-        let profile = self.profile().map_err(|_| Unsupported::Model)?;
-        let model = Model::resolve(profile.operation, profile.template, backend)?;
-        let asset = |part: &Part| {
-            let origin = &self.sources[part.source];
-            Asset {
-                path: format!(
-                    "hf.co/{}/resolve/{}/{}",
-                    origin.repo, origin.revision, part.path
-                ),
-                size: part.size,
-                sha256: part.sha256.clone(),
-            }
+    pub(crate) fn asset(&self, part: &Part) -> Asset<String> {
+        let origin = &self.sources[part.source];
+        Asset {
+            path: format!(
+                "hf.co/{}/resolve/{}/{}",
+                origin.repo, origin.revision, part.path
+            ),
+            size: part.size,
+            sha256: part.sha256.clone(),
+        }
+    }
+
+    fn binding(&self, backend: Option<&str>) -> Result<Model> {
+        let profile = self.profile()?;
+        self.bind(&self.encode()?, profile, backend)
+            .map_err(Into::into)
+    }
+
+    fn bind(
+        &self,
+        record: &Record,
+        profile: Profile,
+        backend: Option<&str>,
+    ) -> Result<Model, Unsupported> {
+        let model = if let Some(layout) = &profile.layout {
+            Model::Generation(catalog::gguf(backend, self.files[0].size, Some(layout))?)
+        } else {
+            Model::resolve(profile.operation, profile.template, backend)?
         };
         let (files, voices) = self.files.split_at(profile.roles.len());
         let speakers = voices
@@ -419,7 +490,7 @@ impl Manifest {
                 Speaker {
                     label: label.clone(),
                     worker_voice: name.strip_suffix(".bin").unwrap_or(name).to_owned(),
-                    asset: asset(part),
+                    asset: self.asset(part),
                 }
             })
             .collect();
@@ -427,9 +498,24 @@ impl Manifest {
             id: record.id.clone(),
             encoded: record.pin.clone(),
             variant: self.variant.clone(),
-            files: files.iter().map(asset).collect(),
+            files: files.iter().map(|part| self.asset(part)).collect(),
             speakers,
         }))
+    }
+
+    /// Check the exact file once before selecting its reader.
+    pub(crate) fn identify(mut self, file: &mut std::fs::File, backend: &str) -> Result<Model> {
+        let path = &self.files[0].path;
+        let (layout, qualified) =
+            inspect::gguf::identify(file, quant(path).ok()).context(Incompatible)?;
+        // Keep old IDs and typed calls only for qualified Qwen exports.
+        if let Some(size) = qualified {
+            self.reader = "qwen35".into();
+            self.variant = size.into();
+        } else {
+            self.variant = layout.variant();
+        }
+        self.binding(Some(backend))
     }
 }
 
@@ -483,7 +569,7 @@ fn zipformer_siblings(encoder: &str) -> Option<[(&'static str, String); 3]> {
 }
 
 /// Keep the filename chosen for a quantization in sync with the GGML header check.
-pub(crate) fn whisper_export(path: &str) -> Option<(&'static str, &'static str, u32)> {
+pub(crate) fn whisper_export(path: &str) -> Option<(&'static str, u32)> {
     let stem = path
         .rsplit('/')
         .next()?
@@ -492,25 +578,26 @@ pub(crate) fn whisper_export(path: &str) -> Option<(&'static str, &'static str, 
         .to_ascii_lowercase();
     for variant in ["tiny", "base", "large-v3-turbo"] {
         if let Some(suffix) = stem.strip_prefix(variant) {
-            let (name, kind) = match suffix {
-                "" | "-f16" => ("F16", 1),
-                "-q5_0" => ("Q5_0", 8),
-                "-q5_1" => ("Q5_1", 9),
-                "-q8_0" => ("Q8_0", 7),
+            let kind = match suffix {
+                "" | "-f16" => 1,
+                "-q5_0" => 8,
+                "-q5_1" => 9,
+                "-q8_0" => 7,
                 _ => return None,
             };
-            return Some((variant, name, kind));
+            return Some((variant, kind));
         }
     }
     None
 }
 
+// Legacy qwen35 pins bind one of three suffixes even if a publisher
+// includes its own label. Hub discovery is stricter about default choices.
 pub(crate) fn quant(path: &str) -> Result<u32> {
-    let upper = path.to_ascii_uppercase();
     for (suffix, kind) in [("Q4_K_M.GGUF", 15), ("Q5_K_M.GGUF", 17), ("Q8_0.GGUF", 7)] {
-        if upper
-            .strip_suffix(suffix)
-            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(['/', '-', '.', '_']))
+        if let Some((prefix, tail)) = path.split_at_checked(path.len().saturating_sub(suffix.len()))
+            && tail.eq_ignore_ascii_case(suffix)
+            && (prefix.is_empty() || prefix.ends_with(['/', '-', '.', '_']))
         {
             return Ok(kind);
         }

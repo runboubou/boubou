@@ -2,7 +2,7 @@
 mod download;
 mod integrity;
 pub(crate) mod records;
-use super::catalog::{Asset, Model};
+use super::catalog::{Asset, Generator, Model};
 use crate::{
     InferenceError, Unavailable,
     activity::{Phase, phase},
@@ -39,7 +39,16 @@ fn waiting(limit: Duration, check: &dyn Fn() -> Result<()>) -> impl Fn() -> Resu
 }
 
 // Only verified local handles from this attempt. Never retain them across a prompt or pause.
-type Verified<'a> = HashMap<(&'a str, u64), fs::File>;
+#[derive(Default)]
+pub(crate) struct Verified(HashMap<String, (u64, fs::File)>);
+
+impl Verified {
+    fn insert(&mut self, asset: Asset<&str>, file: fs::File) {
+        self.0.insert(asset.sha256.to_owned(), (asset.size, file));
+    }
+}
+
+type Probe<'a> = &'a dyn Fn(&Model, &fs::File) -> Result<()>;
 
 pub(super) fn root(cache: &Path) -> PathBuf {
     cache.join("qwen")
@@ -301,6 +310,9 @@ impl Inventory {
 
     /// Reuse only sources the caller can import, excluding known damaged copies.
     pub(crate) fn can_reuse(&self, model: &Model, allow_peer: bool) -> bool {
+        if model.preview_only() {
+            return false;
+        }
         let peer = allow_peer.then(|| self.peer().1).flatten();
         model.assets().into_iter().all(|asset| {
             self.candidates(&self.root, asset).next().is_some()
@@ -340,7 +352,7 @@ impl Inventory {
     ) -> Result<Option<Missing>> {
         self.missing_assets(
             models.iter().flat_map(Model::assets),
-            &mut Verified::new(),
+            &mut Verified::default(),
             check,
         )
     }
@@ -348,7 +360,7 @@ impl Inventory {
     fn missing_assets<'a>(
         &self,
         assets: impl Iterator<Item = Asset<&'a str>>,
-        ready: &mut Verified<'a>,
+        ready: &mut Verified,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<Missing>> {
         let root = &self.root;
@@ -389,7 +401,7 @@ impl Inventory {
             // Read the partial before the final path, so a rename in between is not missed.
             let kept = kept();
             if let Some(file) = self.reusable(root, asset, &spec, check)? {
-                ready.insert((asset.sha256, asset.size), file);
+                ready.insert(asset, file);
                 continue;
             }
             let needed = missing.get_or_insert_default();
@@ -413,6 +425,31 @@ impl Inventory {
         Ok(missing)
     }
 
+    // A cached file may have failed its native check. Only publication
+    // establishes that this host has accepted a new text binding.
+    pub(crate) fn check_probe(&self, model: &Model) -> Result<()> {
+        if matches!(model, Model::Generation(b) if b.reader == Generator::Gguf) {
+            records::prepared(&self.root, model.id())?;
+        }
+        Ok(())
+    }
+
+    // A stored record already passed its versioned reader's check. A new
+    // text binding needs a native check after releasing the asset writers
+    // and before taking the record writer.
+    pub(crate) fn probe_new(
+        &self,
+        model: &Model,
+        files: &[(Asset<&str>, fs::File)],
+        probe: Probe<'_>,
+    ) -> Result<()> {
+        if self.check_probe(model).is_err() {
+            let (_, file) = files.first().context("Missing GGUF weights")?;
+            probe(model, file).with_context(|| model.clone())?;
+        }
+        Ok(())
+    }
+
     /// One Desktop attempt. Returning an estimate drops all locks and handles
     /// before the caller waits for approval. Resume starts with a fresh check.
     pub(crate) fn prepare_files(
@@ -420,11 +457,12 @@ impl Inventory {
         models: &[Model],
         approved: &Missing,
         retry: Option<&Recheck>,
+        probe: Probe<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<Missing>> {
         let records = records::Pending::begin(&self.root, models, Duration::MAX, check)?;
         let assets: Vec<_> = models.iter().flat_map(Model::assets).collect();
-        let mut ready = Verified::new();
+        let mut ready = Verified::default();
         if let Some(mut needed) = self.missing_assets(assets.iter().copied(), &mut ready, check)? {
             if let Some(reason) = retry {
                 needed.expand(reason);
@@ -433,14 +471,19 @@ impl Inventory {
                 return Ok(Some(needed));
             }
         }
-        let mut files = self.files(&assets, &ready, Duration::MAX, check, &|asset| {
-            Ok(Some(approved.limit(asset.sha256)))
-        })?;
+        let mut files = self.files(
+            &assets,
+            &ready,
+            Duration::MAX,
+            check,
+            Access::Approved(approved),
+        )?;
         let mut remaining = files.as_mut_slice();
         for model in models {
             let (bound, rest) = remaining.split_at_mut(model.assets().len());
             if let Some(pin) = model.pin() {
                 super::pin::inspect::files(pin, bound, check).with_context(|| model.clone())?;
+                self.probe_new(model, bound, probe)?;
             }
             remaining = rest;
         }
@@ -449,16 +492,80 @@ impl Inventory {
         Ok(None)
     }
 
+    /// The reader cannot be selected until the CLI has the verified file.
+    /// Keep that handle for inspection, just as in Desktop preparation.
+    pub(crate) fn author(
+        &self,
+        asset: Asset<&str>,
+        data: Option<&[u8]>,
+        identify: impl FnOnce(&mut fs::File) -> Result<Model>,
+        probe: Probe<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Model, Verified)> {
+        let wait = Duration::from_secs(300);
+        // On a read-only preseeded cache the installation lock may not exist.
+        // Allow an exact hit only. Never publish, copy or probe without a guard.
+        let keep = download::retain(&self.root, &waiting(wait, check));
+        let access = match keep {
+            Ok(_) => data.map_or(Access::Download, Access::Import),
+            Err(ref error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ReadOnlyFilesystem
+                            | std::io::ErrorKind::PermissionDenied
+                    )
+                }) && !self.root.join("install.lock").try_exists()? =>
+            {
+                Access::Inspect
+            }
+            Err(error) => return Err(error),
+        };
+        let mut files = match self.files(&[asset], &Verified::default(), wait, check, access) {
+            Err(e) if matches!(e.downcast_ref(), Some(InferenceError::MissingFiles)) => {
+                return Err(keep.err().unwrap_or(e));
+            }
+            result => result?,
+        };
+        let model = identify(&mut files[0].1)?;
+        match keep {
+            Ok(_guard) => {
+                let records =
+                    records::Pending::begin(&self.root, std::slice::from_ref(&model), wait, check)?;
+                self.probe_new(&model, &files, probe)?;
+                check()?;
+                records.publish(check)?;
+            }
+            Err(error) => {
+                records::prepared(&self.root, model.id()).map_err(|_| error)?;
+                check()?;
+            }
+        }
+        let (asset, file) = files.remove(0);
+        let mut ready = Verified::default();
+        ready.insert(asset, file);
+        Ok((model, ready))
+    }
+
     pub(crate) fn open<'a>(
         &self,
         model: &'a Model,
-        access: Access,
+        access: Access<'_>,
         lock_wait: Duration,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<(Asset<&'a str>, fs::File)>> {
-        let mut files = self.files(&model.assets(), &Verified::new(), lock_wait, check, &|_| {
-            access.allowance()
-        })?;
+        self.open_with(model, access, lock_wait, &Verified::default(), check)
+    }
+
+    pub(crate) fn open_with<'a>(
+        &self,
+        model: &'a Model,
+        access: Access<'_>,
+        lock_wait: Duration,
+        ready: &Verified,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<(Asset<&'a str>, fs::File)>> {
+        let mut files = self.files(&model.assets(), ready, lock_wait, check, access)?;
         if let Some(pin) = model.pin() {
             super::pin::inspect::files(pin, &mut files, check)?;
         }
@@ -469,14 +576,18 @@ impl Inventory {
         &self,
         model: &Model,
         bundle: bool,
-        access: Access,
+        access: Access<'_>,
         wait: Duration,
+        probe: Probe<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let records =
             records::Pending::begin(&self.root, std::slice::from_ref(model), wait, check)?;
-        self.open(model, access, wait, check)
+        let files = self
+            .open(model, access, wait, check)
             .with_context(|| model.clone())?;
+        self.probe_new(model, &files, probe)?;
+        drop(files);
         // All voices share the inspected base. Open one additional speaker
         // at a time so even a long list needs only one extra file handle.
         if bundle
@@ -489,9 +600,7 @@ impl Inventory {
             {
                 let binding = Model::Speech(speaker);
                 let asset = binding.assets().pop().context("Missing speaker file")?;
-                let mut files = self.files(&[asset], &Verified::new(), wait, check, &|_| {
-                    access.allowance()
-                })?;
+                let mut files = self.files(&[asset], &Verified::default(), wait, check, access)?;
                 let mut data = vec![0; usize::try_from(asset.size)?];
                 files[0].1.read_exact(&mut data)?;
                 super::pin::inspect::speaker(selected.reader, &data)?;
@@ -521,14 +630,13 @@ impl Inventory {
         Ok(None)
     }
 
-    /// `network` gives the most bytes to download for a missing asset, or None when offline.
     fn files<'a>(
         &self,
         assets: &[Asset<&'a str>],
-        ready: &Verified<'_>,
+        ready: &Verified,
         lock_wait: Duration,
         check: &dyn Fn() -> Result<()>,
-        network: &dyn Fn(Asset<&str>) -> Result<Option<u64>>,
+        access: Access<'_>,
     ) -> Result<Vec<(Asset<&'a str>, fs::File)>> {
         let root = &self.root;
         let (from_desktop, peer) = self.peer();
@@ -540,7 +648,11 @@ impl Inventory {
             let destination = location(asset);
             let relative = destination.as_path();
             integrity::safe_destination(root, relative)?;
-            if let Some(file) = ready.get(&(asset.sha256, asset.size)) {
+            if let Some((size, file)) = ready.0.get(asset.sha256) {
+                ensure!(
+                    *size == asset.size,
+                    "Inconsistent lengths for one model digest"
+                );
                 files.push((asset, file.try_clone()?));
                 continue;
             }
@@ -554,8 +666,9 @@ impl Inventory {
             let file = if let Some(file) = open(root)? {
                 file
             } else {
-                let network =
-                    network(asset).with_context(|| format!("Cannot verify {}", spec.name))?;
+                let network = access
+                    .allowance(asset.sha256)
+                    .with_context(|| format!("Cannot verify {}", spec.name))?;
                 // Bound contention only. Downloads and worker reads have their own timeouts.
                 let wait = waiting(lock_wait, check);
                 // Always lock the CLI cache first. Hold Desktop's removal
@@ -576,7 +689,14 @@ impl Inventory {
                     files.push((asset, file));
                     continue;
                 }
-                let cached = shared.map(open).transpose()?.flatten();
+                let mut source = access;
+                let mut peer_file;
+                let cached: Option<&mut dyn Read> = if let Access::Import(bytes) = &mut source {
+                    Some(bytes)
+                } else {
+                    peer_file = shared.map(open).transpose()?.flatten();
+                    peer_file.as_mut().map(|file| file as &mut dyn Read)
+                };
                 // Count the requested files together, including those already here.
                 let done = files.iter().map(|(a, _)| a.size).sum::<u64>();
                 let total = assets.iter().map(|a| a.size).sum();
@@ -610,19 +730,22 @@ impl Inventory {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Access {
+pub(crate) enum Access<'a> {
     /// Inspect the selected cache without writing to it.
     Inspect,
     /// May import a local copy or recover a complete partial.
     Reuse,
     Download,
+    Approved(&'a Missing),
+    Import(&'a [u8]),
 }
 
-impl Access {
-    fn allowance(self) -> Result<Option<u64>> {
+impl Access<'_> {
+    fn allowance(self, digest: &str) -> Result<Option<u64>> {
         match self {
             Self::Inspect => anyhow::bail!(InferenceError::MissingFiles),
-            Self::Reuse => Ok(None),
+            Self::Reuse | Self::Import(_) => Ok(None),
+            Self::Approved(approved) => Ok(Some(approved.limit(digest))),
             Self::Download => Ok(Some(u64::MAX)),
         }
     }

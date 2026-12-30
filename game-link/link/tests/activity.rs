@@ -323,6 +323,41 @@ fn paused_pins_stop_at_files_ready_and_a_direct_load_echoes_only_ids() {
     let (pending, models, _operation) = group.prepare(false).unwrap();
     assert_eq!(pending, host);
     assert_eq!(models.fields()["llm"], llm.id);
+    // A reader probe can hit pressure in either queue, even with all files cached.
+    for (cause, status, local_only) in [
+        (Unavailable::Capacity, "waiting_for_memory", true),
+        (Unavailable::Busy, "busy", false),
+    ] {
+        let game = group.file_game(&host).unwrap();
+        assert!(game.admission_refused(&anyhow::Error::new(cause).context("reader")));
+        poll(&mut group, &activity);
+        assert_eq!(answer(&folder, "S", status), host);
+        assert_eq!(group.waiting_for_memory(), status == "waiting_for_memory");
+        assert!(group.retries().is_empty());
+        assert!(group.prepare(false).is_none() && group.prepare(true).is_none());
+        let binding = group.file_game(&host).unwrap().binding.as_mut().unwrap();
+        assert!(!binding.retried);
+        binding.deferred.as_mut().unwrap().0 -= HEARTBEAT;
+        binding
+            .operation
+            .as_ref()
+            .unwrap()
+            .set_phase(Phase::Waiting);
+        let (retry, _, operation) = group.prepare(local_only).unwrap();
+        assert_eq!(retry, host);
+        if status == "waiting_for_memory" {
+            poll(&mut group, &activity);
+            assert!(group.waiting_for_memory());
+            assert_eq!(answer(&folder, "S", status), host);
+            operation.set_phase(Phase::Verifying);
+            poll(&mut group, &activity);
+            assert!(!group.waiting_for_memory());
+            operation.set_phase(Phase::Waiting);
+            poll(&mut group, &activity);
+            assert!(!group.waiting_for_memory());
+            assert_eq!(answer(&folder, "S", "busy"), host);
+        }
+    }
     group.finish_files(&host, Waiting::FilesReady).unwrap();
     poll(&mut group, &activity);
     assert_eq!(answer(&folder, "S", "files_ready"), host);
@@ -402,6 +437,21 @@ fn a_memory_wait_allows_another_game_to_prepare_and_play() {
     assert!(done.files_ready());
     poll(&mut group, &activity);
     assert_eq!(group.active().unwrap().reserved(), Some(hosts[1].as_str()));
+
+    // Preparing another caller's files does not need the live session.
+    let first = group.file_game(&hosts[0]).unwrap();
+    first.request_files();
+    first.defer(Waiting::Memory);
+    first.binding.as_mut().unwrap().deferred.as_mut().unwrap().0 -= HEARTBEAT;
+    poll(&mut group, &activity);
+    assert!(group.file_game(&hosts[0]).unwrap().waiting == Waiting::Memory);
+    let (pending, _, operation) = group.prepare(false).unwrap();
+    assert_eq!(pending, hosts[0]);
+    poll(&mut group, &activity);
+    assert!(group.waiting_for_memory());
+    assert!(group.file_game(&hosts[0]).unwrap().waiting == Waiting::Memory);
+    operation.set_phase(Phase::Waiting);
+    assert!(!group.waiting_for_memory());
 }
 
 #[test]
@@ -474,6 +524,23 @@ fn late_refusals_share_one_automatic_retry_per_load() {
     assert!(game.reserved().is_some());
     game.admission_refused(&late(Unavailable::Busy));
     assert!(group.failure() == Some(Waiting::Failed));
+}
+
+#[test]
+fn an_incompatible_reader_refuses_the_selection_without_retrying() {
+    let activity = Activity::default();
+    let (mut group, folder) = confirmed(&json!({"paused":false}), &activity);
+    poll(&mut group, &activity);
+    let game = group.active().unwrap();
+    let error = anyhow::Error::new(boubou_runtime::models::pin::Incompatible).context("reader");
+    assert!(game.admission_refused(&error));
+    poll(&mut group, &activity);
+    answer(&folder, "L", "failed");
+    let mail: Value =
+        serde_json::from_slice(&fs::read(folder.0.join("to_game.json")).unwrap()).unwrap();
+    assert_eq!(mail["state"]["code"], "unsupported_model");
+    assert_eq!(mail["state"]["field"], "selection");
+    assert!(group.retries().is_empty() && group.prepare(false).is_none());
 }
 
 #[test]

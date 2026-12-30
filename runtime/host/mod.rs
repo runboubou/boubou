@@ -1,10 +1,14 @@
 //! One inference host for direct calls, Server and Game Link.
 mod prepare;
 use crate::{
-    models::catalog::{Model, Selection},
+    models::{
+        cache::Verified,
+        catalog::{Model, Selection},
+    },
     workers::{Executor, Mode},
 };
 use anyhow::Result;
+pub use prepare::Prepared;
 use std::{
     path::Path,
     sync::{Arc, Mutex, Weak},
@@ -89,9 +93,10 @@ impl Runtime {
     pub(crate) fn session_workers(
         &self,
         choices: &Selection,
+        verified: &Verified,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Arc<Executor>> {
-        let workers = Arc::new(self.executor.session(choices, check)?);
+        let workers = Arc::new(self.executor.session(choices, verified, check)?);
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|s| s.strong_count() != 0);
         sessions.push(Arc::downgrade(&workers));

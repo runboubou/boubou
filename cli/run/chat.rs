@@ -6,7 +6,7 @@ pub(super) fn chat(
     input: Option<OsString>,
     out: &mut Emit<'_>,
     check: &dyn Fn() -> Result<()>,
-    open: impl FnOnce(Selection) -> Result<Session>,
+    open: impl FnOnce(Selection) -> Result<(Selection, Session)>,
 ) -> Result<()> {
     let interactive = input.is_none() && io::stdin().is_terminal();
     let mut reply = if interactive {
@@ -21,7 +21,7 @@ pub(super) fn chat(
         ensure!(reply.fits_user_turn(&selection)?, Usage::new(TOO_LONG));
         reply
     };
-    let session = open(selection.clone())?;
+    let (selection, session) = open(selection)?;
     loop {
         let notice = answer(&session, reply, interactive, out, check).inspect_err(|error| {
             if error.is::<boubou_runtime::Cancelled>() {
@@ -96,15 +96,15 @@ fn answer(
             continue;
         }
         match event.kind {
-            Output::Refused {
-                code: "input_too_long",
-                ..
-            } => {
-                let reason = "Input exceeds the model's context.";
+            Output::Refused { code, field, .. } => {
+                let reason = match code {
+                    "input_too_long" => "Input exceeds the model's context.",
+                    "invalid_value" if field == "llm" => UNREADABLE_INPUT,
+                    _ => bail!("Chat request refused ({code})."),
+                };
                 ensure!(interactive, Usage::new(reason));
                 return Ok(Some(reason));
             }
-            Output::Refused { code, .. } => bail!("Chat request refused ({code})."),
             Output::Delta { text, .. } => {
                 out(text.into_bytes()).context("Incomplete answer")?;
             }
@@ -183,9 +183,11 @@ mod tests {
             ("first", true),
             ("partial", true),
             ("oversized", true),
+            ("unrepresentable", true),
             ("next", true),
             ("partial", false),
             ("oversized", false),
+            ("unrepresentable", false),
         ] {
             let polls = Cell::new(0);
             let check = || {
@@ -197,6 +199,9 @@ mod tests {
                     && let Some((job, work)) = worker.next()
                 {
                     match work {
+                        Work::Count(_) if question == "unrepresentable" => {
+                            job.send(ResultPart::InvalidInput)
+                        }
                         Work::Count(_) => {
                             job.send(ResultPart::Count((question != "oversized").then_some(10)))
                         }
@@ -239,7 +244,7 @@ mod tests {
             if interactive {
                 assert_eq!(
                     result?.is_some(),
-                    matches!(question, "partial" | "oversized")
+                    matches!(question, "partial" | "oversized" | "unrepresentable")
                 );
             } else if question == "partial" {
                 assert!(result.unwrap_err().to_string().contains("Incomplete"));

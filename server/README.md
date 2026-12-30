@@ -61,6 +61,8 @@ curl -q -iNsS http://127.0.0.1:2682/v1/models/prepare \
 
 On `awaiting_approval`, direct the user to the menu bar or tray. Send content only after the stream ends with `{"state":"prepared"}`. If it ends any other way, wait for the user to try again.
 
+A new [GGUF text model](../runtime/models/README.md#gguf-text) may need temporary memory for a reader check. A preparation stream can end with `busy` or `insufficient_capacity` even after HTTP 200.
+
 ### Standalone check
 
 Run `boubou pull MODEL` on the host with the same `BOUBOU_HOME` or `--cache-dir` as the service. Add `--voice NAME` for a voice other than the default. Post the selection to `/v1/models/check` and require `{"status":"ready"}`. This check never downloads files. Start with `boubou serve --offline` to prevent downloads on content requests too. Windows always serves from local files. See the [CLI guide](../cli/README.md) and [pinned models](../runtime/models/README.md).

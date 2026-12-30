@@ -472,10 +472,12 @@ dependencies = [
 name = "boubou-llama"
 version = "0.1.0-beta.22"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "data-encoding",
  "libc",
  "llama-cpp-2",
+ "llama-cpp-sys-2",
  "minijinja",
  "minijinja-contrib",
  "serde",

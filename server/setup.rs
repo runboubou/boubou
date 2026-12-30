@@ -4,7 +4,7 @@
 use crate::http::{Refusal, Request, Stream, WAITING, finish, record};
 use anyhow::{Context, Result};
 use boubou_runtime::{
-    InferenceError,
+    InferenceError, Unavailable,
     activity::{Operation, Phase},
     models::{
         cache::{NoSpace, VerificationFailed},
@@ -211,39 +211,68 @@ impl Request<'_, '_> {
             let result = work.join().ok().context("Preparation stopped")?;
             reported.map(|()| result)
         })?;
-        let last = match result {
-            Ok(()) => json!({"state": "prepared"}),
-            Err(error)
-                if error.is::<boubou_runtime::Cancelled>()
-                    && !self.closing().load(Ordering::SeqCst) =>
-            {
-                json!({"state": "cancelled", "code": "cancelled"})
-            }
-            Err(error) => {
-                let code = if error.is::<boubou_runtime::Cancelled>() {
-                    "shutting_down"
-                } else if error.is::<pin::Incompatible>() {
-                    "unsupported_model"
-                } else if error.is::<NoSpace>()
-                    || error.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<io::Error>()
-                            .is_some_and(|e| e.kind() == ErrorKind::StorageFull)
-                    })
-                {
-                    "insufficient_space"
-                } else if error.is::<VerificationFailed>() {
-                    "verification_failed"
-                } else if error.is::<Model>() {
-                    "runner_unavailable"
-                } else {
-                    "download_failed"
-                };
-                json!({"state": "failed", "code": code})
-            }
-        };
+        let last = terminal(result, self.closing().load(Ordering::SeqCst));
         record(client, &last)?;
         finish(client)?;
         Ok(())
+    }
+}
+
+// Headers are already committed. The final record must distinguish reader
+// admission from file failures, including errors annotated with a model.
+fn terminal(result: Result<()>, closing: bool) -> Value {
+    match result {
+        Ok(()) => json!({"state": "prepared"}),
+        Err(error) if error.is::<boubou_runtime::Cancelled>() && !closing => {
+            json!({"state": "cancelled", "code": "cancelled"})
+        }
+        Err(error) if error.is::<Unavailable>() => {
+            let (_, cause) = crate::error::problem(&error, None);
+            json!({"state": "failed", "code": cause["code"]})
+        }
+        Err(error) => {
+            let code = if error.is::<boubou_runtime::Cancelled>() {
+                "shutting_down"
+            } else if error.is::<pin::Incompatible>() {
+                "unsupported_model"
+            } else if error.is::<NoSpace>()
+                || error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == ErrorKind::StorageFull)
+                })
+            {
+                "insufficient_space"
+            } else if error.is::<VerificationFailed>() {
+                "verification_failed"
+            } else if error.is::<Model>() {
+                "runner_unavailable"
+            } else {
+                "download_failed"
+            };
+            json!({"state": "failed", "code": code})
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparation_stream_preserves_reader_refusals() {
+        let model = Model::Recognition(catalog::recognition("whisper-tiny", None).unwrap());
+        for (cause, code) in [
+            (Unavailable::Busy, "busy"),
+            (Unavailable::Capacity, "insufficient_capacity"),
+            (Unavailable::Limit("limit".into()), "insufficient_capacity"),
+            (Unavailable::Measurement("unknown"), "runner_unavailable"),
+        ] {
+            let result = Err(anyhow::Error::new(cause).context(model.clone()));
+            assert_eq!(
+                terminal(result, false),
+                json!({"state":"failed","code":code})
+            );
+        }
     }
 }

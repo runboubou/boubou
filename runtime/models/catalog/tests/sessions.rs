@@ -39,7 +39,7 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
     };
     let runtime = Runtime::new(&dir, true);
     const LLM: LanguageModel = LanguageModel {
-        weights: tiny(&GENERATORS[0].weights),
+        weights: Some(tiny(&GENERATORS[0].weights.unwrap())),
         peak: 1,
         ..GENERATORS[0]
     };
@@ -117,7 +117,7 @@ fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<
         vad: None,
         turn: None,
     };
-    let session = runtime.session_workers(&models, &|| Ok(()))?;
+    let session = runtime.session_workers(&models, &Default::default(), &|| Ok(()))?;
     let folder = dirs::data_local_dir().unwrap().join("boubou/workers");
     let record = fs::File::open(folder.join("0"))?;
     assert_eq!(runtime.state(&first), (true, true));
@@ -156,7 +156,7 @@ fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<
 
     // Another host can make even a replacement impossible. Checking capacity
     // before retiring the current reader must preserve it across all modes.
-    let session = runtime.session_workers(&models, &|| Ok(()))?;
+    let session = runtime.session_workers(&models, &Default::default(), &|| Ok(()))?;
     let [desktop, online] = [Runtime::desktop(&dir), Runtime::new(&dir, false)];
     for executor in [
         &*session,
@@ -184,7 +184,7 @@ fn a_session_preserves_its_reader_and_file_workers_when_reclaim_cannot_help() ->
     let Some((runtime, models)) = whisper_host()? else {
         return Ok(());
     };
-    let session = runtime.session_workers(&models, &|| Ok(()))?;
+    let session = runtime.session_workers(&models, &Default::default(), &|| Ok(()))?;
     let model = Model::Recognition(Bound::builtin(&STT));
     let file = runtime.executor.lease(&model, &|| Ok(()))?;
     let folder = dirs::data_local_dir().unwrap().join("boubou/workers");

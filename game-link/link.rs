@@ -462,10 +462,16 @@ impl Binding {
     /// A known limit is a setup error. A failed measurement offers a retry.
     fn refuse_capacity(&mut self, error: &Unavailable) {
         if matches!(error, Unavailable::Limit(_)) {
-            self.setup = Err(json!({"code":"insufficient_capacity","field":"selection"}));
+            self.refuse_selection("insufficient_capacity");
         } else {
             self.halted = Some(Waiting::Failed);
+            self.release();
         }
+    }
+
+    fn refuse_selection(&mut self, code: &'static str) {
+        self.setup = Err(json!({"code":code,"field":"selection"}));
+        self.dirty = true;
         self.release();
     }
 

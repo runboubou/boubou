@@ -14,7 +14,7 @@ use crate::{
     AfterVerification, Unavailable,
     activity::Preparing,
     models::{
-        cache::Inventory,
+        cache::{Inventory, Verified},
         catalog::{Model, Selection},
     },
 };
@@ -70,6 +70,7 @@ impl Executor {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         check()?;
+        choices.models().try_for_each(|m| m.require_binding())?;
         choices.check_capacity()?;
         budget::check(
             choices.peak(),
@@ -84,6 +85,7 @@ impl Executor {
     pub(crate) fn session(
         &self,
         choices: &Selection,
+        verified: &Verified,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let peak = choices.required_memory();
@@ -94,7 +96,7 @@ impl Executor {
         let mut commands = choices
             .models()
             .map(|m| {
-                let launch = Launch::verify(&m, check).with_context(|| m.clone())?;
+                let launch = Launch::verify(&m, false, check).with_context(|| m.clone())?;
                 Ok((m, launch))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -103,8 +105,9 @@ impl Executor {
         }
         // An unstaged pin must fail before a built-in download starts.
         commands.sort_by_key(|(model, _)| model.pin().is_none());
+        let needed = choices.peak();
         for (model, launch) in &mut commands {
-            self.attach_files(model, launch, check)
+            self.attach_files(model, launch, needed, verified, check)
                 .with_context(|| model.clone())?;
         }
         check()?;
@@ -166,6 +169,7 @@ impl Executor {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Lease<'_>> {
         check()?;
+        model.require_binding()?;
         let slot = self.pool.speech_slot(model);
         let needed = Peak::new(
             model,
@@ -189,8 +193,8 @@ impl Executor {
                         needed.check_capacity()?;
                     }
                 }
-                let mut launch = Launch::verify(model, check)?;
-                self.attach_files(model, &mut launch, check)?;
+                let mut launch = Launch::verify(model, false, check)?;
+                self.attach_files(model, &mut launch, needed, &Verified::default(), check)?;
                 if matches!(model, Model::Speech(_)) {
                     budget::check(
                         needed,

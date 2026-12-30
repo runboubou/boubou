@@ -5,7 +5,7 @@ use crate::{
     Unavailable,
     models::{
         catalog::{Model, Synth},
-        pin::{quant, whisper_export},
+        pin::whisper_export,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -24,6 +24,8 @@ pub struct Pool {
     // A private session has a fixed allocation. Standalone requests use the current host limit.
     capacity: Option<u64>,
     entries: Mutex<HashMap<Model, Entry>>,
+    // A temporary probe owns a reservation but no model slot.
+    pub(super) retiring_probes: Mutex<Vec<Server>>,
     // A session owns the speech slot even between voice-specific workers.
     pub(super) voice: Option<(Model, File)>,
 }
@@ -89,12 +91,7 @@ fn same_startup(a: &Model, b: &Model) -> bool {
                     == b.pin().map(|p| whisper_export(&p.files[0].path))
         }
         (Model::Generation(a), Model::Generation(b)) => {
-            a.pin().map(|p| quant(&p.files[0].path).ok())
-                == b.pin().map(|p| quant(&p.files[0].path).ok())
-                && a.billions == b.billions
-                && a.context_tokens == b.context_tokens
-                && a.defaults.total == b.defaults.total
-                && a.cuda == b.cuda
+            matches!((a.startup(), b.startup()), (Ok(x), Ok(y)) if x == y)
         }
         (Model::Detector(a), Model::Detector(b)) => a.turn_completion == b.turn_completion,
         (Model::Reference(a), Model::Reference(b)) => a.reader == b.reader,
@@ -198,6 +195,10 @@ impl Pool {
     // Only the thread that took the check can free the slot. Never repeat the
     // stop signal: the original process group number may have been reused.
     fn reap(&self) {
+        self.retiring_probes
+            .lock()
+            .unwrap()
+            .retain_mut(|s| !s.exited());
         let pending: Vec<_> = self
             .entries
             .lock()
@@ -485,6 +486,14 @@ impl Lease<'_> {
         }
     }
 
+    pub(super) fn release_rejected(self) {
+        // After dispatch, renew a warm lease. A decoder also stays warm
+        // after a first template refusal, just like a context refusal.
+        if self.idle_since.is_some() || matches!(self.model, Model::Generation(_)) {
+            self.release();
+        }
+    }
+
     pub(super) fn reusable(&self) -> bool {
         !matches!(self.model, Model::Reference(_))
     }
@@ -603,9 +612,12 @@ mod tests {
         assert!(!pool.loaded(&first));
         pool.acquire(&first, 1, test_support::loaded_reader)?
             .release();
-        let warm = pool.acquire(&alias, 1, || panic!("lost the warm worker"))?;
+        let mut warm = pool.acquire(&alias, 1, || panic!("lost the warm worker"))?;
         assert!(warm.idle_since.is_some());
-        warm.release();
+        let previous = Instant::now() - Duration::from_secs(1);
+        warm.idle_since = Some(previous);
+        warm.release_rejected();
+        pool.expire(previous + KEEP_ALIVE);
         assert!(pool.loaded(&first));
         let changed = pool.acquire(&other, 1, test_support::loaded_reader)?;
         assert!(changed.idle_since.is_none());
@@ -730,6 +742,22 @@ mod tests {
             assert!(same_startup(&q4, &named(&text, "2b", "b.Q4_K_M.gguf")));
             assert!(!same_startup(&q4, &named(&text, "2b", "a-Q8_0.gguf")));
         }
+    }
+
+    #[test]
+    fn matching_text_weights_can_share_an_alias_but_never_tool_decoding() -> Result<()> {
+        let mut m = crate::test_support::gguf();
+        m.variant = "qwen35:262144:2048:24:8:2:256:256:248320:15:1:1:280576".into();
+        let plain = m.record()?.model(None, None)?;
+        m.files[0].path = "alias.gguf".into();
+        assert!(same_startup(&plain, &m.record()?.model(None, None)?));
+        m.reader = "qwen35".into();
+        m.variant = "2b".into();
+        m.files[0].path = "model-Q4_K_M.gguf".into();
+        let typed = m.record()?.model(None, None)?;
+        assert!(!same_startup(&plain, &typed));
+        assert!(!same_startup(&typed, &plain));
+        Ok(())
     }
 
     #[test]

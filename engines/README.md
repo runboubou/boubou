@@ -13,7 +13,7 @@
 | Transcription | [`zipformer2:en`](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/tree/672fbf1b30579d6585301139bb363f42a0ad4a24) | `onnxruntime` | `boubou-onnx` | English, uppercase without punctuation. Live drafts and a final transcript. No language hint or detection. |
 | Transcription | `whisper-tiny`, `whisper-base`, `whisper-large-v3-turbo` | `whisper.cpp` | `boubou-whisper` | Final text with an optional language hint |
 | Transcription | `parakeet-tdt-0.6b-v3` | `onnxruntime` | `boubou-onnx` | Final text with automatic language detection |
-| Generation | `Qwen3.5-4B-Q4_K_M` and other listed checkpoints | `llama.cpp` | `boubou-llama` | Text deltas and completed function calls |
+| Generation | Built-in Qwen3.5 or a [compatible GGUF](../runtime/models/README.md#gguf-text) | `llama.cpp` | `boubou-llama` | Text deltas. Qualified Qwen3.5 bindings also return function calls. |
 | Speech | `pocket-tts:english_2026-10` | `xn` | `boubou-pocket` | English speech in the selected voice, default `alba` |
 | Speech | `phonon:31m-en` | `xn` | `boubou-pocket` | Incremental English speech, default `Zoey` |
 | Speech | `mms-tts:eng` | `onnxruntime` | `boubou-onnx` | English speech, voice `eng` |
@@ -71,6 +71,10 @@ temporary directory. It does not change the system toolkit or install a driver. 
 omit both `--cuda` flags and the Cargo feature. Keep the host and workers from the same build together.
 Run `./workers/tree/boubou.exe pull <model>` for [each requested model](../server/README.md#prepare-models) before using `serve`.
 
+## External models
+
+Before reading a pinned file, [the worker](worker.rs) checks inherited handles and applies [process isolation](isolate.rs). The [macOS](isolate/macos.rs) and [Linux](isolate/linux.rs) policies restrict file access, network use and child processes. [Runtime](../runtime/workers/launch.rs) selects the worker, verifies its build and manages its lifetime. See [reader and device requirements](../runtime/models/README.md#what-can-run).
+
 ## Add a model
 
 Start with [a Hub trial](../cli/README.md#try-a-hugging-face-model). A compatible export or speaker needs no catalog change. Use the [reader contracts](../runtime/models/README.md) to distinguish an unrecognized filename, a different model layout and an unsupported device. A new decoder, frontend or execution path needs its own implementation and comparison with native inference.
@@ -84,7 +88,7 @@ For a curated default or a new reader, follow these steps. Name model-specific f
 2. **Verify and load.** [Preparation](../runtime/models/cache/mod.rs) verifies the assets and opens read-only descriptors.
    For a new worker family, define its executable and readiness message in [launch](../runtime/workers/launch.rs).
    [Workers](worker.rs) check the bytes they consume. Keep format checks with [Whisper](whisper/recognition.rs),
-   [Parakeet](onnx/parakeet.rs), [Qwen3.5](llama/qwen35.rs) or [Pocket](pocket/main.rs). A new tokenizer, decoder or voice format needs a matching implementation.
+   [Parakeet](onnx/parakeet.rs), [GGUF](llama/gguf.rs) or [Pocket](pocket/main.rs). A new tokenizer, decoder or voice format needs a matching implementation.
 3. **Exercise the public path.** Test discovery, missing or corrupt files, incompatible exports, a clean download and offline inference.
    Compare standalone and session selections. Add fixtures beside the [asset checks](../runtime/models/catalog/tests/mod.rs).
 

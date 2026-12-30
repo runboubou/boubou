@@ -37,13 +37,13 @@ impl std::fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
-/// A session admission failure after checking the startup files can repeat expensive work.
+/// Retrying a probe or session after admission failed here can repeat file verification.
 #[derive(Debug)]
 pub struct AfterVerification;
 
 impl std::fmt::Display for AfterVerification {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Session admission failed after file verification")
+        f.write_str("Worker admission failed after file verification")
     }
 }
 

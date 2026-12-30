@@ -12,6 +12,24 @@ pub fn ready(cuda: bool) -> &'static [u8] {
     }
 }
 pub const MAX_PROMPT: usize = 2 << 20;
+// Bump when an older native check can no longer certify a text binding.
+// Both worker launches and the local cache use this version.
+pub const TEXT_VERSION: u32 = 1;
+pub const PROBE_MEMORY: u64 = 1 << 30;
+pub const PROBE_READY: &[u8] = b"gguf/1 ready\n";
+pub const PROBE_INVALID: &[u8] = b"gguf/1 invalid\n";
+pub const PROBE_AMBIGUOUS: &[u8] = b"gguf/1 ambiguous\n";
+
+#[derive(Debug)]
+pub struct AmbiguousReasoning;
+
+impl std::fmt::Display for AmbiguousReasoning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot separate reasoning from the answer. Choose an export with a dedicated end-of-reasoning token.")
+    }
+}
+
+impl std::error::Error for AmbiguousReasoning {}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prompt {

@@ -22,12 +22,13 @@ fn refused(error: anyhow::Error, other: Unsupported) -> Unsupported {
 }
 
 fn pinned(operation: &str, record: Record, backend: Option<&str>) -> Result<Model, Unsupported> {
-    let manifest = record.manifest().map_err(|_| Unsupported::Invalid)?;
-    let profile = manifest.profile().map_err(|_| Unsupported::Model)?;
+    let (manifest, profile) = record
+        .checked()
+        .map_err(|e| refused(e, Unsupported::Invalid))?;
     if profile.operation != operation {
         return Err(Unsupported::Model);
     }
-    manifest.bind(&record, backend)
+    manifest.bind(&record, profile, backend)
 }
 
 impl Model {

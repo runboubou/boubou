@@ -1,13 +1,14 @@
 //! A verified command owns its handles until the worker takes them.
 #[cfg(windows)]
 use super::windows::Guard;
-use super::{Executor, Mode, Server, job::receive_until};
+use super::{Executor, Mode, Peak, Server, budget, job::receive_until};
 use crate::{
-    InferenceError, Unavailable,
+    AfterVerification, InferenceError, Unavailable,
     activity::{Phase, phase},
     models::{
-        cache::Access,
-        catalog::{Bound, Decoder, Model, Reader, Speech, Synth},
+        cache::{Access, Verified},
+        catalog::{Asset, Bound, Decoder, Generator, LanguageModel, Model, Reader, Speech, Synth},
+        pin::Incompatible,
     },
     protocol::{candle, llama, onnx, pocket, whisper},
 };
@@ -24,7 +25,15 @@ use std::{
 #[cfg(unix)]
 use std::{fs, os::fd::AsRawFd, path::Path};
 
+const UNPREPARED: &str = "Prepare this selection before opening it";
+
 impl Model {
+    // A Hub preview has a size estimate, but cannot claim a worker.
+    pub(super) fn require_binding(&self) -> Result<()> {
+        ensure!(!self.preview_only(), UNPREPARED);
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     fn needs_scratch(&self) -> bool {
         match self {
@@ -139,6 +148,74 @@ fn executable(model: &Model) -> Result<PathBuf> {
     Ok(exe)
 }
 
+// Only startup settings participate in reuse. The pool compares file
+// digests and sizes separately. Probes never enter the pool.
+#[derive(PartialEq, Eq)]
+pub(super) struct GenerationStart<'a> {
+    billions: u32,
+    maximum: u32,
+    initial: u32,
+    cuda: bool,
+    reader: GenerationReader<'a>,
+}
+
+#[derive(PartialEq, Eq)]
+enum GenerationReader<'a> {
+    Builtin,
+    Text(&'a str),
+    Qwen35(&'a str, u32),
+}
+
+impl Bound<LanguageModel> {
+    pub(super) fn startup(&self) -> Result<GenerationStart<'_>> {
+        let reader = match (self.reader, self.pin()) {
+            (Generator::Qwen35, None) => GenerationReader::Builtin,
+            (Generator::Qwen35, Some(pin)) => GenerationReader::Qwen35(
+                &pin.variant,
+                crate::models::pin::quant(&pin.files[0].path)?,
+            ),
+            (Generator::Gguf, Some(pin)) => GenerationReader::Text(&pin.variant),
+            (Generator::Gguf, None) => bail!(UNPREPARED),
+        };
+        Ok(GenerationStart {
+            billions: self.billions,
+            maximum: self.context_tokens,
+            initial: self.defaults.total,
+            cuda: self.cuda,
+            reader,
+        })
+    }
+}
+
+impl GenerationStart<'_> {
+    fn apply(self, command: &mut Command, probe: bool) {
+        let Self {
+            billions,
+            maximum,
+            initial,
+            cuda,
+            reader,
+        } = self;
+        command
+            .arg(billions.to_string())
+            .arg(maximum.to_string())
+            .arg(initial.to_string())
+            .arg(cuda.to_string());
+        match reader {
+            GenerationReader::Builtin => {}
+            GenerationReader::Text(variant) => {
+                command
+                    .arg(if probe { "probe" } else { "text" })
+                    .arg(variant)
+                    .arg(llama::TEXT_VERSION.to_string());
+            }
+            GenerationReader::Qwen35(variant, quant) => {
+                command.arg(variant).arg(quant.to_string());
+            }
+        }
+    }
+}
+
 pub(super) struct Launch {
     #[cfg(target_os = "macos")]
     scratch: Option<tempfile::TempDir>,
@@ -150,38 +227,15 @@ pub(super) struct Launch {
 }
 
 impl Launch {
-    pub(super) fn verify(model: &Model, check: &dyn Fn() -> Result<()>) -> Result<Self> {
-        phase(Phase::Verifying);
-        check()?;
-        let exe = executable(model)?;
-        #[cfg(unix)]
-        if exe
-            .parent()
-            .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
-        {
-            verify_signature(
-                exe.ancestors()
-                    .nth(3)
-                    .context("Missing application bundle")?,
-            )?;
-        } else {
-            let receipt = exe.with_file_name("BUILD.json");
-            if receipt.try_exists()? || exe.with_file_name("SHA256SUMS").try_exists()? {
-                let build: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
-                ensure!(
-                    build[format!("{}_sha256", model.worker())]
-                        == crate::digest::sha256(File::open(&exe)?)?,
-                    "The inference worker does not match this build."
-                );
-            }
-        }
+    pub(super) fn verify(
+        model: &Model,
+        probe: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let exe = Executor::check_executable(model, check)?;
         let mut command = Server::command(exe);
         command.env_clear();
         if model.pin().is_some() {
-            ensure!(
-                crate::models::pin::supported() && !model.uses_vram(),
-                "This device lacks an isolated reader for pinned models"
-            );
             command.arg("--bb1");
             #[cfg(unix)]
             command.env(super::unix::FILES, "");
@@ -209,18 +263,7 @@ impl Launch {
                     _ => (),
                 }
             }
-            Model::Generation(b) => {
-                command
-                    .arg(b.billions.to_string())
-                    .arg(b.context_tokens.to_string())
-                    .arg(b.defaults.total.to_string())
-                    .arg(b.cuda.to_string());
-                if let Some(pin) = b.pin() {
-                    command
-                        .arg(&pin.variant)
-                        .arg(crate::models::pin::quant(&pin.files[0].path)?.to_string());
-                }
-            }
+            Model::Generation(b) => b.startup()?.apply(&mut command, probe),
             Model::Detector(b) => {
                 command.arg(if b.turn_completion {
                     "smart-turn"
@@ -254,6 +297,22 @@ impl Launch {
         })
     }
 
+    fn attach(&mut self, asset: Asset<&str>, file: File) -> Result<()> {
+        #[cfg(unix)]
+        let fd = super::unix::inherit(&mut self.command, file.as_raw_fd(), None)?;
+        #[cfg(windows)]
+        let fd = {
+            let handle = file.as_raw_handle() as usize;
+            self.files.push(file);
+            handle
+        };
+        self.command
+            .arg(fd.to_string())
+            .arg(asset.size.to_string())
+            .arg(asset.sha256);
+        Ok(())
+    }
+
     pub(super) fn start(self, record: File) -> Result<Server> {
         let server = Server::native(
             self.command,
@@ -274,7 +333,20 @@ impl Launch {
 
 pub(super) fn ready(server: &Server, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
     phase(Phase::Loading);
-    let expected = model.ready();
+    banner(server, model, false, check)?;
+    #[cfg(windows)]
+    if let Some(guard) = &server.guard {
+        guard.loaded();
+    }
+    Ok(())
+}
+
+fn banner(
+    server: &Server,
+    model: &Model,
+    probe: bool,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     // Readiness includes hashing and loading the selected weights. Allow
     // 128 MiB/s of cold I/O on top of startup, once for the entire banner.
     let bytes = model.assets().iter().map(|a| a.size).sum::<u64>();
@@ -286,14 +358,36 @@ pub(super) fn ready(server: &Server, model: &Model, check: &dyn Fn() -> Result<(
     } else {
         &[]
     };
-    for &byte in prefix.iter().chain(expected) {
+    for &byte in prefix {
         let mut status = [0];
         receive_until(socket, &mut status, deadline, check)?;
         ensure!(status[0] == byte, "Incompatible inference worker");
     }
-    #[cfg(windows)]
-    if let Some(guard) = &server.guard {
-        guard.loaded();
+    let ready = if probe {
+        llama::PROBE_READY
+    } else {
+        model.ready()
+    };
+    let mut reply = Vec::with_capacity(ready.len());
+    while reply != ready {
+        let mut status = [0];
+        receive_until(socket, &mut status, deadline, check)?;
+        reply.push(status[0]);
+        if probe {
+            if reply == llama::PROBE_INVALID {
+                return Err(Incompatible)
+                    .context("The installed reader rejected the GGUF or its chat template");
+            }
+            if reply == llama::PROBE_AMBIGUOUS {
+                return Err(llama::AmbiguousReasoning).context(Incompatible);
+            }
+            if llama::PROBE_INVALID.starts_with(&reply)
+                || llama::PROBE_AMBIGUOUS.starts_with(&reply)
+            {
+                continue;
+            }
+        }
+        ensure!(ready.starts_with(&reply), "Incompatible inference worker");
     }
     Ok(())
 }
@@ -314,11 +408,46 @@ impl Executor {
         executable(&model).is_err() || !self.files.can_reuse(&model, self.mode != Mode::Online)
     }
 
+    pub(crate) fn check_executable(
+        model: &Model,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<PathBuf> {
+        phase(Phase::Verifying);
+        check()?;
+        if model.pin().is_some() {
+            crate::models::pin::require_isolation(model.uses_vram())?;
+        }
+        let exe = executable(model)?;
+        #[cfg(unix)]
+        if exe
+            .parent()
+            .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+        {
+            verify_signature(
+                exe.ancestors()
+                    .nth(3)
+                    .context("Missing application bundle")?,
+            )?;
+        } else {
+            let receipt = exe.with_file_name("BUILD.json");
+            if receipt.try_exists()? || exe.with_file_name("SHA256SUMS").try_exists()? {
+                let build: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
+                ensure!(
+                    build[format!("{}_sha256", model.worker())]
+                        == crate::digest::sha256(File::open(&exe)?)?,
+                    "The inference worker does not match this build."
+                );
+            }
+        }
+        Ok(exe)
+    }
+
     pub(crate) fn check_runner(model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return check();
         }
-        let _launch = Launch::verify(model, check)?;
+        model.require_binding()?;
+        let _launch = Launch::verify(model, false, check)?;
         #[cfg(windows)]
         if let Some(guard) = &_launch.guard {
             guard.loaded();
@@ -326,10 +455,94 @@ impl Executor {
         Ok(())
     }
 
+    pub(crate) fn check_preparation(
+        &self,
+        models: &[Model],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        // Desktop retries under pressure. Check the whole group before
+        // reporting verification or hashing any executable or weights.
+        if self.mode == Mode::Desktop {
+            for model in models {
+                if self.files.check_probe(model).is_err() && self.files.can_reuse(model, true) {
+                    self.pool.reap_finished();
+                    budget::check(
+                        Peak::new(model, llama::PROBE_MEMORY),
+                        budget::Target::default(),
+                        None,
+                        check,
+                    )
+                    .with_context(|| model.clone())?;
+                }
+            }
+        }
+        models
+            .iter()
+            .try_for_each(|model| Self::check_runner(model, check).with_context(|| model.clone()))
+    }
+
+    /// File preparation never evicts an application's idle worker.
+    pub(crate) fn probe(
+        &self,
+        model: &Model,
+        file: &File,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.launch_probe(model, file, None, check)
+    }
+
+    fn launch_probe(
+        &self,
+        model: &Model,
+        mut file: &File,
+        request: Option<Peak>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let idle = request.and_then(|_| self.idle_pool());
+        let owner = idle.as_deref().unwrap_or(&self.pool);
+        owner.reap_finished();
+        // Before reclaiming for a probe, check that the full request could fit.
+        if let (Some(needed), Some(pool)) = (request, idle.as_deref()) {
+            budget::check(
+                needed,
+                budget::Target::default(),
+                Some(budget::Recovery::Preview(pool)),
+                check,
+            )
+            .context(AfterVerification)?;
+        }
+        let mut launch = Launch::verify(model, true, check)?;
+        // Only inspect native dimensions, vocabulary and template. Compiling
+        // Metal shaders here would pay the full startup cost a second time.
+        #[cfg(target_os = "macos")]
+        launch.command.env("GGML_METAL_DEVICES", "0");
+        launch.attach(model.assets()[0], file.try_clone()?)?;
+        let peak = Peak::new(model, llama::PROBE_MEMORY);
+        let record =
+            budget::reserve_all(&mut [(&mut launch.command, peak)], idle.as_deref(), check)
+                .context(AfterVerification)?
+                .pop()
+                .unwrap();
+        check()?;
+        let mut worker = launch.start(record)?;
+        let result = banner(&worker, model, true, check);
+        let stopped = worker.stop();
+        if stopped.is_err() {
+            // Keep the charge until the whole process group has exited.
+            owner.retiring_probes.lock().unwrap().push(worker);
+        }
+        result.and(stopped)?;
+        // On macOS the inspector and the next reader share the file offset.
+        std::io::Seek::rewind(&mut file)?;
+        Ok(())
+    }
+
     pub(super) fn attach_files(
         &self,
         model: &Model,
         launch: &mut Launch,
+        needed: Peak,
+        ready: &Verified,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         // A content request must not wait for another consumer's download.
@@ -339,7 +552,7 @@ impl Executor {
             Mode::Online if model.pin().is_some() => (Access::Inspect, Duration::ZERO),
             Mode::Online => (Access::Download, Duration::from_secs(300)),
         };
-        let files = match self.files.open(model, access, wait, check) {
+        let files = match self.files.open_with(model, access, wait, ready, check) {
             Err(e)
                 if self.mode == Mode::Desktop
                     && matches!(e.downcast_ref(), Some(Unavailable::Busy)) =>
@@ -348,24 +561,17 @@ impl Executor {
             }
             result => result?,
         };
+        // A direct offline caller may own an exact pin without a stored ID.
+        // Check the inherited file without publishing or downloading anything.
+        self.files.probe_new(model, &files, &|m, file| {
+            self.launch_probe(m, file, Some(needed), check)
+        })?;
         for (i, (asset, file)) in files.into_iter().enumerate() {
             // The publisher's speaker index is a host-side pairing check.
             if !model.startup_asset(i) {
                 continue;
             }
-            #[cfg(unix)]
-            let fd = super::unix::inherit(&mut launch.command, file.as_raw_fd(), None)?;
-            #[cfg(windows)]
-            let fd = {
-                let handle = file.as_raw_handle() as usize;
-                launch.files.push(file);
-                handle
-            };
-            launch
-                .command
-                .arg(fd.to_string())
-                .arg(asset.size.to_string())
-                .arg(asset.sha256);
+            launch.attach(asset, file)?;
         }
         #[cfg(target_os = "macos")]
         if model.needs_scratch() {
@@ -421,4 +627,104 @@ pub(crate) fn ready_reader(server: &Server, check: &dyn Fn() -> Result<()>) -> R
         &Model::Speech(crate::models::catalog::POCKET),
         check,
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        Runtime,
+        models::{catalog::POCKET, pin},
+        test_support,
+        workers::{Pool, reserved_reader},
+    };
+
+    #[test]
+    fn only_active_probe_admission_can_reclaim_idle_workers() -> Result<()> {
+        if !pin::supported() || test_support::responding_to_speech()? {
+            return Ok(());
+        }
+        let Some(dir) = test_support::isolated_host()? else {
+            return Ok(());
+        };
+        let host = Runtime::desktop(&dir);
+        let executor = &host.executor;
+        let model = test_support::gguf().record()?.model(None, None)?;
+        let path = executor
+            .files
+            .root
+            .join("blobs")
+            .join(model.assets()[0].sha256);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, b"gguf")?;
+        test_support::write_program(
+            &dir.join("boubou-llama"),
+            "#!/bin/sh\nprintf 'bb1\\ngguf/1 ready\\n' >&4\nread -r line <&4\n",
+        );
+        let idle = Model::Speech(POCKET);
+        let worker = reserved_reader(&idle, 1)?;
+        budget::shrink(worker.reservation(), u64::MAX)?;
+        executor.pool.acquire(&idle, 1, || Ok(worker))?.release();
+        // The invalid fixture would fail inspection if preparation read it.
+        let operation = host
+            .activity
+            .admit(crate::activity::Source::Game, None)
+            .unwrap();
+        let file = File::open(&path)?;
+        let check = || Ok(());
+        let group = [idle.clone(), model.clone()];
+        let retry = host.prepare_for(&group, &operation, &|| {
+            assert_ne!(operation.phase(), Phase::Verifying);
+            Ok(())
+        });
+        for (result, late) in [
+            (host.prepare(&model, &check), false),
+            (retry, false),
+            (executor.probe(&model, &file, &check), true),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error.downcast_ref(), Some(Unavailable::Capacity)),
+                "{error:#}"
+            );
+            assert_eq!(error.is::<AfterVerification>(), late);
+        }
+        let active =
+            |bytes| executor.launch_probe(&model, &file, Some(Peak::new(&model, bytes)), &check);
+        assert!(matches!(
+            active(u64::MAX).unwrap_err().downcast_ref(),
+            Some(Unavailable::Limit(_))
+        ));
+        assert!(executor.pool.loaded(&idle));
+        active(model.peak())?;
+        assert!(!executor.pool.loaded(&idle));
+
+        // A dead idle worker still owns a reservation until the pool reaps it.
+        let mut exited = reserved_reader(&idle, 1)?;
+        budget::shrink(exited.reservation(), u64::MAX)?;
+        exited.stop()?;
+        executor.pool.acquire(&idle, 1, || Ok(exited))?.release();
+        executor.check_preparation(std::slice::from_ref(&model), &check)?;
+        executor.probe(&model, &file, &check)?;
+        Ok(())
+    }
+
+    #[test]
+    fn admission_rechecks_a_delayed_probe_exit() -> Result<()> {
+        if test_support::responding_to_speech()? || test_support::passed_alone() {
+            return Ok(());
+        }
+        let pool = Pool::default();
+        let model = Model::Speech(POCKET);
+        let mut probe = reserved_reader(&model, 1)?;
+        budget::shrink(probe.reservation(), u64::MAX)?;
+        probe.stop()?;
+        pool.retiring_probes.lock().unwrap().push(probe);
+        budget::check(
+            Peak::new(&model, 1),
+            budget::Target::default(),
+            Some(budget::Recovery::Preview(&pool)),
+            &|| Ok(()),
+        )
+    }
 }

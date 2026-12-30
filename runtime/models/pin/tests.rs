@@ -190,13 +190,36 @@ fn speaker_labels_and_files_pair_in_order() -> Result<()> {
 
 #[test]
 fn unsuffixed_whisper_selects_f16_only() {
-    assert_eq!(
-        whisper_export("repo/ggml-base.bin"),
-        Some(("base", "F16", 1))
-    );
-    assert_eq!(
-        whisper_export("ggml-tiny-q8_0.bin"),
-        Some(("tiny", "Q8_0", 7))
-    );
+    assert_eq!(whisper_export("repo/ggml-base.bin"), Some(("base", 1)));
+    assert_eq!(whisper_export("ggml-tiny-q8_0.bin"), Some(("tiny", 7)));
     assert_eq!(whisper_export("ggml-base.en.bin"), None);
+}
+
+#[test]
+fn gguf_preflight_binds_the_selected_recipe_and_padded_context() -> Result<()> {
+    let mut m = crate::test_support::gguf();
+    let model = m.record()?.model(None, None)?;
+    let Model::Generation(llm) = &model else {
+        panic!()
+    };
+    assert!(!llm.supports_tools());
+    assert_eq!(llm.defaults.total, 8192);
+    assert_eq!(model.peak_for(8193), model.peak_for(8448));
+    assert_eq!(
+        model.peak_for(8193) - model.peak(),
+        256 * (32768 + 128 * 4 * 66)
+    );
+    m.variant = m.variant.replace(":131072:", ":1024:");
+    let Model::Generation(small) = m.record()?.model(None, None)? else {
+        panic!()
+    };
+    assert_eq!(small.defaults.total, 1024);
+    assert_eq!(small.defaults.output, Some(512));
+    m.files[0].path = "model-Q5_K_M.gguf".into();
+    assert!(m.record().is_err());
+    m.files[0].path = "model-UD-Q4_K_M.gguf".into();
+    m.reader = "qwen35".into();
+    m.variant = "2b".into();
+    assert!(m.record().is_ok());
+    Ok(())
 }

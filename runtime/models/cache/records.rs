@@ -53,6 +53,38 @@ pub(crate) fn load(root: &Path, id: &str) -> Result<Record> {
     }
 }
 
+// Use a versioned local reference to the exact pin. Older hosts can still
+// read the original record, and forgetting a pin releases all its references.
+fn probe_key(record: &Record) -> Result<Option<String>> {
+    if record.manifest()?.reader != "gguf" {
+        return Ok(None);
+    }
+    let digest = Sha256::new()
+        .chain_update(b"gguf-probe")
+        .chain_update(crate::protocol::llama::TEXT_VERSION.to_le_bytes())
+        .chain_update(&record.id)
+        .finalize();
+    Ok(Some(crate::digest::hex(&digest)))
+}
+
+fn missing_probe(root: &Path, record: &Record) -> Result<Option<String>> {
+    if let Some(key) = probe_key(record)?
+        && target(root, &key)?.as_deref() != Some(&pointer(&key, &record.id))
+    {
+        return Ok(Some(key));
+    }
+    Ok(None)
+}
+
+pub(super) fn prepared(root: &Path, id: &str) -> Result<Record> {
+    let record = load(root, id)?;
+    ensure!(
+        missing_probe(root, &record)?.is_none(),
+        InferenceError::MissingFiles
+    );
+    Ok(record)
+}
+
 /// Include damaged records so their IDs can still be forgotten.
 pub(crate) fn ids(root: &Path) -> Result<Vec<String>> {
     integrity::safe_destination(root, Path::new("records/new"))?;
@@ -105,7 +137,7 @@ pub(super) fn name_key(file: &str) -> Option<&str> {
     file.strip_suffix(".ref").filter(|key| lower_hex(key, 64))
 }
 
-/// `key` is the SHA-256 of a normalized name, in lowercase hex.
+/// `key` is the SHA-256 of a normalized name or a local probe, in lowercase hex.
 fn reference(root: &Path, key: &str) -> Result<PathBuf> {
     let relative = Path::new("records").join(format!("{key}.ref"));
     integrity::safe_destination(root, &relative)?;
@@ -189,10 +221,7 @@ impl<'a> Pending<'a> {
         let mut records: Vec<Record> = Vec::new();
         for pin in models.iter().filter_map(Model::pin) {
             if !records.iter().any(|r| r.id == pin.id) {
-                records.push(Record {
-                    id: pin.id.clone(),
-                    pin: pin.encoded.clone(),
-                });
+                records.push(pin.record());
             }
         }
         Self::new(root, records, wait, check)
@@ -206,7 +235,7 @@ impl<'a> Pending<'a> {
     ) -> Result<Self> {
         let keep = if records
             .iter()
-            .all(|r| load(root, &r.id).is_ok_and(|stored| stored == *r))
+            .all(|r| prepared(root, &r.id).is_ok_and(|stored| stored == *r))
         {
             None
         } else {
@@ -227,7 +256,11 @@ impl<'a> Pending<'a> {
 
     pub(super) fn publish(self, check: &dyn Fn() -> Result<()>) -> Result<()> {
         // Without the guard, a record found at the start can be gone by now.
-        if self.records.iter().all(|r| load(self.root, &r.id).is_ok()) {
+        if self
+            .records
+            .iter()
+            .all(|r| prepared(self.root, &r.id).is_ok())
+        {
             return Ok(());
         }
         let _writer = download::preparation(self.root, "records", &waiting(self.wait, check))?;
@@ -235,11 +268,14 @@ impl<'a> Pending<'a> {
         check()?;
         check_room(self.root, &self.records, check)?;
         for record in self.records {
-            if load(self.root, &record.id).is_ok() {
-                continue;
+            if load(self.root, &record.id).is_err() {
+                let path = location(self.root, &record.id)?;
+                write(&path, &serde_json::to_vec(&record)?, self.wait, check)?;
             }
-            let path = location(self.root, &record.id)?;
-            write(&path, &serde_json::to_vec(&record)?, self.wait, check)?;
+            if let Some(key) = missing_probe(self.root, &record)? {
+                let path = reference(self.root, &key)?;
+                write(&path, &pointer(&key, &record.id), self.wait, check)?;
+            }
         }
         Ok(())
     }
@@ -251,6 +287,11 @@ fn check_room(root: &Path, records: &[Record], check: &dyn Fn() -> Result<()>) -
         // Corrupt entries can be repaired even when the store is full.
         if !location(root, &record.id)?.try_exists()? {
             needed += serde_json::to_vec(record)?.len() as u64;
+        }
+        if let Some(key) = probe_key(record)?
+            && !reference(root, &key)?.try_exists()?
+        {
+            needed += REF_LEN as u64;
         }
     }
     if needed == 0 {
@@ -369,6 +410,44 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect()
+    }
+
+    #[test]
+    fn an_older_probe_keeps_the_pin_but_cannot_establish_readiness() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let record = crate::test_support::gguf().record()?;
+        let model = record.model(None, None)?;
+        let files = super::super::Inventory::new(root);
+        let path = location(&files.root, &record.id)?;
+        fs::create_dir_all(path.parent().unwrap())?;
+        let original = serde_json::to_vec_pretty(&record)?;
+        fs::write(&path, &original)?;
+        assert_eq!(load(&files.root, &record.id)?, record);
+        assert!(files.check_probe(&model).is_err());
+        let check = || Ok(());
+        let key = probe_key(&record)?.unwrap();
+        let space = MAX_TOTAL - original.len() as u64 - REF_LEN as u64;
+        let filler = fs::File::create(files.root.join("records/filler"))?;
+        filler.set_len(space + 1)?;
+        assert!(
+            save(&files.root, &record, &check)
+                .unwrap_err()
+                .is::<download::NoSpace>()
+        );
+        assert!(target(&files.root, &key)?.is_none());
+        filler.set_len(space)?;
+        save(&files.root, &record, &check)?;
+        files.check_probe(&model)?;
+        fs::write(reference(&files.root, &key)?, vec![0; REF_LEN])?;
+        assert!(files.check_probe(&model).is_err());
+        save(&files.root, &record, &check)?;
+        files.check_probe(&model)?;
+        assert_eq!(fs::read(&path)?, original);
+        forget(&files.root, &record.id, &check)?;
+        assert!(target(&files.root, &key)?.is_none());
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]

@@ -363,3 +363,54 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     assert!(runtime.is_desktop());
     Ok(())
 }
+
+#[test]
+#[cfg(unix)]
+fn a_local_group_waits_for_every_reader_before_hashing_its_first_file() -> Result<()> {
+    use crate::{AfterVerification, InferenceError, Unavailable};
+    use std::io::Write;
+
+    if !crate::models::pin::supported() {
+        return Ok(());
+    }
+    let Some(dir) = test_support::isolated_whisper()? else {
+        return Ok(());
+    };
+    test_support::write_program(&dir.join("boubou-llama"), "#!/bin/sh\nexit 1\n");
+    let runtime = Runtime::desktop(&dir);
+    let models = [
+        Model::Recognition(Bound::builtin(&SIX)),
+        test_support::gguf().record()?.model(None, None)?,
+    ];
+    let root = dir.join("qwen");
+    // Only hashing can tell that the first file is corrupt.
+    let first = root.join(SIX.files[0].path);
+    fs::create_dir_all(first.parent().unwrap())?;
+    fs::write(first, b"badbad")?;
+    fs::create_dir_all(root.join("blobs"))?;
+    fs::write(
+        root.join("blobs").join(models[1].assets()[0].sha256),
+        b"gguf",
+    )?;
+    assert!(models.iter().all(|m| runtime.can_reuse(m)));
+
+    let workers = dirs::data_local_dir().unwrap().join("boubou/workers");
+    assert!(workers.starts_with(&dir));
+    fs::create_dir_all(&workers)?;
+    let mut held = fs::File::create_new(workers.join("0"))?;
+    fs2::FileExt::lock_exclusive(&held)?;
+    write!(held, "{:021}", u64::MAX)?;
+    let prepare = || runtime.prepare_models(&models, &|| Ok(())).unwrap_err();
+    let error = prepare();
+    assert!(
+        matches!(error.downcast_ref(), Some(Unavailable::Capacity)),
+        "{error:#}"
+    );
+    assert!(!error.is::<AfterVerification>());
+    drop(held);
+    assert!(matches!(
+        prepare().downcast_ref(),
+        Some(InferenceError::MissingFiles)
+    ));
+    Ok(())
+}

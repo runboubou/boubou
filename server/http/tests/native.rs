@@ -535,6 +535,7 @@ fn detection_and_discovery_name_their_backends() {
         }
         if operation == "generation" {
             let native = &offer["backends"][0];
+            assert_eq!(native["tools"], true);
             assert_eq!(native["default_context_tokens"], 8192);
             assert_eq!(native["context_tokens"], 262144);
             assert_eq!(native["default_max_output_tokens"], 1024);

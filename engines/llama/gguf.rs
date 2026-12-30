@@ -1,14 +1,33 @@
-//! Bounded checks for a Qwen3.5 GGUF outside the catalog. Runtime runs them
+//! Bounded checks for a single GGUF outside the catalog. Runtime runs them
 //! before reporting it ready, the worker before llama.cpp parses the file.
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
 };
 
-// The tokenizer alone takes 11 MB.
+#[path = "gguf/decoder.rs"]
+mod decoder;
+pub use decoder::Layout;
+
+// The engine and the host must agree on the maximum prefill batch when
+// sizing attention, feed-forward and output buffers.
+pub const BATCH_TOKENS: u32 = 128;
+
+// llama_ftype (general.file_type) names, indexed by file ID. Empty slots
+// are retired. This describes a recipe, not the type of every tensor.
+#[rustfmt::skip]
+pub const FILE_TYPES: &[&str] = &[
+    "F32", "F16", "Q4_0", "Q4_1", "", "", "", "Q8_0", "Q5_0", "Q5_1",
+    "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_S", "Q4_K_M", "Q5_K_S", "Q5_K_M", "Q6_K",
+    "IQ2_XXS", "IQ2_XS", "Q2_K_S", "IQ3_XS", "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S",
+    "IQ3_M", "IQ2_S", "IQ2_M", "IQ4_XS", "IQ1_M", "BF16", "", "", "",
+    "TQ1_0", "TQ2_0", "MXFP4_MOE", "NVFP4", "Q1_0", "Q2_0",
+];
+
+// The Qwen3.5 tokenizer alone takes 11 MB.
 const MAX_HEADER: u64 = 16 << 20;
 const MAX_NAME: u64 = 256;
 const ALIGNMENT: u64 = 32;
@@ -41,10 +60,6 @@ const SCALARS: &[(&str, u32, u32)] = &[
     ),
     ("qwen35.rope.freq_base", FLOAT32, 1e7_f32.to_bits()),
     ("qwen35.rope.dimension_count", UINT32, 64),
-    ("qwen35.ssm.conv_kernel", UINT32, 4),
-    ("qwen35.ssm.state_size", UINT32, 128),
-    ("qwen35.ssm.group_count", UINT32, 16),
-    ("qwen35.full_attention_interval", UINT32, 4),
     ("tokenizer.ggml.eos_token_id", UINT32, 248_046),
 ];
 
@@ -75,13 +90,20 @@ const DIGESTS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// A ggml type with the elements and bytes in one block.
-type Type = (u32, u64, u64);
-const F32: Type = (0, 1, 4);
-const Q8_0: Type = (8, 32, 34);
-const Q4_K: Type = (12, 256, 144);
-const Q5_K: Type = (13, 256, 176);
-const Q6_K: Type = (14, 256, 210);
+const F32: u32 = 0;
+const Q8_0: u32 = 8;
+const Q4_K: u32 = 12;
+const Q5_K: u32 = 13;
+const Q6_K: u32 = 14;
+
+type Metadata = BTreeMap<String, Vec<u8>>;
+type Tensors = HashMap<String, Tensor>;
+
+struct Tensor {
+    shape: Vec<u64>,
+    kind: u32,
+    bytes: u64,
+}
 
 /// Accepts Qwen3.5 "0.8b" or "2b" as Q4_K_M, Q5_K_M or Q8_0, "4b" or "9b" as
 /// Q4_K_M only, and rewinds the file. Returns its `general.file_type` (15, 17
@@ -89,23 +111,161 @@ const Q6_K: Type = (14, 256, 210);
 /// they selected.
 pub fn inspect(file: &mut File, variant: &str) -> Result<u32> {
     let sizes = sizes(variant)?;
+    let (values, weights) = read(file)?;
+    qwen(values, weights, sizes)
+}
+
+fn qwen(values: Metadata, weights: Tensors, sizes: Sizes) -> Result<u32> {
+    let file_type = metadata(values, sizes)?;
+    tensors(weights, sizes, file_type)?;
+    Ok(file_type)
+}
+
+pub fn layout(file: &mut File) -> Result<Layout> {
+    identify(file, None).map(|(layout, _)| layout)
+}
+
+/// A Hub candidate can qualify for Qwen tools using the same header as text.
+pub fn identify(
+    file: &mut File,
+    qwen_quant: Option<u32>,
+) -> Result<(Layout, Option<&'static str>)> {
+    let (values, weights) = read(file)?;
+    let layout = decoder::layout(&values, &weights)?;
+    if layout.architecture == "qwen35" && qwen_quant == Some(layout.quant) {
+        for variant in ["0.8b", "2b", "4b", "9b"] {
+            let size = sizes(variant)?;
+            if size.width == layout.width && size.layers == layout.layers {
+                let qualified = qwen(values, weights, size).is_ok();
+                return Ok((layout, qualified.then_some(variant)));
+            }
+        }
+    }
+    Ok((layout, None))
+}
+
+fn read(file: &mut File) -> Result<(Metadata, Tensors)> {
     let size = file.seek(SeekFrom::End(0))?;
     file.rewind()?;
-    let mut header = BufReader::new(&mut *file).take(MAX_HEADER);
+    let result = header(BufReader::new(&mut *file), size);
+    file.rewind()?;
+    result
+}
+
+fn header(reader: impl Read, size: u64) -> Result<(Metadata, Tensors)> {
+    let mut reader = reader.take(MAX_HEADER);
     let mut magic = [0; 4];
-    header.read_exact(&mut magic)?;
+    reader.read_exact(&mut magic)?;
     ensure!(
-        &magic == b"GGUF" && read_u32(&mut header)? == 3,
+        &magic == b"GGUF" && read_u32(&mut reader)? == 3,
         "Unsupported GGUF version"
     );
-    let count = read_u64(&mut header)?;
-    let pairs = read_u64(&mut header)?;
-    let file_type = metadata(&mut header, pairs, sizes)?;
-    let data = tensors(&mut header, count, sizes, file_type)?;
-    let start = (MAX_HEADER - header.limit()).next_multiple_of(ALIGNMENT);
-    ensure!(size == start + data, "Unexpected GGUF length");
-    file.rewind()?;
-    Ok(file_type)
+    let count = read_u64(&mut reader)?;
+    let pairs = read_u64(&mut reader)?;
+    ensure!(pairs <= 4096, "Too many GGUF metadata entries");
+    let mut values = Metadata::new();
+    for _ in 0..pairs {
+        let key = read_name(&mut reader)?;
+        let value = read_value(&mut reader).with_context(|| format!("Invalid {key:?}"))?;
+        ensure!(
+            values.insert(key, value).is_none(),
+            "Duplicate GGUF metadata"
+        );
+    }
+    let alignment = match values.get("general.alignment") {
+        Some(bytes) => u64::from(uint(bytes).context("Invalid GGUF alignment")?),
+        None => ALIGNMENT,
+    };
+    ensure!(alignment.is_power_of_two(), "Invalid GGUF alignment");
+    let (weights, data) = read_tensors(&mut reader, count, alignment)?;
+    let start = (MAX_HEADER - reader.limit()).next_multiple_of(alignment);
+    ensure!(
+        start.checked_add(data) == Some(size),
+        "Unexpected GGUF length"
+    );
+    Ok((values, weights))
+}
+
+// (elements, bytes) per GGML block. The worker test checks these against
+// its linked GGML so the host can size the file without loading native code.
+fn block(kind: u32) -> Result<(u64, u64)> {
+    Ok(match kind {
+        F32 => (1, 4),
+        1 | 30 => (1, 2),   // F16, BF16
+        2 | 20 => (32, 18), // Q4_0, IQ4_NL
+        3 => (32, 20),
+        6 => (32, 22),
+        7 => (32, 24),
+        Q8_0 => (32, 34),
+        10 => (256, 84),
+        11 => (256, 110),
+        Q4_K => (256, 144),
+        Q5_K => (256, 176),
+        Q6_K => (256, 210),
+        16 | 35 => (256, 66),
+        17 => (256, 74),
+        18 => (256, 98),
+        19 => (256, 50),
+        21 => (256, 110),
+        22 => (256, 82),
+        23 => (256, 136),
+        29 => (256, 56),
+        34 => (256, 54),
+        39 => (32, 17),
+        40 => (64, 36),
+        41 => (128, 18),
+        42 => (64, 18),
+        _ => bail!("Unsupported GGUF tensor type {kind}"),
+    })
+}
+
+fn read_tensors(reader: &mut impl Read, count: u64, alignment: u64) -> Result<(Tensors, u64)> {
+    // Bound the decoded index even when tensor names are tiny.
+    ensure!((1..=16384).contains(&count), "Invalid GGUF tensor count");
+    let mut weights = Tensors::new();
+    let mut end = 0u64;
+    for _ in 0..count {
+        let name = read_name(reader)?;
+        let dims = read_u32(reader)?;
+        ensure!(
+            (1..64).contains(&name.len()) && (1..=4).contains(&dims),
+            "Invalid GGUF tensor descriptor"
+        );
+        let mut shape = Vec::new();
+        let mut elements = 1i64;
+        for _ in 0..dims {
+            let n = read_u64(reader)?;
+            ensure!(
+                (1..=i32::MAX as u64).contains(&n),
+                "Invalid shape of {name:?}"
+            );
+            elements = elements
+                .checked_mul(n as i64)
+                .context("Oversized GGUF tensor")?;
+            shape.push(n);
+        }
+        let kind = read_u32(reader)?;
+        let (length, bytes) = block(kind)?;
+        ensure!(
+            shape[0].is_multiple_of(length),
+            "Partial GGUF block in {name:?}"
+        );
+        ensure!(read_u64(reader)? == end, "Invalid offset of {name:?}");
+        let bytes = (elements as u64 / length)
+            .checked_mul(bytes)
+            .context("Oversized GGUF tensor")?;
+        end = bytes
+            .checked_next_multiple_of(alignment)
+            .and_then(|n| end.checked_add(n))
+            .context("Oversized GGUF tensor data")?;
+        ensure!(
+            weights
+                .insert(name, Tensor { shape, kind, bytes })
+                .is_none(),
+            "Duplicate GGUF tensor"
+        );
+    }
+    Ok((weights, end))
 }
 
 /// The dimensions that vary. Those of both attention types follow from the heads.
@@ -136,18 +296,19 @@ fn sizes(variant: &str) -> Result<Sizes> {
     })
 }
 
+fn recurrent(heads: u32) -> [(&'static str, u32, u32); 6] {
+    [
+        ("qwen35.ssm.conv_kernel", UINT32, 4),
+        ("qwen35.ssm.state_size", UINT32, 128),
+        ("qwen35.ssm.group_count", UINT32, 16),
+        ("qwen35.full_attention_interval", UINT32, 4),
+        ("qwen35.ssm.time_step_rank", UINT32, heads * 2),
+        ("qwen35.ssm.inner_size", UINT32, heads * 256),
+    ]
+}
+
 /// Returns the declared quantization.
-fn metadata(reader: &mut impl Read, pairs: u64, sizes: Sizes) -> Result<u32> {
-    ensure!(pairs <= 4096, "Too many GGUF metadata entries");
-    let mut values = std::collections::BTreeMap::new();
-    for _ in 0..pairs {
-        let key = read_name(reader)?;
-        let value = read_value(reader).with_context(|| format!("Invalid {key:?}"))?;
-        ensure!(
-            values.insert(key, value).is_none(),
-            "Duplicate GGUF metadata"
-        );
-    }
+fn metadata(mut values: Metadata, sizes: Sizes) -> Result<u32> {
     let mut take = |key: &str| {
         values
             .remove(key)
@@ -156,16 +317,15 @@ fn metadata(reader: &mut impl Read, pairs: u64, sizes: Sizes) -> Result<u32> {
     for &(key, expected) in STRINGS {
         ensure!(string(&take(key)?) == Some(expected), "Unsupported {key:?}");
     }
+    let state = recurrent(sizes.heads);
     let sizes = [
         ("qwen35.block_count", UINT32, sizes.layers),
         ("qwen35.embedding_length", UINT32, sizes.width),
         ("qwen35.feed_forward_length", UINT32, sizes.hidden),
         ("qwen35.attention.head_count", UINT32, sizes.heads),
         ("qwen35.attention.head_count_kv", UINT32, sizes.heads / 4),
-        ("qwen35.ssm.time_step_rank", UINT32, sizes.heads * 2),
-        ("qwen35.ssm.inner_size", UINT32, sizes.heads * 256),
     ];
-    for &(key, kind, bits) in SCALARS.iter().chain(&sizes) {
+    for &(key, kind, bits) in SCALARS.iter().chain(&sizes).chain(&state) {
         let actual = take(key)?;
         if kind == UINT32
             && let Some(value) = uint(&actual)
@@ -238,49 +398,34 @@ fn provenance(key: &str, value: &[u8]) -> bool {
         && string(value).is_some()
 }
 
-/// Returns the length of the tensor data.
-fn tensors(reader: &mut impl Read, count: u64, sizes: Sizes, file_type: u32) -> Result<u64> {
-    let mut expected = layout(sizes, file_type)?;
-    let mut end = 0;
-    for _ in 0..count {
-        let name = read_name(reader)?;
-        let (shape, types) = expected
+fn tensors(mut weights: Tensors, sizes: Sizes, file_type: u32) -> Result<()> {
+    for (name, (shape, types)) in qwen_layout(sizes, file_type)? {
+        let stored = weights
             .remove(&name)
-            .with_context(|| format!("Unexpected tensor {name:?}"))?;
-        let mut matches = read_u32(reader)? as usize == shape.len();
-        for &size in &shape {
-            matches = matches && read_u64(reader)? == size;
-        }
-        ensure!(matches, "Unsupported shape of {name:?}");
-        let kind = read_u32(reader)?;
-        let (_, elements, bytes) = types
-            .iter()
-            .find(|(id, ..)| *id == kind)
-            .with_context(|| format!("Unsupported quantization of {name:?}"))?;
-        ensure!(read_u64(reader)? == end, "Invalid offset of {name:?}");
-        let size = shape.iter().product::<u64>() / elements * bytes;
-        end += size.next_multiple_of(ALIGNMENT);
+            .with_context(|| format!("Missing tensor {name:?}"))?;
+        ensure!(
+            shape == stored.shape && types.contains(&stored.kind),
+            "Unsupported tensor {name:?}"
+        );
     }
-    if let Some(name) = expected.keys().next() {
-        bail!("Missing tensor {name:?}");
-    }
-    Ok(end)
+    ensure!(weights.is_empty(), "Unexpected Qwen3.5 tensor");
+    Ok(())
 }
 
-type Tensor = (Vec<u64>, &'static [Type]);
+type Expected = (Vec<u64>, &'static [u32]);
 
-fn layout(sizes: Sizes, file_type: u32) -> Result<HashMap<String, Tensor>> {
+fn qwen_layout(sizes: Sizes, file_type: u32) -> Result<HashMap<String, Expected>> {
     // Exporters raise the precision of different sensitive tensors. The others
     // hold most of the weights and must match the declared quantization.
     // Only Q4_K_M exports of the 32-layer sizes have been checked.
     let small = sizes.layers == 24;
-    let (base, sensitive): (&'static [Type], &'static [Type]) = match file_type {
+    let (base, sensitive): (&'static [u32], &'static [u32]) = match file_type {
         7 if small => (&[Q8_0], &[Q8_0]),
         15 => (&[Q4_K], &[Q4_K, Q5_K, Q6_K, Q8_0]),
         17 if small => (&[Q5_K], &[Q5_K, Q6_K, Q8_0]),
         _ => bail!("Unsupported quantization"),
     };
-    let full: &'static [Type] = &[F32];
+    let full: &'static [u32] = &[F32];
     let [width, hidden, heads] = [sizes.width, sizes.hidden, sizes.heads].map(u64::from);
     let (inner, rank) = (heads * 256, heads * 2);
     let vocabulary = vec![width, VOCABULARY.into()];
@@ -399,6 +544,11 @@ fn string(value: &[u8]) -> Option<&str> {
 }
 
 #[cfg(test)]
+pub(super) fn tensor_block(kind: u32) -> Option<(u64, u64)> {
+    block(kind).ok()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -423,26 +573,24 @@ mod tests {
             bytes.extend(kind.to_le_bytes());
             bytes.extend(offset.to_le_bytes());
         }
-        tensors(
-            &mut &bytes[..],
-            entries.len() as u64,
-            sizes(variant)?,
-            file_type,
-        )
+        let (weights, end) = read_tensors(&mut &bytes[..], entries.len() as u64, ALIGNMENT)?;
+        tensors(weights, sizes(variant)?, file_type)?;
+        Ok(end)
     }
 
     #[test]
     fn every_tensor_must_have_its_shape_precision_and_offset() -> Result<()> {
         for (variant, other) in [("0.8b", "2b"), ("2b", "0.8b"), ("4b", "9b"), ("9b", "4b")] {
             for file_type in [7, 17] {
-                let accepted = layout(sizes(variant)?, file_type).is_ok();
+                let accepted = qwen_layout(sizes(variant)?, file_type).is_ok();
                 assert_eq!(accepted, matches!(variant, "0.8b" | "2b"));
             }
             let mut end = 0;
-            let mut entries: Vec<Entry> = layout(sizes(variant)?, 15)?
+            let mut entries: Vec<Entry> = qwen_layout(sizes(variant)?, 15)?
                 .into_iter()
                 .map(|(name, (shape, types))| {
-                    let (kind, elements, bytes) = types[0];
+                    let kind = types[0];
+                    let (elements, bytes) = tensor_block(kind).unwrap();
                     let offset = end;
                     let size = shape.iter().product::<u64>() / elements * bytes;
                     end += size.next_multiple_of(ALIGNMENT);
@@ -459,13 +607,16 @@ mod tests {
                 .iter()
                 .position(|(name, ..)| name == "blk.0.ffn_up.weight")
                 .unwrap();
-            let edits: [fn(&mut Entry); 7] = [
+            let edits: [fn(&mut Entry); 10] = [
                 |entry| entry.0 = "blk.24.ffn_up.weight".into(),
                 |entry| entry.0 = "blk.32.ffn_up.weight".into(),
                 |entry| entry.0 = "blk.1.ffn_up.weight".into(),
                 |entry| entry.1.swap(0, 1),
                 |entry| entry.1.push(1),
-                |entry| entry.2 = Q8_0.0,
+                |entry| entry.1[0] -= 1,
+                |entry| entry.1 = vec![i32::MAX as u64; 3],
+                |entry| entry.2 = u32::MAX,
+                |entry| entry.2 = Q8_0,
                 |entry| entry.3 += ALIGNMENT,
             ];
             for edit in edits {
@@ -526,6 +677,11 @@ mod tests {
                 .find(|(quantization, _)| name.contains(quantization))
                 .unwrap();
             let mut file = File::open(&path)?;
+            let (profile, qualified) = identify(&mut file, Some(file_type))?;
+            assert_eq!(qualified, Some(variant));
+            assert_eq!(layout(&mut file)?, profile);
+            assert_eq!(Layout::parse(&profile.variant())?, profile);
+            assert_eq!(file.stream_position()?, 0);
             for other in variants.into_iter().chain(["27b", "2B", ""]) {
                 assert_eq!(inspect(&mut file, other).is_ok(), other == variant);
             }
@@ -558,6 +714,9 @@ mod tests {
                 + 24;
             renamed[name..name + 4].copy_from_slice(b"Phi3");
             assert!(inspect_altered(&renamed, size).is_err());
+            let (fallback, qualified) = identify(&mut File::open(&altered)?, Some(file_type))?;
+            assert_eq!(fallback, profile);
+            assert_eq!(qualified, None);
             let key = b"general.file_type\x04\0\0\0";
             let at = header.windows(key.len()).position(|w| w == key).unwrap() + key.len();
             for label in [7, 14, 15, 17] {

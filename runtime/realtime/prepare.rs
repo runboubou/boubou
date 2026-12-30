@@ -102,19 +102,29 @@ impl Plan {
     }
 }
 
+impl InvalidSetting {
+    fn new(code: &'static str, field: &'static str) -> Self {
+        Self {
+            code,
+            field,
+            range: None,
+        }
+    }
+}
+
 impl Session {
+    /// Check a record before consuming input or displacing background work.
+    /// The queue can change before submission, so check again when applying it.
+    pub fn validate_record(&self, item: &Item, after: Option<&str>) -> Result<(), InvalidSetting> {
+        self.0.borrow().validate_item(item, after)
+    }
+
     /// Validate settings and capabilities before interrupting a prior reply.
     /// The eventual submission still owns its position and capacity checks.
     /// Return the requested speaker rate, or None for text.
     pub fn validate_response(&self, response: &Response) -> Result<Option<u32>, InvalidSetting> {
         let state = self.0.borrow();
-        if state.stale(response.after.as_deref()) {
-            return Err(InvalidSetting {
-                code: "stale_position",
-                field: "after",
-                range: None,
-            });
-        }
+        state.check_position(response.after.as_deref())?;
         state
             .reply_settings(response, &state.settings)
             .map(|s| s.audio.then_some(s.output_rate))
@@ -122,6 +132,13 @@ impl Session {
 }
 
 impl State {
+    fn check_position(&self, after: Option<&str>) -> Result<(), InvalidSetting> {
+        if self.stale(after) {
+            return Err(InvalidSetting::new("stale_position", "after"));
+        }
+        Ok(())
+    }
+
     fn candidate(
         &self,
         base: &Settings,
@@ -135,11 +152,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|voice| self.jobs.missing_voice(voice))
         {
-            return Err(InvalidSetting {
-                code: "missing_files",
-                field: "audio.output.voice",
-                range: None,
-            });
+            return Err(InvalidSetting::new("missing_files", "audio.output.voice"));
         }
         Ok(settings)
     }
@@ -150,11 +163,17 @@ impl State {
         base: &Settings,
     ) -> Result<Settings, InvalidSetting> {
         if response.say.is_none() && self.models.llm.is_none() {
-            return Err(InvalidSetting {
-                code: "invalid_request",
-                field: "llm",
-                range: None,
-            });
+            return Err(InvalidSetting::new("invalid_request", "llm"));
+        }
+        if let Some(model) = &self.models.llm {
+            for (field, items) in [
+                ("context", response.context.as_slice()),
+                ("input", response.input.as_deref().unwrap_or_default()),
+            ] {
+                if !items.iter().all(|item| item.supported_by(model)) {
+                    return Err(InvalidSetting::new("invalid_value", field));
+                }
+            }
         }
         // Isolated lines keep the output preference, never the
         // dialogue's language instruction. Private generation defaults to text.
@@ -171,11 +190,7 @@ impl State {
             }
             _ => return Ok(settings),
         };
-        Err(InvalidSetting {
-            code: "invalid_value",
-            field,
-            range: None,
-        })
+        Err(InvalidSetting::new("invalid_value", field))
     }
 
     fn invalid(&mut self, request: Option<String>, scope: &str, invalid: InvalidSetting) {
@@ -223,6 +238,27 @@ impl State {
         self.emit(request, Output::Updated(self.describe()));
     }
 
+    fn validate_item(&self, item: &Item, after: Option<&str>) -> Result<(), InvalidSetting> {
+        self.check_position(after)?;
+        let model = self
+            .models
+            .llm
+            .as_ref()
+            .ok_or(InvalidSetting::new("invalid_request", "llm"))?;
+        if item.is_system()
+            || !item.supported_by(model)
+            || self.history.contains(&item.id)
+            || self.speech.as_deref() == Some(item.id.as_str())
+            || self
+                .waiting
+                .iter()
+                .any(|i| matches!(i, Input::Capture(c) if c.item == item.id))
+        {
+            return Err(InvalidSetting::new("invalid_conversation_item", "item"));
+        }
+        Ok(())
+    }
+
     pub(super) fn record(
         &mut self,
         request: Option<String>,
@@ -231,17 +267,8 @@ impl State {
         bytes: usize,
         prior: Option<&Settings>,
     ) {
-        if self.models.llm.is_none() {
-            self.refuse(request, "invalid_request", "llm");
-        } else if item.is_system()
-            || self.history.contains(&item.id)
-            || self.speech.as_deref() == Some(item.id.as_str())
-            || self
-                .waiting
-                .iter()
-                .any(|i| matches!(i, Input::Capture(c) if c.item == item.id))
-        {
-            self.refuse(request, "invalid_conversation_item", "item");
+        if let Err(error) = self.validate_item(&item, after.as_deref()) {
+            self.refuse(request, error.code, error.field);
         } else {
             self.prepare(
                 Plan {
@@ -371,19 +398,23 @@ impl State {
             self.refuse(plan.request, "stale_position", "after");
             return Ok(());
         }
-        let ResultPart::Count(tokens) = part else {
-            let field = if matches!(&plan.change, Change::Update(edit) if edit.changes_budget()) {
-                "session.context_budget.total_tokens"
-            } else {
-                "llm"
-            };
-            self.refuse(plan.request, part.failure(), field);
-            return Ok(());
-        };
-        if stale {
+        // Cancellation can change the history while the worker counts. A
+        // template refusal belongs to that same superseded prompt.
+        if stale && matches!(part, ResultPart::Count(_) | ResultPart::InvalidInput) {
             self.prepare(plan, 0);
             return Ok(());
         }
+        let ResultPart::Count(tokens) = part else {
+            let (code, field) = if matches!(part, ResultPart::InvalidInput) {
+                ("invalid_value", "llm")
+            } else if matches!(&plan.change, Change::Update(edit) if edit.changes_budget()) {
+                (part.failure(), "session.context_budget.total_tokens")
+            } else {
+                (part.failure(), "llm")
+            };
+            self.refuse(plan.request, code, field);
+            return Ok(());
+        };
         let mut fits = tokens.is_some_and(|n| prompt.fits(n));
         if fits && matches!(plan.change, Change::Reply(_)) && plan.settings.budget.output.is_none()
         {

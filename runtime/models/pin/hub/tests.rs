@@ -16,6 +16,15 @@ fn listing(paths: &[&str]) -> Value {
     json!({"id":"org/Export","sha":REV,"private":false,"gated":false,"siblings":files})
 }
 
+fn resolve_with(
+    source: &str,
+    voices: &[String],
+    choose: &mut Choose<'_>,
+    get: &Get<'_>,
+) -> Result<Manifest> {
+    Ok(select(source, voices, choose, get)?.0)
+}
+
 fn no_choice(options: &[Choice]) -> Result<usize> {
     panic!("Unexpected choices: {options:?}")
 }
@@ -109,67 +118,188 @@ fn ambiguous_whisper_choices_pin_one_commit_even_if_main_moves() -> Result<()> {
 }
 
 #[test]
-fn gguf_default_requires_the_same_export_and_a_standard_quantization() -> Result<()> {
-    let mut listing = listing(&[
+fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
+    let listing = listing(&[
         "My Tune/model-Q8_0.gguf",
         "My Tune/model-UD-Q4_K_M.gguf",
         "My Tune/mmproj-Q4_K_M.gguf",
+        "My Tune/mtp-model-Q8_0.gguf",
+        "My Tune/mtp_model-Q8_0.gguf",
+        "My Tune/dflash.model-Q8_0.gguf",
+        "My Tune/dflash-model-Q4_K_M.gguf",
+        "MTP/eagle3-model-Q4_K_M.gguf",
+        "dspark-model-Q8_0.gguf",
+        "My Tune/model.imatrix.gguf",
+        "adapter/merged-Q4_K_M.gguf",
+        "projector/merged-Q4_K_M.gguf",
+        "nested/mmproj/merged-Q4_K_M.gguf",
+        "lora/model-LoRA.gguf",
+        "fine-tune/merged-adapter-Q4_K_M.gguf",
+        "My Tune/model-Q4_K_M-imatrix.gguf",
         "My Tune/model-Q4_K_M-00001-of-00002.gguf",
         "My Tune/model-Q4_K_M.gguf",
-        "My Tune/model-27B.Q4_K_M.gguf",
-        "My Tune 2/model-Q8_0.gguf",
+        "My Tune 2/model-27B.Q4_K_M.gguf",
+        "My Tune 2/model.Q4_K_M.gguf",
+        "Other/model-MTP-tune.Q8_0.gguf",
+        "Other/model-MTP-tune-UD-Q4_K_M.gguf",
     ]);
-    listing["gguf"] = json!({"architecture":"qwen35","total":1881825088});
     let get = |_: &str, _| Ok(serde_json::to_vec(&listing)?);
     let select = |s: &str| resolve_with(s, &[], &mut no_choice, &get);
     let model = select("https://huggingface.co/org/Export/tree/main/My%20Tune")?;
+    assert_eq!((&*model.reader, &*model.variant), ("gguf", ""));
+    assert_eq!(model.files.len(), 1);
     assert_eq!(model.files[0].path, "My Tune/model-Q4_K_M.gguf");
     assert_eq!(model, select("hf.co/org/Export/My Tune/")?);
-    assert_eq!(select("hf.co/org/Export:Q4_K_M")?, model);
-    let unsupported = select("hf.co/org/Export/My Tune/model-UD-Q4_K_M.gguf").unwrap_err();
-    assert!(unsupported.is::<Invalid>());
     let update = choice("hf.co/org/Export/My Tune/", &[]).for_update(&model)?;
     assert_eq!(model, select(&update.source)?);
-    assert!(select("https://huggingface.co/org/Export/blob/main/My%20Tune").is_err());
-    let other = resolve_with(
-        "hf.co/org/Export",
-        &[],
-        &mut |choices| {
-            assert_eq!(choices.len(), 3);
-            assert!(choices.iter().all(|c| {
-                c.source
-                    .starts_with(&format!("hf.co/org/Export@{REV}/My Tune"))
-            }));
-            Ok(0)
-        },
-        &get,
-    )?;
-    assert_eq!(other.files[0].path, "My Tune 2/model-Q8_0.gguf");
-    listing["siblings"][5]["rfilename"] = json!("My Tune/model-0.8B.Q4_K_M.gguf");
-    let get = |_: &str, _| Ok(serde_json::to_vec(&listing)?);
-    let selected = resolve_with(
-        "hf.co/org/Export:Q4_K_M",
-        &[],
-        &mut |choices| {
-            assert_eq!(choices.len(), 2);
-            Ok(0)
-        },
-        &get,
-    )?;
-    assert_eq!(selected.variant, "0.8b");
-    for size in ["4b", "9b"] {
-        let listing = self::listing(&[
-            &format!("Qwen3.5-{size}-Q8_0.gguf"),
-            &format!("Qwen3.5-{size}-Q4_K_M.gguf"),
-        ]);
-        let get = |_: &str, _| Ok(serde_json::to_vec(&listing)?);
+    for dir in ["adapter", "projector", "nested/mmproj"] {
+        let page = format!("https://huggingface.co/org/Export/tree/main/{dir}");
         assert_eq!(
-            resolve_with("hf.co/org/Export", &[], &mut no_choice, &get)?.variant,
-            size
+            select(&page)?.files[0].path,
+            format!("{dir}/merged-Q4_K_M.gguf")
         );
-        assert!(resolve_with("hf.co/org/Export:Q8_0", &[], &mut no_choice, &get).is_err());
+    }
+    assert!(select("hf.co/org/Export/nested/").is_err());
+    assert!(select("https://huggingface.co/org/Export/blob/main/My%20Tune").is_err());
+    for path in [
+        "My Tune/mtp-model-Q8_0.gguf",
+        "adapter/merged-Q4_K_M.gguf",
+        "projector/merged-Q4_K_M.gguf",
+        "nested/mmproj/merged-Q4_K_M.gguf",
+        "lora/model-LoRA.gguf",
+        "fine-tune/merged-adapter-Q4_K_M.gguf",
+        "My Tune/model-Q4_K_M-imatrix.gguf",
+        "My Tune/model-UD-Q4_K_M.gguf",
+    ] {
+        assert_eq!(
+            select(&format!("hf.co/org/Export/{path}"))?.files[0].path,
+            path
+        );
+    }
+    for source in [
+        "hf.co/org/Export:IQ4_XS",
+        "hf.co/org/Export/My Tune/mmproj-Q4_K_M.gguf",
+        "hf.co/org/Export/My Tune/model-Q4_K_M-00001-of-00002.gguf",
+    ] {
+        assert!(select(source).unwrap_err().is::<Invalid>(), "{source}");
+    }
+    for (source, expected) in [
+        // Directories stay distinct, and so do sizes and vendor mixes within one.
+        ("", 7),
+        (":q4_k_m", 3),
+        ("/My Tune 2/", 2),
+        ("/Other/", 2),
+    ] {
+        resolve_with(
+            &format!("hf.co/org/Export{source}"),
+            &[],
+            &mut |choices| {
+                assert_eq!(choices.len(), expected, "{source}: {choices:?}");
+                Ok(0)
+            },
+            &get,
+        )?;
     }
     Ok(())
+}
+
+#[test]
+fn gguf_discovery_distinguishes_training_labels_from_companions() -> Result<()> {
+    for model in [
+        "Model-iMatrix-NVFP4-MTP.gguf",
+        "Model-LoRA-Tune-Q4_K_M.gguf",
+        "Model-LoRA-Q4_K_M.gguf",
+        "Model-LoRA-F16.gguf",
+    ] {
+        let files = listing(&[
+            model,
+            "nested/imatrix-model.gguf",
+            "model.imatrix.gguf",
+            "lora/Model-LoRA.gguf",
+            "Model-LoRA-r16.gguf",
+            "LoRA-adapted.gguf",
+        ]);
+        let get = |_: &str, _| Ok(serde_json::to_vec(&files)?);
+        let selected = resolve_with("hf.co/org/Export", &[], &mut no_choice, &get)?;
+        assert_eq!(selected.files[0].path, model);
+    }
+    Ok(())
+}
+
+#[test]
+fn gguf_default_ignores_vendor_mixes_and_projectors_of_the_same_model() -> Result<()> {
+    let mut paths = vec!["mmproj-F16.gguf".to_owned()];
+    for label in [
+        "BF16",
+        "f16",
+        "fp16",
+        "FP32",
+        "MXFP4_MOE",
+        "NVFP4",
+        "IQ4_NL",
+        "Q2_K_L",
+        "Q3_K_XL",
+        "Q4_0",
+        "Q4_0_4_4",
+        "Q4_K_L",
+        "q4_k_m",
+        "Q4_K_P",
+        "Q4_K_S",
+        "Q6_K",
+        "Q6_K_P",
+        "QAD-Q4_0",
+        "QAD-Q4_K_M",
+        "IQ4_NL_4_4",
+        "MXFP4",
+        "UD-IQ1_M",
+        "UD-Q4_K_XL",
+        "UD-Q8_K_XL",
+    ] {
+        paths.push(format!("Model-v0.3-{label}.gguf"));
+    }
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    let mut listing = listing(&paths);
+    let select = |source: &str, listing: &Value| {
+        resolve_with(source, &[], &mut no_choice, &|_, _| {
+            Ok(serde_json::to_vec(listing)?)
+        })
+    };
+    let model = select("hf.co/org/Export", &listing)?;
+    assert_eq!(model.files[0].path, "Model-v0.3-q4_k_m.gguf");
+    assert_eq!(model, select("hf.co/org/Export:Q4_K_M", &listing)?);
+    let quant = select("hf.co/org/Export:Q4_0", &listing)?;
+    assert_eq!(quant.files[0].path, "Model-v0.3-Q4_0.gguf");
+    // The summary describes one file. It neither qualifies nor rejects an export.
+    listing["gguf"] = json!({"architecture":"unknown","total":1});
+    assert_eq!(model, select("hf.co/org/Export", &listing)?);
+    Ok(())
+}
+
+#[test]
+fn gguf_names_promise_a_file_type_only_for_conventional_labels() {
+    for (path, expected) in [
+        ("a/Model-Q4_K_M.gguf", Some(15)),
+        ("a/Model Q4_K_M.gguf", Some(15)),
+        ("a/Model UD Q4_K_M.gguf", None),
+        ("model_q5_k_m.GGUF", Some(17)),
+        ("Q8_0.gguf", Some(7)),
+        ("Model.i1-IQ2_XXS.gguf", Some(19)),
+        ("Model-BF16.gguf", Some(32)),
+        ("Model.fp32.gguf", Some(0)),
+        ("Model.f16.gguf", Some(1)),
+        ("Model-FP16.gguf", Some(1)),
+        ("Model-TQ1_0.gguf", Some(36)),
+        ("Model-Q2_0.gguf", Some(41)),
+        ("Model-UD-Q4_K_M.gguf", None),
+        ("Model-Q4_K_P.gguf", None),
+        ("Model-Q4_K_L.gguf", None),
+        ("Model-Q4_0_4_4.gguf", None),
+        ("ModelQ4_0.gguf", None),
+        ("Q4_K_M/Model.gguf", None),
+        ("ggml-tiny-q8_0.bin", None),
+    ] {
+        assert_eq!(gguf_quant(path), expected, "{path}");
+    }
 }
 
 #[test]
@@ -504,22 +634,18 @@ fn updates_keep_the_selected_file_when_a_new_default_appears() -> Result<()> {
         )
     };
     let bare = choice("hf.co/org/Export", &[]);
-    let path = "a/Qwen3.5-2B-Q8_0.gguf";
-    let saved = resolve(
-        &bare,
-        &listing(&["a/Qwen3.5-2B-Q5_K_M.gguf", path]),
-        Some(1),
-    )?;
+    let path = "a/model-Q8_0.gguf";
+    let saved = resolve(&bare, &listing(&["a/model-Q5_0.gguf", path]), Some(1))?;
     assert_eq!(saved.files[0].path, path);
     let update = choice("hf.co/ORG/export", &[]).for_update(&saved)?;
     assert_eq!(Source::parse(&update.source)?.repo, "org/Export");
-    let mut moved = listing(&["a/Qwen3.5-2B-Q4_K_M.gguf", path]);
+    let mut moved = listing(&["a/model-Q4_K_M.gguf", path]);
     moved["sha"] = json!("b".repeat(40));
     let updated = resolve(&update, &moved, None)?;
     assert_eq!(updated.files[0].path, path);
     assert_eq!(updated.sources[0].revision, "b".repeat(40));
     // A directory that takes the file's name is not the same selection.
-    let replaced = listing(&["a/Qwen3.5-2B-Q8_0.gguf/Qwen3.5-2B-Q4_K_M.gguf"]);
+    let replaced = listing(&["a/model-Q8_0.gguf/model-Q4_K_M.gguf"]);
     assert!(
         resolve(&update, &replaced, None)
             .unwrap_err()
@@ -531,12 +657,66 @@ fn updates_keep_the_selected_file_when_a_new_default_appears() -> Result<()> {
     assert!(pinned.for_update(&updated).is_err());
     let web = "https://huggingface.co/org/Export";
     choice(&format!("{web}/tree/main/a"), &[]).for_update(&saved)?;
-    for link in ["blob/main/a", "tree/main/a/Qwen3.5-2B-Q8_0.gguf"] {
+    for link in ["blob/main/a", "tree/main/a/model-Q8_0.gguf"] {
         let error = choice(&format!("{web}/{link}"), &[])
             .for_update(&saved)
             .unwrap_err();
         assert!(error.is::<Invalid>(), "{link}: {error}");
     }
 
+    Ok(())
+}
+
+#[test]
+fn git_gguf_waits_for_preflight_and_reuses_the_verified_body() -> Result<()> {
+    let mut metadata = listing(&["tiny.gguf"]);
+    metadata["siblings"][0] = json!({
+        "rfilename":"tiny.gguf", "size":10, "blobId":"6d11709f721a890b00847327a4d4de74c46b6bc8"
+    });
+    let listed = |listing: &Value| {
+        select("hf.co/org/Export", &[], &mut no_choice, &|url, _| {
+            assert!(
+                url.starts_with("api/"),
+                "transferred weights during selection"
+            );
+            Ok(serde_json::to_vec(listing)?)
+        })
+    };
+    let (mut manifest, git) = listed(&metadata)?;
+    metadata["siblings"][0]["size"] = json!((4 << 20) + 1);
+    assert!(listed(&metadata).is_err());
+    let mut lfs = listing(&["tiny.gguf"]);
+    lfs["siblings"][0]["size"] = json!(u64::MAX);
+    lfs["siblings"][0]["lfs"]["size"] = json!(u64::MAX);
+    let (bad, kind) = listed(&lfs)?;
+    assert!(Candidate::new(bad, kind, None).is_err());
+    let temp = tempfile::tempdir()?;
+    assert!(manifest.record().is_err());
+    let id = git.as_deref().unwrap();
+    let origin = &manifest.sources[0];
+    let part = &mut manifest.files[0];
+    assert!(
+        part.read_git(origin, id, &|_, _| Ok(b"Vocabulary".to_vec()))
+            .is_err()
+    );
+    let data = part.read_git(origin, id, &|url, size| {
+        assert_eq!(url, format!("org/Export/raw/{REV}/tiny.gguf"));
+        assert_eq!(size, 10);
+        Ok(b"vocabulary".to_vec())
+    })?;
+    let inventory = cache::Inventory::new(temp.path());
+    let asset = manifest.asset(&manifest.files[0]);
+    let result = inventory.author(
+        asset.borrowed(),
+        Some(&data),
+        |file| {
+            assert_eq!(std::io::read_to_string(file)?, "vocabulary");
+            anyhow::bail!(super::super::Incompatible)
+        },
+        &|_, _| panic!("invalid file reached the worker"),
+        &|| Ok(()),
+    );
+    assert!(result.err().unwrap().is::<super::super::Incompatible>());
+    assert!(records::ids(&inventory.root)?.is_empty());
     Ok(())
 }

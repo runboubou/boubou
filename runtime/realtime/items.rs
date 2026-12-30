@@ -1,6 +1,7 @@
 //! A complete function exchange is one retrievable, removable history item.
 //! The model sees its ordinary assistant call group followed by tool results.
 use super::*;
+use crate::models::catalog::LanguageModel;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize)]
@@ -184,6 +185,11 @@ impl Item {
                 ..
             }
         )
+    }
+
+    /// A text-only model cannot read a function exchange.
+    pub(super) fn supported_by(&self, model: &LanguageModel) -> bool {
+        model.supports_tools() || matches!(self.body, Body::Message { .. })
     }
 
     pub(super) fn text(&self) -> &str {

@@ -10,6 +10,7 @@ Pinned workers run on Apple silicon or x86-64 Linux with Landlock ABI 3 or later
 
 | Reader and variant | Ordered roles and per-file ceilings in MiB | Contract |
 | --- | --- | --- |
+| `gguf`, [file dimensions](#gguf-text) | `weights` 65536 | A standalone text decoder with a usable chat template. No function calls. |
 | `qwen35`, `0.8b` or `2b` | `weights` 2560 | Single Qwen3.5 text GGUF. Standard `Q4_K_M`, `Q5_K_M` or `Q8_0`. |
 | `qwen35`, `4b` or `9b` | `weights` 3400 or 7200 respectively | `Q4_K_M` only. All sizes require matching tensor types and shapes, vocabulary, merges, template, tool syntax and stop tokens. |
 | `whisper`, `tiny`, `base` or `large-v3-turbo` | `weights` 80, 150 or 1600 respectively | Multilingual GGML. F16, Q5_0, Q5_1 or Q8_0 with matching filters, tokens and tensors. |
@@ -28,6 +29,19 @@ Check that the export expects 16 kHz mono samples scaled to `[-1, 1)` and 80 Kal
 Pinned Kokoro uses two to four CPU threads, even when only one core is available. On x86-64 Linux it uses ONNX Runtime's explicit layout optimization level. Pinned Whisper on Linux caps decoding at four available CPUs.
 
 File ceilings bound inspection. Launch also needs the reader's working memory, context, current capacity and isolation. See [profiles](pin.rs), [format checks](pin/inspect.rs) and [admission](../workers/budget.rs). Verification can succeed before a later load or inference fails. A checksum cannot establish training quality, voice identity, language alignment or the correctness of a tool call.
+
+### GGUF text
+
+Use `boubou run hf.co/owner/repo` to try an export. Use `boubou pin` to share the exact selection. The CLI keeps the `qwen35` binding for exports that meet its stricter contract. Other text models can use `gguf` without a family entry.
+
+- The [reader](../../engines/llama/gguf/decoder.rs) requires GGUF v3, an embedded vocabulary and a default chat template. It checks tensor storage separately from the declared quantization. The selected quantization must match the file's recipe. Individual tensors can use other precisions. Some layout and memory checks need the full file, so a download can finish before the reader rejects it.
+- The reader covers causal transformers with a bounded attention cache, including hybrids with verifiable short convolution or state-space layers. It excludes embedding-only, encoder, diffusion and mixture-of-experts models and low-rank K/V attention layouts. The header limit is 16 MiB. The installed llama.cpp must recognize the file, and the [template renderer](../../engines/llama/text.rs) must be able to represent the messages. No remote code runs.
+- An isolated worker checks a new model without allocating its weights. It renders and tokenizes a synthetic turn using temporary memory and no app content. BouBou records the reader version separately from the pin. Readiness checks the files and this local reference without starting a worker. After a reader change, prepare the same pin again. BouBou reuses verified weights and keeps the same ID.
+- The worker recognizes reasoning controls by the sampled token and the active template. Ordinary tokens spelling the same tags stay visible. If the template starts a known reasoning block without a dedicated closing token, preparation fails. A request that selects such a prefix also fails before generation. Unrepresentable history fails the request.
+- Decoding stops at vocabulary end tokens or a repeated single-token assistant header after a complete answer line. Unexpected controls, an unclosed reasoning block or reasoning without a visible answer fail the request, even at the token limit. This reader does not execute tools.
+- The default context is the smaller of 8192 tokens and the trained limit. A chat reserves up to half of that context for the answer, capped at 1024 tokens. One-shot prompts can use the remaining context. Runtime charges weights, loading space, working memory and the padded decoder cache at the selected context.
+
+Runtime encodes the variant as `architecture:context:width:layers:heads:kv_heads:key:value:vocab:quant:stage:tied:recurrent`. The numeric fields are unsigned decimal integers. Layers count each pass over repeated blocks. The last four are the GGUF file type, largest tensor size in bytes, reused embedding size in bytes (zero with a separate output matrix) and recurrent state elements per layer. The reader charges both attention and recurrent state, even when layers alternate. Inspection allows up to 256 MiB of recurrent state. The host recomputes these facts from the verified file. Older builds that lack this reader refuse the pin. Existing records keep their IDs.
 
 ## Format
 

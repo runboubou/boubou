@@ -31,7 +31,7 @@ BouBou downloads and runs speech and language models on your computer. Apps can 
 
 ```sh
 boubou run qwen3.5:2b "What is 2 + 2?"
-boubou run hf.co/unsloth/Qwen3.5-2B-GGUF "Explain gravity"
+boubou run hf.co/unsloth/SmolLM3-3B-GGUF "Explain gravity"
 boubou run whisper-tiny sample.wav
 boubou run kitten-tts:nano-0.8-int8 "Hello"
 boubou run silero-vad:5 speech-16k.wav
