@@ -20,6 +20,13 @@ fn no_choice(options: &[Choice]) -> Result<usize> {
     panic!("Unexpected choices: {options:?}")
 }
 
+fn choice(source: &str, voices: &[&str]) -> Choice {
+    Choice {
+        source: source.into(),
+        voices: voices.iter().map(|v| v.to_string()).collect(),
+    }
+}
+
 #[test]
 fn rejects_unsafe_or_malformed_sources_before_a_request() {
     for input in [
@@ -123,6 +130,8 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
     assert_eq!(model.files.len(), 1);
     assert_eq!(model.files[0].path, "My Tune/model-Q4_K_M.gguf");
     assert_eq!(model, select("hf.co/org/Export/My Tune/")?);
+    let update = choice("hf.co/org/Export/My Tune/", &[]).for_update(&model)?;
+    assert_eq!(model, select(&update.source)?);
     assert!(select("https://huggingface.co/org/Export/blob/main/My%20Tune").is_err());
     // Some exports describe their calibration after the quantization label.
     let calibrated = "My Tune/model-Q4_K_M-imatrix.gguf";
@@ -297,6 +306,14 @@ fn kokoro_binds_english_speakers_from_the_graphs_own_bundle() -> Result<()> {
         &get,
     )?;
     assert_eq!(trial.voices, ["bm_bob"]);
+    let update = choice(source, &[]).for_update(&trial)?;
+    assert_eq!(
+        resolve_with(&update.source, &update.voices, &mut no_choice, &get)?,
+        trial
+    );
+    let named = choice(source, &["Bob=bm_bob"]);
+    let saved = resolve_with(source, &named.voices, &mut no_choice, &get)?;
+    assert_eq!(named.for_update(&saved)?.voices, named.voices);
     metadata["siblings"][7]["rfilename"] = json!("b/voices/af_sol.bin");
     let get = |_: &str, _| Ok(serde_json::to_vec(&metadata)?);
     let voices = ["My Voice=af_sol".to_owned(), "bm_bob".to_owned()];
@@ -318,6 +335,9 @@ fn kokoro_binds_english_speakers_from_the_graphs_own_bundle() -> Result<()> {
         let error = resolve_with(source, &voices, &mut no_choice, &get).unwrap_err();
         assert!(error.is::<Invalid>(), "{voices:?}: {error}");
     }
+    metadata["siblings"][3]["rfilename"] = json!("a/voices/bm_new.bin");
+    let get = |_: &str, _| Ok(serde_json::to_vec(&metadata)?);
+    assert!(resolve_with(&update.source, &update.voices, &mut no_choice, &get).is_err());
     Ok(())
 }
 
@@ -356,6 +376,12 @@ fn phonon_freezes_the_index_and_matches_ids_independently_of_labels() -> Result<
     let last = &selected.files[3..];
     assert_eq!(last[0].role, "index");
     assert_eq!(last[1].path, "voices/b.safetensors");
+    for voice in &voices {
+        let request = choice(source, &[voice]);
+        let update = request.for_update(&selected)?;
+        assert_eq!(update.source, source);
+        assert_eq!(update.key()?, request.key()?);
+    }
     assert!(last.iter().all(|f| f.source == 1));
     let refused = |voices: &[&str], index: &[u8]| {
         let voices: Vec<_> = voices
@@ -408,4 +434,108 @@ fn rejects_gated_repositories_and_inconsistent_large_file_metadata() {
         let error = resolve_with("hf.co/org/Export", &[], &mut no_choice, &get).unwrap_err();
         assert!(!error.is::<Invalid>(), "{error}");
     }
+}
+
+#[test]
+fn request_keys_join_equivalent_links_and_separate_variants() -> Result<()> {
+    // Keep a saved name readable when a reader changes how it represents quantization.
+    assert_eq!(
+        choice("hf.co/org/Export:Q8_0", &[]).key()?,
+        "8487a2bcf2e66ae6fc5eb0389f0ad740c6d4049b051ff282386329f41949dc4d"
+    );
+    let web = "https://huggingface.co/org/Export";
+    for (short, link) in [
+        ("", "https://hf.co/ORG/export/tree/main".into()),
+        (":q4_k_m", "https://hf.co/org/export:Q4_K_M".into()),
+        ("/a b.gguf", format!("{web}/blob/main/a%20b.gguf")),
+        (
+            "/a b.gguf",
+            format!("{web}/resolve/main/a%20b.gguf?download=true"),
+        ),
+        ("/a", format!("{web}/tree/main/a")),
+        (
+            format!("@{REV}/a.gguf").as_str(),
+            format!("{web}/blob/{REV}/a.gguf"),
+        ),
+    ] {
+        let short = choice(&format!("hf.co/org/Export{short}"), &[]);
+        assert_eq!(short.key()?, choice(&link, &[]).key()?, "{link}");
+    }
+    let source = "hf.co/org/Export";
+    assert_eq!(
+        choice(source, &["af_sol"]).key()?,
+        choice(source, &["af_sol=af_sol"]).key()?
+    );
+    let voice = "Ada=hf.co/org/Voices/voices/a.safetensors";
+    let link = "Ada=https://huggingface.co/org/voices/blob/main/voices/a.safetensors";
+    let phonon = "phonon:31m-en";
+    assert_eq!(
+        choice(phonon, &[voice]).key()?,
+        choice(phonon, &[link]).key()?
+    );
+    let distinct = [
+        choice(source, &[]),
+        choice(&format!("{source}@{REV}"), &[]),
+        choice(&format!("{source}:Q4_K_M"), &[]),
+        choice(&format!("{source}/a.gguf"), &[]),
+        choice(&format!("{source}/A.gguf"), &[]),
+        choice(source, &["af_sol"]),
+        choice(source, &["Sol=af_sol"]),
+        choice(phonon, &[voice]),
+        choice(phonon, &[&voice.replace("Ada", "Eve")]),
+        choice(
+            phonon,
+            &[&voice.replace("/voices/", &format!("@{REV}/voices/"))],
+        ),
+    ];
+    let keys = distinct
+        .iter()
+        .map(Choice::key)
+        .collect::<Result<HashSet<_>>>()?;
+    assert_eq!(keys.len(), distinct.len());
+    Ok(())
+}
+
+#[test]
+fn updates_keep_the_selected_file_when_a_new_default_appears() -> Result<()> {
+    let resolve = |request: &Choice, listing: &Value, index: Option<usize>| {
+        resolve_with(
+            &request.source,
+            &request.voices,
+            &mut |options| index.map_or_else(|| no_choice(options), Ok),
+            &|_, _| Ok(serde_json::to_vec(listing)?),
+        )
+    };
+    let bare = choice("hf.co/org/Export", &[]);
+    let path = "a/model-Q8_0.gguf";
+    let saved = resolve(&bare, &listing(&["a/model-Q5_0.gguf", path]), Some(1))?;
+    assert_eq!(saved.files[0].path, path);
+    let update = choice("hf.co/ORG/export", &[]).for_update(&saved)?;
+    assert_eq!(Source::parse(&update.source)?.repo, "org/Export");
+    let mut moved = listing(&["a/model-Q4_K_M.gguf", path]);
+    moved["sha"] = json!("b".repeat(40));
+    let updated = resolve(&update, &moved, None)?;
+    assert_eq!(updated.files[0].path, path);
+    assert_eq!(updated.sources[0].revision, "b".repeat(40));
+    // A directory that takes the file's name is not the same selection.
+    let replaced = listing(&["a/model-Q8_0.gguf/model-Q4_K_M.gguf"]);
+    assert!(
+        resolve(&update, &replaced, None)
+            .unwrap_err()
+            .is::<Invalid>()
+    );
+
+    let pinned = choice(&format!("hf.co/org/Export@{REV}"), &[]);
+    assert!(resolve(&pinned.for_update(&saved)?, &moved, None).is_err());
+    assert!(pinned.for_update(&updated).is_err());
+    let web = "https://huggingface.co/org/Export";
+    choice(&format!("{web}/tree/main/a"), &[]).for_update(&saved)?;
+    for link in ["blob/main/a", "tree/main/a/model-Q8_0.gguf"] {
+        let error = choice(&format!("{web}/{link}"), &[])
+            .for_update(&saved)
+            .unwrap_err();
+        assert!(error.is::<Invalid>(), "{link}: {error}");
+    }
+
+    Ok(())
 }

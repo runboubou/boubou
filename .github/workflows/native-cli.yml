@@ -7,18 +7,14 @@ on:
     branches: [main]
     paths:
       - 'Cargo.lock'
-      - '.github/workflows/qwen-macos.yml'
-  # Verify the packages and worker isolation without loading models.
+      - '.github/workflows/native-cli.yml'
+  # Worker changes have a dedicated isolation check on both hosts.
   pull_request:
     paths:
-      - '.github/workflows/qwen-macos.yml'
+      - '.github/workflows/native-cli.yml'
       - '.github/scripts/release_archives.sh'
       - '.github/scripts/check_release_notes.sh'
       - 'packaging/native-archives.md'
-      - '.github/scripts/check_worker_isolation.sh'
-      - 'engines/isolate.rs'
-      - 'engines/isolate/**'
-      - 'engines/worker.rs'
   workflow_dispatch:
     inputs:
       linux_cold_pocket:
@@ -63,7 +59,7 @@ permissions:
   actions: read # native_evidence reads this run's jobs and artifacts.
 
 concurrency:
-  group: qwen-mac-${{ github.event_name }}-${{ github.ref }}
+  group: native-cli-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -103,11 +99,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      # Runs on main keep their Cargo cache for pull requests. A release uses none.
+      # Only main writes this dependency cache. Tags and manual candidates build cold.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         with:
           shared-key: release
+          save-if: ${{ github.event_name == 'push' }}
       - name: Build and hash the Linux CLI and native workers
         id: inventory
         run: |
@@ -151,9 +148,10 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         with:
           shared-key: release
+          save-if: ${{ github.event_name == 'push' }}
       - name: Choose models for offline conversation checks
         id: models
         env:
@@ -275,12 +273,15 @@ jobs:
           VERSION: ${{ needs.candidate.outputs.version }}
         run: bash .github/scripts/check_release_notes.sh "$PLATFORM" "$VERSION" "$RUNNER_TEMP/native"
 
+  # Each selected API runs in its own job with a fresh model cache.
   whisper_acceptance:
     needs: candidate
     if: github.event_name == 'workflow_dispatch' && inputs.whisper_only == true
     runs-on: macos-15
     timeout-minutes: 60
-    steps:
+    env:
+      API: transcription
+    steps: &standalone_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -288,90 +289,48 @@ jobs:
         with:
           artifact-ids: ${{ needs.candidate.outputs.native-id }}
           path: ${{ runner.temp }}/native
-      - name: Check public Whisper cold and warm transcription
+      - name: Check the cold and warm public ${{ env.API }} API
         shell: bash
         env:
           ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
           VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
-          work=$(mktemp -d "$RUNNER_TEMP/whisper-acceptance.XXXXXX")
+          work=$(mktemp -d "$RUNNER_TEMP/$API-acceptance.XXXXXX")
           trap 'rm -rf "$work"' EXIT
           python3 -B tests/smoke/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
             --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$work/cli"
-          cli="$work/cli/boubou"
-          say -o "$work/speech.aiff" "Hello. Dinner is ready."
-          afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
+          args=(--boubou "$work/cli/boubou" --cache "$work/cache")
+          if [ "$API" != speech ]; then
+            say -o "$work/speech.aiff" "Hello. Dinner is ready."
+            afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
+            args+=(--wav "$work/speech.wav")
+          fi
           sw_vers -productVersion
           uname -m
-          python3 -B tests/smoke/smoke_transcription_api.py \
-            --boubou "$cli" --cache "$work/cache" --wav "$work/speech.wav"
+          test "$(uname -m)" = arm64
+          python3 -B "tests/smoke/smoke_${API}_api.py" "${args[@]}"
+          if [ "$API" != transcription ]; then
+            bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$ARCHIVE_SHA" "$work/cache"
+          fi
 
   speech_acceptance:
     needs: candidate
     if: github.event_name == 'workflow_dispatch' && inputs.speech_only == true
     runs-on: macos-15
     timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.candidate.outputs.native-id }}
-          path: ${{ runner.temp }}/native
-      - name: Check public Pocket cold and warm speech
-        shell: bash
-        env:
-          ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
-          VERSION: ${{ needs.candidate.outputs.version }}
-        run: |
-          set -euo pipefail
-          work=$(mktemp -d "$RUNNER_TEMP/speech-acceptance.XXXXXX")
-          trap 'rm -rf "$work"' EXIT
-          python3 -B tests/smoke/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
-            --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$work/cli"
-          cli="$work/cli/boubou"
-          sw_vers -productVersion
-          test "$(uname -m)" = arm64
-          uname -m
-          python3 -B tests/smoke/smoke_speech_api.py \
-            --boubou "$cli" --cache "$work/cache"
-          bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$ARCHIVE_SHA" "$work/cache"
+    env:
+      API: speech
+    steps: *standalone_steps
 
   speech_transcription_acceptance:
     needs: candidate
     if: github.event_name == 'workflow_dispatch' && inputs.speech_transcription == true
     runs-on: macos-15
     timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.candidate.outputs.native-id }}
-          path: ${{ runner.temp }}/native
-      - name: Check public combined cold and warm speech and transcription
-        shell: bash
-        env:
-          ARCHIVE_SHA: ${{ needs.candidate.outputs.darwin-arm64-sha256 }}
-          VERSION: ${{ needs.candidate.outputs.version }}
-        run: |
-          set -euo pipefail
-          work=$(mktemp -d "$RUNNER_TEMP/speech-transcription-acceptance.XXXXXX")
-          trap 'rm -rf "$work"' EXIT
-          python3 -B tests/smoke/smoke_native_cli.py "$RUNNER_TEMP/native/boubou-$VERSION-darwin-arm64.tar.gz" \
-            --archive-sha256 "$ARCHIVE_SHA" --prepare-for-inference "$work/cli"
-          cli="$work/cli/boubou"
-          say -o "$work/speech.aiff" "Hello. Dinner is ready."
-          afconvert -f WAVE -d LEI16@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
-          sw_vers -productVersion
-          test "$(uname -m)" = arm64
-          uname -m
-          python3 -B tests/smoke/smoke_speech_transcription_api.py \
-            --boubou "$cli" --cache "$work/cache" --wav "$work/speech.wav"
-          bash .github/scripts/check_native_pocket.sh "$RUNNER_TEMP/native" "$ARCHIVE_SHA" "$work/cache"
+    env:
+      API: speech_transcription
+    steps: *standalone_steps
 
   inference:
     needs: candidate
@@ -446,7 +405,7 @@ jobs:
   # A skipped job looks the same whether it was not selected or never reached.
   summary:
     needs: [linux, candidate, whisper_acceptance, speech_acceptance, speech_transcription_acceptance, inference]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -464,7 +423,7 @@ jobs:
               | if $result != "skipped" then $result
                 elif $unselected != null then "not run: " + $unselected
                 elif .candidate.result != "success" then "not run: the archives were not built"
-                else "not run: after a merge the team\u0027s Mac checks native conversations" end;
+                else "not run: prerequisite unavailable" end;
             def standalone($job; $selected):
               ran($job; if $selected == "true" then null else "not selected" end);
             "| Check | Result |", "| --- | --- |",

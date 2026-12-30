@@ -14,10 +14,15 @@ on:
       - 'cli/**'
       - 'packaging/build-macos.py'
       - 'packaging/native-notices.lock'
-      - 'tests/**'
+      - 'tests/smoke/**'
       - 'engines/**'
       - '.github/scripts/*windows*'
       - '.github/workflows/*windows*'
+      - '!server/examples/**'
+      - '!game-link/lua/**'
+      - '!game-link/macos/**'
+      - '!desktop/macos/**'
+      - '!**/README.md'
   # Keeps on main the build cache that pull requests read.
   push:
     branches: [main]
@@ -39,6 +44,8 @@ concurrency:
 env:
   # Builds faster and caches less. A panic still names its file and line.
   CARGO_PROFILE_DEV_DEBUG: 0
+  # Keep the shared Whisper build independent of the runner's CPU.
+  GGML_NATIVE: 'OFF'
 
 jobs:
   team-windows:
@@ -65,7 +72,7 @@ jobs:
       # The hosted desktop build refreshes this cache even when team checks pass.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: windows
+          shared-key: windows-portable
       - name: Clippy
         run: |
           . ./.github/scripts/windows_toolchain.ps1
@@ -90,7 +97,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: windows
+          shared-key: windows-portable
           save-if: ${{ github.event_name == 'push' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python

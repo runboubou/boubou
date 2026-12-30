@@ -5,9 +5,8 @@ name: Packages
 on:
   pull_request:
     paths: &inputs
-      - 'tests/**'
+      - 'tests/smoke/**'
       - 'engines/**'
-      - '!engines/**/*.md'
       - 'packaging/build-macos.py'
       - 'packaging/native-notices.lock'
       - 'desktop/packaging/macos/notices.lock'
@@ -15,7 +14,6 @@ on:
       - 'Cargo.lock'
       - 'runtime/**'
       - 'server/**'
-      - '!server/README.md'
       - '.cargo/config.toml'
       - 'game-link/Cargo.toml'
       - 'desktop/Cargo.toml'
@@ -23,6 +21,8 @@ on:
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
       - '.github/scripts/check_native_pocket.sh'
+      - '!server/examples/**'
+      - '!**/*.md'
   push:
     branches: [main]
     paths: *inputs

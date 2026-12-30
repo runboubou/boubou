@@ -9,7 +9,7 @@ use boubou_runtime::{
     models::{
         MAX_INPUT_CHARS,
         catalog::{Model, Selection, Unsupported},
-        pin::{GgufAction, alias},
+        pin::{GgufAction, Record, alias, hub::Local},
     },
     vad::Detection,
 };
@@ -93,11 +93,24 @@ pub(crate) fn interruptible() -> Result<impl Fn() -> Result<()>> {
 }
 
 impl Run {
-    pub fn execute(self, cache: &Path) -> Result<()> {
+    pub fn execute(mut self, cache: &Path) -> Result<()> {
         let check = interruptible()?;
+        let name = pin::hub_name(cache, &self.model, self.voice.as_deref())?;
+        let saved = match &name {
+            Some(name) => pin::lookup(name, cache, self.offline)?,
+            None => None,
+        };
+        self.offline |= saved.is_some();
         let runtime = Runtime::new(cache, self.offline);
         let mut out = writer(io::stdout(), &check)?;
-        let result = self.infer(&runtime, cache, &mut out, &check);
+        let result = self.infer(
+            &runtime,
+            cache,
+            &mut out,
+            &check,
+            name.as_ref(),
+            saved.as_ref(),
+        );
         check()?;
         if let Err(error) = result {
             if matches!(error.downcast_ref(), Some(Unavailable::Capacity)) {
@@ -108,6 +121,9 @@ impl Run {
                     Err(Usage::new("The model cannot read this input.").into())
                 }
                 Some(InferenceError::MissingFiles) => {
+                    if let Some(record) = saved {
+                        return Err(pin::repair(error, &record.id, cache));
+                    }
                     Err(error).context("Run online to fetch the selected files")
                 }
                 _ => Err(error),
@@ -122,24 +138,21 @@ impl Run {
         cache: &Path,
         out: &mut Emit<'_>,
         check: &dyn Fn() -> Result<()>,
+        name: Option<&Local>,
+        saved: Option<&Record>,
     ) -> Result<()> {
         let source = alias(&self.model);
         let backend = self.backend.as_deref();
-        let mut voice = self.voice.as_deref();
-        let external = source == "phonon:31m-en" && voice.is_some_and(|v| v.contains('='));
+        // A Hub name already selects a speaker, including a user-defined label.
+        let voice = self.voice.as_deref().filter(|_| name.is_none());
         if source == "phonon:31m-en" && voice.is_some_and(pin::is_hub_source) {
             bail!(Usage::new(
                 "Give the speaker a name with --voice NAME=hf.co/owner/repo/voices/ID.safetensors."
             ));
         }
-        let trial = if pin::is_hub_source(source) || external {
-            ensure!(
-                !self.offline,
-                Usage::new("Offline mode requires a built-in model, @file or pinned ID.")
-            );
+        let trial = if let Some(name) = name.filter(|_| saved.is_none()) {
             let prompt = self.input.as_deref() != Some(OsStr::new("-"));
-            let mut manifest =
-                pin::resolve_hub("run", source, self.voice.as_slice(), prompt, check)?;
+            let mut manifest = pin::resolve_hub("run", name.request(), prompt, check)?;
             if manifest.reader == "gguf" {
                 ensure!(self.output.is_none(), SPEECH_ONLY);
                 ensure!(
@@ -157,19 +170,19 @@ impl Run {
                 let Some((selection, session, first)) = ready else {
                     return Ok(());
                 };
+                let id = manifest.record()?.id;
+                pin::remember(name, &id, check)?;
                 chat::chat(&selection, session, first, out, check)?;
-                return stderr(pin::reproduction(&manifest, &manifest.record()?.id, cache));
+                return stderr(pin::reproduction(&manifest, &id, cache));
             }
-            // Hub resolution binds the requested voice as the default. A label
-            // or source expression is not the worker's speaker identifier.
-            voice = None;
             Some(manifest)
         } else {
             None
         };
-        let record = match &trial {
-            Some(manifest) => Some(manifest.record()?),
-            None => pin::local_record(runtime, cache, source, check)?,
+        let record = match (&trial, saved) {
+            (Some(manifest), _) => Some(manifest.record()?),
+            (_, Some(record)) => Some(record.clone()),
+            _ => pin::local_record(runtime, cache, source, check)?,
         };
         let mut model = if let Some(record) = &record {
             record.model(backend, None).map_err(|error| {
@@ -195,16 +208,19 @@ impl Run {
                 .map_err(|_| Usage::new("Unsupported voice for this model and backend."))?;
         }
 
-        // An online Runtime only loads prepared pins. An offline one verifies local files
-        // at launch, including the desktop app's. Validate each operation's input and
-        // destination first, including the first interactive chat turn.
+        // A saved name is checked by the worker launch path. Never re-download on a hit.
         let prepare = || -> Result<()> {
-            if let Some(manifest) = &trial {
+            if let Some(record) = saved {
+                stderr(pin::summary(&record.manifest()?))?;
+            } else if let Some(manifest) = &trial {
                 stderr(pin::summary(manifest))?;
             }
             model.check_capacity()?;
             if record.is_some() && !self.offline {
                 runtime.prepare(&model, check)?;
+                if let Some(name) = name {
+                    pin::remember(name, model.id(), check)?;
+                }
             }
             Ok(())
         };

@@ -42,6 +42,10 @@ pub(crate) struct Verified<'a>(HashMap<(&'a str, u64), fs::File>);
 
 type Probe<'a> = &'a dyn Fn(&Model, &fs::File) -> Result<()>;
 
+pub(super) fn root(cache: &Path) -> PathBuf {
+    cache.join("qwen")
+}
+
 pub fn desktop_root() -> Result<PathBuf> {
     let data = dirs::data_dir()
         .context("Cannot locate Application Support.")?
@@ -162,7 +166,7 @@ struct Stamp {
 impl Inventory {
     pub(crate) fn new(cache: &Path) -> Self {
         Self {
-            root: cache.join("qwen"),
+            root: root(cache),
             published: AtomicU64::new(0),
             rejected: Mutex::default(),
         }
@@ -694,7 +698,7 @@ impl Access {
 
 #[cfg(any(windows, test, feature = "test-support"))]
 fn installed_files(cache: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    let root = cache.join("qwen");
+    let root = root(cache);
     let mut paths = Model::catalogued()
         .flat_map(|model| model.catalog_assets())
         .flat_map(|a| [a.path.to_owned(), format!("{}.part", a.path)])
@@ -712,7 +716,9 @@ fn installed_files(cache: &Path) -> impl Iterator<Item = PathBuf> + '_ {
                 continue;
             };
             let key = file.strip_suffix(".part").unwrap_or(&file);
-            if super::pin::lower_hex(key, 64) || (name == "records" && file == "new.part") {
+            if super::pin::lower_hex(key, 64)
+                || (name == "records" && (file == "new.part" || records::name_key(&file).is_some()))
+            {
                 paths.insert(format!("{name}/{file}"));
             }
         }
@@ -735,7 +741,7 @@ pub fn installed_bytes(cache: &Path) -> u64 {
 /// Never remove user files, credentials, or other applications' snapshots.
 #[cfg(any(windows, test, feature = "test-support"))]
 pub fn remove_models(cache: &Path) -> Result<()> {
-    let root = cache.join("qwen");
+    let root = root(cache);
     if root.exists() {
         integrity::safe_destination(&root, Path::new("install.lock"))?;
         let _lock = download::preparation_lock(&root)?;

@@ -93,7 +93,7 @@ For a curated default or a new reader, follow these steps. Name model-specific f
 
 ## Verify
 
-- Check pinned worker isolation outside an existing sandbox. Use an Apple silicon Mac or an x86-64 Linux host with Landlock ABI 3 and seccomp. [Native CLI acceptance](../.github/workflows/qwen-macos.yml) runs this check on fresh hosts. The shared worker test uses the Whisper binary without any model files.
+- Check pinned worker isolation outside an existing sandbox. Use an Apple silicon Mac or an x86-64 Linux host with Landlock ABI 3 and seccomp. [Worker isolation](../.github/workflows/worker-isolation.yml) checks PR changes on fresh hosts. [Native CLI acceptance](../.github/workflows/native-cli.yml) repeats it when building candidates. The shared worker test uses the Whisper binary without any model files.
 
   ```sh
   bash .github/scripts/check_worker_isolation.sh
@@ -107,4 +107,4 @@ For a curated default or a new reader, follow these steps. Name model-specific f
     --cache /absolute/path/to/cache --wav /absolute/path/to/words.wav
   ```
 
-- The [Windows speech check](../.github/workflows/qwen-windows.yml) runs Pocket, Whisper and Parakeet inference after a merge. Measure GPU and microphone behavior separately on the target hardware.
+- The [Windows speech check](../.github/workflows/windows-native-speech.yml) runs Pocket, Whisper and Parakeet inference after a merge. Measure GPU and microphone behavior separately on the target hardware.

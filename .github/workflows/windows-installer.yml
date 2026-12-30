@@ -45,17 +45,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          workflow=windows-native-speech.yml
           # That workflow runs only for some files. The last commit that changed one of them speaks for this one.
-          mapfile -t paths < <(awk -F"'" '
-            /^  push:/ {on = 1; next} /^  [a-z_]+:/ {on = 0}
-            on && /^      - / {print sub(/^!/, "", $2) ? ":(exclude,glob)" $2 : ":(glob)" $2}' .github/workflows/qwen-windows.yml)
-          test "${#paths[@]}" -gt 0
-          for commit in "$(git log -1 --format=%H -- "${paths[@]}")" "$(git rev-parse HEAD)"; do
-            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/qwen-windows.yml/runs?head_sha=$commit&status=success" \
+          paths=$(awk -F"'" '
+            /^ *(#|$)/ {next}
+            /^[^ ]/ {events = $0 == "on:"; push = list = 0}
+            /^  [^ ]/ {push = events && $0 == "  push:"; list = 0}
+            /^    [^ ]/ {list = push && $0 == "    paths:"; next}
+            list {
+              # Git applies exclusions last, so it cannot represent a later re-inclusion.
+              negative = sub(/^!/, "", $2)
+              if (NF != 3 || $1 != "      - " || $2 == "" || $3 != "" || (exclusions && !negative)) {
+                print "Unsupported Windows speech path:" $0 > "/dev/stderr"; exit 1
+              }
+              exclusions = negative
+              print (negative ? ":(exclude,glob)" : ":(glob)") $2
+            }' ".github/workflows/$workflow")
+          # The workflow lists itself, so a missing entry means that the list was not read.
+          grep -qxF ":(glob).github/workflows/$workflow" <<< "$paths"
+          changed=$(printf 'HEAD\n--\n%s\n' "$paths" | git rev-list -1 --stdin)
+          test -n "$changed"
+          for commit in "$changed" "$(git rev-parse HEAD)"; do
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$commit&status=success" \
               --jq '[.workflow_runs[] | select(.event != "pull_request")][0].html_url // empty')
             [ -z "$passed" ] || { echo "$commit passed: $passed"; exit 0; }
           done
-          echo "No passing run of qwen-windows.yml for this commit. Start one on it, or wait for it." >&2
+          echo "No passing run of $workflow for this commit. Start one on it, or wait for it." >&2
           exit 1
 
   # Bind the host to this run's verified, signed native files.

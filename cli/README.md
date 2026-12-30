@@ -10,7 +10,7 @@ boubou run earshot:1.2 speech-16k.wav --offline
 
 `boubou run MODEL [INPUT] [--backend ID] [--voice NAME] [--offline] [-o PATH]`
 
-Use a CLI build that includes `run` and keep the [matching workers](../engines/README.md#build-the-workers) beside it. Choose a model from `boubou list` or try a compatible Hub export. The model determines the task. Use `--backend` to require a specific backend. An online run downloads and verifies any missing model files. Use `--cache-dir PATH` or set `BOUBOU_HOME` to choose the cache. With `--offline`, missing files cause an error.
+Use a CLI build that includes `run` and keep the [matching workers](../engines/README.md#build-the-workers) beside it. Choose a model from `boubou list` or try a compatible Hub export. The model determines the task. Use `--backend` to require a specific backend. Use `--cache-dir PATH` or set `BOUBOU_HOME` to choose the cache. The first run can download files. Pass `--offline` to require a local copy.
 
 | Task | Input | Standard output |
 | --- | --- | --- |
@@ -35,9 +35,18 @@ boubou run https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny-q8_0
 
 For text chat, try a single-file GGUF with a built-in chat template. The family can be absent from `boubou list`. BouBou checks the selected file with the installed llama.cpp worker. No model settings are required. After pinning, use `boubou doctor @writer.json` to see whether the model also supports function calls.
 
-Use a public repo, file or folder on Hugging Face. Paste its HTTPS page or type `hf.co/owner/repo[@commit][/path]`. For a fixed revision, use the full 40-character commit. Equivalent links to the same export and commit share one record. Offline, use a built-in name, a record or a saved ID.
+Use a public repo, file or folder on Hugging Face. Paste its HTTPS page or type `hf.co/owner/repo[@commit][/path]`. For a fixed revision, use the full 40-character commit.
 
 A single candidate runs directly. For several quantizations of the same GGUF, BouBou prefers a unique standard `Q4_K_M`. An explicit file, quantization, backend or voice must match exactly. When several choices remain, use the terminal menu or copy one of the commands printed to stderr. Scripts never have to answer a prompt. Only the selected files download.
+
+After the first successful setup, repeat the same command offline. Even online, BouBou skips the Hub and shows the saved file and revision on stderr. Equivalent links share a name in this cache. A bare repository, an explicit file or quantization and a different `--voice` each have their own selection.
+
+```sh
+boubou doctor hf.co/unsloth/SmolLM3-3B-GGUF
+boubou pull hf.co/unsloth/SmolLM3-3B-GGUF
+```
+
+`doctor` checks the local copy. `pull` checks for an update to the selected file and speaker. If the update fails, the previous version stays available. Use `pull --offline` to verify it locally or `pull ID` to repair that exact version online. Older caches without saved names need one online setup by name. Existing IDs and JSON still work offline with the files present.
 
 The [reader and device requirements](../runtime/models/README.md) cover Apple silicon and x86-64 Linux with worker isolation. A matching filename alone cannot guarantee compatibility. A trial prints its selection and a command to reproduce it even if the repository changes.
 
@@ -52,9 +61,9 @@ boubou run @stt.json sample.wav --offline
 boubou pin hf.co/strangelab/silero-vad-v6.3-16k-onnx-fp16-storage > vad.json
 ```
 
-`pin` checks the files locally. This can require the entire download. It writes one JSON record to a new file or to stdout. Ship that small record with the app. Repeating `run @stt.json` keeps using the same bytes. Run `pin` again to select a newer revision.
+`pin` exports the version that `run` would use. With a saved name it verifies the files locally. On first use it can download the model. Ship the small JSON record with your app. A later `pull` leaves that record unchanged.
 
-For speech, select one or more English speakers. The first is the default. Kokoro uses the speaker ID from the same export. A separate Phonon voice needs the base and its own source. Quote labels with spaces.
+For speech, select one or more English speakers. The first is the default. Bundling multiple speakers leaves single-speaker selections unchanged. Kokoro uses the speaker ID from the same export. A separate Phonon voice needs the base and its own source. Quote labels with spaces.
 
 ```sh
 boubou pin hf.co/onnx-community/Kokoro-82M-v1.0-ONNX/onnx/model_uint8.onnx \
@@ -69,7 +78,7 @@ On another host, use `boubou pull @speech.json` to stage the default speaker. Re
 `boubou list --pins` prints saved IDs. Replace `ID` below with a complete `bd1.` ID.
 
 - `boubou pin ID -o copy.json` exports the saved record without contacting the Hub.
-- `boubou forget ID` removes only the mapping. Keep the original JSON to restore it with `boubou pull @file.json` or `boubou pull --offline @file.json` if the assets are still cached.
+- `boubou forget ID` releases the ID and its saved names. Shared files stay on disk. Keep the original JSON to restore it with `boubou pull @file.json` or `boubou pull --offline @file.json` if the assets are still cached.
 - Use `boubou list --pins --desktop` and `boubou forget ID --desktop` for Desktop's separate store. Omit `--cache-dir` and unset `BOUBOU_HOME` when choosing Desktop.
 
 ## Run alongside apps

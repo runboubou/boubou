@@ -2,6 +2,7 @@ import copy
 import datetime as dt
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -125,6 +126,25 @@ class EvidenceTests(unittest.TestCase):
         for case in cases:
             with self.subTest(case=case), self.assertRaises(e.EvidenceError):
                 check_jobs(case)
+
+    def test_workflow_has_the_audited_jobs_and_steps(self):
+        release = (e.ROOT / '.github/workflows/release.yml').read_text()
+        callers = re.findall(r'^\s+uses:\s*["\']?(\./[^\s"\']+)', release, re.M)
+        self.assertEqual(callers.count('./' + e.WORKFLOW), 1)
+        source = (e.ROOT / e.WORKFLOW).read_text().partition('\njobs:\n')[2]
+        parts = re.split(r'^  ([\w-]+):\s*$', source, flags=re.M)
+        jobs = dict(zip(parts[1::2], parts[2::2]))
+        audited = {'linux': [], 'candidate': [], 'summary': [], 'native_cli': [e.RELOCATION],
+                   'inference': ['Verify native shard ${{ strategy.job-index }}', e.PREPARE, e.PULL,
+                                 e.INFERENCE, e.HARDWARE, e.RESTART]}
+        for job, steps in audited.items():
+            self.assertIn(job, jobs)
+            names = [name.strip('"\'') for name in
+                     re.findall(r'^\s+(?:- )?name:\s*(.+?)\s*$', jobs[job], re.M)]
+            for name in steps:
+                with self.subTest(job=job, step=name):
+                    self.assertEqual(names.count(name), 1)
+
 
 class AssemblyTests(unittest.TestCase):
     def test_real_archives_and_controlled_rest(self):

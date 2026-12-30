@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests' / 'smoke'))
 import smoke_native_cli as smoke
 
-WORKFLOW = '.github/workflows/qwen-macos.yml'
+WORKFLOW = '.github/workflows/native-cli.yml'
 POCKET = 'pocket-tts:english_2026-10'
 PREPARE = 'Prepare verified native candidate outside the checkout'
 PULL = 'Pull and verify model files'
