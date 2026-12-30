@@ -171,6 +171,7 @@ impl Setup {
             Err(error) => return Err(error.into()),
         };
         let change = pending(&reserved).map_err(|_| Trouble::Unchanged)?;
+        let replacing_first = change == Some(false);
         let mut owner = None;
         if let Some(update) = change {
             owner = Some(Owner::take(&self.data)?);
@@ -180,6 +181,9 @@ impl Setup {
                 // A fresh verified Setup can supersede a withdrawn first
                 // install without ever admitting the uncommitted version.
                 Self::authorize()?;
+                // Secure the new recovery program before moving the pending tree.
+                self.set_aside(&reserved, false)
+                    .map_err(|_| Trouble::Unchanged)?;
                 self.isolate().map_err(|_| Trouble::Unfinished)?;
             }
         }
@@ -203,7 +207,7 @@ impl Setup {
         if !update && self.app.exists() && !self.is_leftover() {
             return Err(Trouble::Unchanged);
         }
-        if change != Some(false) {
+        if !replacing_first {
             Self::authorize()?;
         }
         let owner = match owner {
@@ -213,7 +217,7 @@ impl Setup {
         if !update && self.app.exists() {
             fs::remove_dir(&self.app).map_err(|_| Trouble::Unchanged)?;
         }
-        let result = if self.set_aside(&reserved, update).is_err() {
+        let result = if !replacing_first && self.set_aside(&reserved, update).is_err() {
             Err(Trouble::Unchanged)
         } else if self.deploy(&reserved, &own) && (!update || self.retire(&self.previous).is_ok()) {
             Ok(())

@@ -171,11 +171,26 @@ def check(machine, a, b, broken, scratch):
     license_file.unlink()
     saved_setup = machine.data / "BouBou-Setup.exe"
     shutil.copyfile(a, saved_setup)
-    (machine.data / "command.lock").write_bytes(b"BouBou install")
+    lock = machine.data / "command.lock"
+    lock.write_bytes(b"BouBou install")
+    # A second Setup must not displace the first while its recovery program is still open.
+    with saved_setup.open("rb"):
+        machine.setup(b, UNCHANGED)
+    require(machine.installed() == old and lock.read_bytes() == b"BouBou install"
+            and stage.digest_file(saved_setup) == stage.digest_file(a), "Setup lost the pending first install")
     require(subprocess.run([saved_setup, "--recover", "--silent"], env=machine.env, timeout=120).returncode == 0,
             "Could not recover an interrupted first installation")
     machine.settled(old, "after restoring the first registration")
     require(shortcut.is_file() and license_file.is_file(), "First-install recovery left a partial package")
+    machine.quit()
+
+    # A fresh, verified Setup can also take over when the saved program is unavailable.
+    saved_setup.unlink(missing_ok=True)
+    license_file.unlink()
+    lock.write_bytes(b"BouBou install")
+    machine.setup(a, DONE)
+    machine.settled(old, "after restarting the first install from a fresh Setup")
+    require(license_file.is_file(), "Fresh Setup accepted an incomplete first install")
     machine.quit()
 
     # Losing either entry used to pass the trial and leave a broken installation.
