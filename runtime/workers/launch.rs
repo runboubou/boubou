@@ -54,7 +54,7 @@ impl Model {
             },
             Self::Recognition(b) => match b.decoder {
                 Decoder::Whisper(_) => "whisper",
-                Decoder::Parakeet => "onnx",
+                Decoder::Parakeet | Decoder::Zipformer => "onnx",
             },
             Self::Generation(_) => "llama",
             Self::Reference(_) => "candle",
@@ -78,6 +78,7 @@ impl Model {
             Self::Recognition(b) => match b.decoder {
                 Decoder::Whisper(_) => whisper::ready(b.pin().is_some()),
                 Decoder::Parakeet => onnx::PARAKEET,
+                Decoder::Zipformer => onnx::ZIPFORMER,
             },
             Self::Generation(b) => llama::ready(b.cuda),
             Self::Reference(b) => match b.reader {
@@ -273,6 +274,7 @@ impl Launch {
                 command.arg(match b.decoder {
                     Decoder::Whisper(count) => count.to_string(),
                     Decoder::Parakeet => "parakeet".into(),
+                    Decoder::Zipformer => "zipformer2".into(),
                 });
             }
             Model::Reference(b) => {

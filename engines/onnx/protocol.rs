@@ -1,5 +1,12 @@
 //! ONNX worker identities and input framing, shared with Runtime.
 pub const PARAKEET: &[u8] = b"parakeet/2 onnx cpu int8 16000\n";
+// Each Zipformer job takes a final flag, a little-endian u32 state size,
+// optional state and PCM16. Replies are UTF-8, NUL and any continuation state.
+pub const ZIPFORMER: &[u8] = b"zipformer2/1 onnx cpu int8 16000\n";
+pub const ZIP_WINDOW: usize = 7320;
+pub const ZIP_STRIDE: usize = 5120;
+pub const ZIP_LEFT: usize = 120;
+pub const ZIP_STATE: usize = 2 << 20;
 // Silero prefixes PCM requests and score replies with 64 context samples
 // and two recurrent layers of 128 values, all little-endian f32.
 pub const SILERO: &[u8] = b"silero/2 onnx cpu f32 16000\n";

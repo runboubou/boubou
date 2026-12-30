@@ -10,6 +10,7 @@ use serde::Deserialize;
 use std::{
     ffi::{CString, c_char, c_void},
     ptr::{self, NonNull},
+    slice,
     sync::LazyLock,
     time::Instant,
 };
@@ -31,6 +32,7 @@ unsafe extern "C" {
     fn bou_mic_new(limit: usize, owner: u64, pressed: u64) -> *mut c_void;
     fn bou_mic_authorized() -> bool;
     fn bou_mic_poll(mic: *mut c_void, instant: u64) -> i32;
+    fn bou_mic_peek(mic: *mut c_void, needed: usize) -> *const i16;
     fn bou_mic_end(mic: *mut c_void, output: *mut i16) -> usize;
 }
 
@@ -137,6 +139,16 @@ fn talk_buttons_do_not_alias_other_keys() {
 struct Microphone(NonNull<c_void>);
 
 impl Microphone {
+    /// The first `needed` samples of a hold just confirmed by `bou_mic_poll`.
+    fn preview(&self, needed: usize) -> Option<&[i16]> {
+        // SAFETY: a non-null result has `needed` published samples. The callback only
+        // appends after them, and the buffer lives until this handle is consumed.
+        unsafe {
+            let pcm = bou_mic_peek(self.0.as_ptr(), needed);
+            (!pcm.is_null()).then(|| slice::from_raw_parts(pcm, needed))
+        }
+    }
+
     fn release(self) -> Vec<i16> {
         let mut pcm = vec![0; MAX_TURN_SAMPLES];
         // SAFETY: the retained handle is consumed exactly once. The queue was opened
@@ -285,6 +297,12 @@ impl Input {
                 return Ok(self.finish(game, true));
             } else {
                 game.show_mic(Some(state > 0));
+                if state > 0
+                    && let Some(needed) = host.session().preview_samples()
+                    && let Some(pcm) = mic.preview(needed)
+                {
+                    game.preview(host.session(), pcm);
+                }
             }
         } else {
             if self.through.is_none() {

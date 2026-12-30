@@ -31,7 +31,9 @@ fn waiting(limit: Duration, check: &dyn Fn() -> Result<()>) -> impl Fn() -> Resu
     move || {
         phase(Phase::Waiting);
         check()?;
-        ensure!(start.elapsed() < limit, Unavailable::Busy);
+        if start.elapsed() >= limit {
+            return Err(Unavailable::Busy).context("Timed out waiting for model files");
+        }
         Ok(())
     }
 }

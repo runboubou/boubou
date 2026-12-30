@@ -38,6 +38,13 @@ pub(super) fn parse(text: &str, accepts_audio: bool) -> Result<Input, Message> {
         "response.create" if event["response"].get("user_text").is_some() => {
             Some(InvalidInput::User)
         }
+        // Even malformed input uses the first target retained by parse_json.
+        "response.say.append" | "response.say.end" => Some(InvalidInput::Say(
+            event["response_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+        )),
         _ => None,
     };
     let decoded = if let Some(field) = duplicate {
@@ -152,6 +159,20 @@ fn command(event: &mut Value, accepts_audio: bool) -> Result<Command, String> {
             Ok(Command::Cancel {
                 target,
                 stopped: stopped()?,
+            })
+        }
+        "response.say.append" => {
+            only(&["response_id", "text"])?;
+            Ok(Command::Say {
+                response_id: id("response_id")?,
+                text: Some(event["text"].as_str().ok_or("text")?.to_owned()),
+            })
+        }
+        "response.say.end" => {
+            only(&["response_id"])?;
+            Ok(Command::Say {
+                response_id: id("response_id")?,
+                text: None,
             })
         }
         kind @ ("input_audio_buffer.append" | "input_audio.transcribe") => {
@@ -345,6 +366,12 @@ pub(super) fn encode(Event { request, kind }: Event, outgoing: &mut VecDeque<Mes
         ),
         Stopped { item_id, at_ms } => send(
             json!({"type":"input_audio_buffer.speech_stopped","item_id":item_id,"audio_end_ms":at_ms}),
+        ),
+        Interim { item_id, text } => send(
+            json!({"type":"conversation.item.input_audio_transcription.interim","item_id":item_id,"content_index":0,"transcript":text}),
+        ),
+        Discarded { item_id } => send(
+            json!({"type":"conversation.item.input_audio_transcription.discarded","item_id":item_id,"content_index":0}),
         ),
         Transcript {
             item_id,

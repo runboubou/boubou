@@ -3,6 +3,8 @@ use boubou_runtime::models::pin::{
     Manifest, Origin, Part, Record,
     hub::{Choice, Local},
 };
+#[cfg(unix)]
+use boubou_runtime::test_support::{passed_alone, write_program};
 use std::{
     fs,
     path::Path,
@@ -125,11 +127,8 @@ fn reissue_is_local_deterministic_and_never_replaces_a_file() {
     assert!(!mapping.exists());
 }
 
-#[test]
-fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    let speech = record(
+fn speech() -> Record {
+    record(
         "kokoro",
         "en",
         &[
@@ -139,7 +138,47 @@ fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
             ("voice", "voices/bm_bob.bin"),
         ],
         &["First Voice", "Second Voice"],
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_repair_keeps_the_selected_speaker_and_backend() {
+    if !boubou_runtime::models::pin::supported() || passed_alone() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let record = speech();
+    let store = home.join("deploy space/qwen/records");
+    fs::create_dir_all(&store).unwrap();
+    let mapping = store.join("7f9ca550162f94bcff1a4f0227f402be0c9415670f64a655760bf5abd7af9525");
+    fs::write(mapping, serde_json::to_vec(&record).unwrap()).unwrap();
+    let output = cli_with_onnx(home)
+        .args([
+            "--cache-dir",
+            "deploy space",
+            "pull",
+            &record.id,
+            "--offline",
+        ])
+        .args(["--backend", "onnxruntime", "--voice", "Second Voice"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    let expected = format!(
+        r#"`boubou pull {} --backend onnxruntime --voice "Second Voice" --cache-dir "deploy space"`"#,
+        record.id
     );
+    assert!(error.contains(&expected), "{error}");
+}
+
+#[test]
+fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let speech = speech();
     let mut bad = vad();
     bad.id = speech.id.clone();
     for (name, record) in [
@@ -266,22 +305,64 @@ fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
     assert!(!home.join("cache").exists());
 }
 
-// Built-in models already reuse the desktop app's verified files this way.
+#[cfg(unix)]
+fn cli_with_onnx(home: &Path) -> Command {
+    let program = home.join("boubou");
+    fs::copy(env!("CARGO_BIN_EXE_boubou"), &program).unwrap();
+    write_program(&home.join("boubou-onnx"), "#!/bin/sh\nexit 1\n");
+
+    let mut command = Command::new(program);
+    command
+        .current_dir(home)
+        .env_remove("BOUBOU_HOME")
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CACHE_HOME", home.join("cache"));
+    command
+}
+
 #[cfg(unix)]
 #[test]
-fn an_offline_run_imports_pinned_files_from_the_desktop_cache() {
-    use std::os::unix::fs::PermissionsExt;
-    if !boubou_runtime::models::pin::supported() {
+fn an_explicit_default_cache_can_override_boubou_home() {
+    if passed_alone() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();
-    let program = home.join("boubou");
-    fs::copy(env!("CARGO_BIN_EXE_boubou"), &program).unwrap();
-    let worker = home.join("boubou-onnx");
-    fs::write(&worker, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut doctor = cli_with_onnx(&home);
+    doctor.args(["doctor", "silero"]);
+    let output = doctor.output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("`boubou pull silero-vad:5`"));
 
+    let base = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        "cache"
+    };
+    let cache = home.join(base).join("boubou");
+    let output = doctor
+        .env("BOUBOU_HOME", "fallback")
+        .arg("--cache-dir")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("boubou pull silero-vad:5 --cache-dir ")
+            && error.contains(cache.to_str().unwrap()),
+        "{error}"
+    );
+}
+
+// Built-in models already reuse the desktop app's verified files this way.
+#[cfg(unix)]
+#[test]
+fn an_offline_run_imports_pinned_files_from_the_desktop_cache() {
+    if !boubou_runtime::models::pin::supported() || passed_alone() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
     let digest = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
     let mut manifest = vad().manifest().unwrap();
     manifest.files[0].size = 1;
@@ -306,12 +387,7 @@ fn an_offline_run_imports_pinned_files_from_the_desktop_cache() {
     wav.write_sample(0i16).unwrap();
     wav.finalize().unwrap();
 
-    let out = Command::new(program)
-        .current_dir(&home)
-        .env_remove("BOUBOU_HOME")
-        .env("HOME", &home)
-        .env("XDG_DATA_HOME", home.join("data"))
-        .env("XDG_CACHE_HOME", home.join("cache"))
+    let out = cli_with_onnx(&home)
         .args(["run", "@vad.json", "speech.wav", "--offline"])
         .output()
         .unwrap();

@@ -21,6 +21,7 @@ mod style_tts2;
 mod supertonic;
 #[path = "../worker.rs"]
 mod worker;
+mod zipformer;
 
 fn main() -> std::process::ExitCode {
     use anyhow::{Context, ensure};
@@ -35,6 +36,7 @@ fn main() -> std::process::ExitCode {
         let family = args.next().unwrap_or_default();
         // Pinned files are untrusted. Check each graph before it is parsed.
         let roles: &[&str] = match family.as_str() {
+            "zipformer2" => &["zipformer_encoder", "zipformer_decoder", "zipformer_joiner"],
             _ if !worker::pinned() => &[],
             "silero" => &["silero"],
             "kokoro" => &["kokoro"],
@@ -98,6 +100,11 @@ fn main() -> std::process::ExitCode {
             let bytes = asset()?;
             ensure!(args.next().is_none(), "Unexpected detector resource");
             return detection(&family, &bytes);
+        }
+        if family == "zipformer2" {
+            let recognizer = zipformer::Recognizer::load(asset)?;
+            ensure!(args.next().is_none(), "Unexpected recognition resource");
+            return recognizer.serve();
         }
         ensure!(family == "parakeet", "Unknown ONNX model family");
         // nemo128.onnx, encoder-model.int8.onnx, decoder_joint-model.int8.onnx, vocab.txt

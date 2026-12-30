@@ -182,6 +182,32 @@ fn malformed_audio_is_an_ordered_refusal_without_samples() {
     }
 }
 
+#[test]
+fn malformed_fragments_keep_the_first_target() {
+    for (fields, line) in [
+        (r#"append","response_id":"r1""#, Some("r1")),
+        (r#"append","response_id":"r1","text":1"#, Some("r1")),
+        (r#"end","response_id":"r1","text":"lost""#, Some("r1")),
+        (r#"append","text":"lost""#, None),
+        (r#"end""#, None),
+        (r#"end","response_id":"r1","response_id":"r2""#, Some("r1")),
+        (
+            r#"append","text":"a","text":"b","response_id":"r1","response_id":"r2""#,
+            Some("r1"),
+        ),
+    ] {
+        let sent = format!(r#"{{"type":"response.say.{fields}}}"#);
+        let Command::Invalid {
+            input: InvalidInput::Say(target),
+            ..
+        } = parse(&sent, false).unwrap().command
+        else {
+            panic!("{sent}")
+        };
+        assert_eq!(target.as_deref(), line, "{sent}");
+    }
+}
+
 fn audio(pcm: Vec<i16>) -> Event {
     Event {
         request: None,
@@ -662,6 +688,7 @@ fn a_stop_note_is_optional_session_text_and_only_affects_the_prompt() {
 #[test]
 fn transcription_alone_accepts_the_next_clip_without_creating_a_dialogue_item() {
     session([("stt", "whisper-base")], |client, jobs, opened| {
+        assert_eq!(opened["streaming"]["stt"], false);
         say(
             client,
             r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":null}}}}"#,
@@ -701,6 +728,70 @@ fn transcription_alone_accepts_the_next_clip_without_creating_a_dialogue_item() 
         say(client, r#"{"type":"session.update","session":{}}"#);
         assert_eq!(hear(client)["session"]["position"], opened["position"]);
         assert!(jobs.next().is_none());
+    });
+}
+
+#[test]
+fn a_live_draft_is_replaced_then_completed_or_discarded_under_its_item() {
+    let kind = |event| format!("conversation.item.input_audio_transcription.{event}");
+    let models = [("stt", "zipformer2:en"), ("tts", "kokoro:82m")];
+    session(models, |client, jobs, opened| {
+        let streaming = json!({"stt":true,"say":true,"tts":false});
+        assert_eq!(opened["streaming"], streaming);
+        say(
+            client,
+            r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"turn_detection":null}}}}"#,
+        );
+        assert_eq!(hear(client)["session"]["streaming"], streaming);
+        // Each append completes the window for one step.
+        let step = |client: &mut Client, ramp: std::ops::Range<i16>, checkpoint: &[u8]| {
+            let audio = STANDARD.encode(ramp.flat_map(i16::to_le_bytes).collect::<Vec<_>>());
+            say(
+                client,
+                &json!({"type":"input_audio_buffer.append","audio":audio}).to_string(),
+            );
+            let (job, Work::Advance { state, last, .. }) = job(jobs) else {
+                panic!()
+            };
+            assert_eq!((state.as_slice(), last), (checkpoint, false));
+            job
+        };
+        step(client, 0..7320, &[]).send(ResultPart::Preview("HELLO THERE".into(), vec![1]));
+        let draft = hear(client);
+        assert_eq!(draft["transcript"], "HELLO THERE");
+        step(client, 7320..12440, &[1]).send(ResultPart::Preview("HELP".into(), vec![2]));
+        let revised = hear(client);
+        assert_eq!(revised["type"], kind("interim"));
+        assert_eq!(revised["item_id"], draft["item_id"]);
+        assert_eq!(revised["content_index"], 0);
+        assert_eq!(revised["transcript"], "HELP");
+
+        // A step still running at commit yields its checkpoint, never another draft.
+        let running = step(client, 12440..17720, &[2]);
+        say(client, r#"{"type":"input_audio_buffer.commit"}"#);
+        let committed = hear(client);
+        assert_eq!(committed["type"], "input_audio_buffer.committed");
+        assert_eq!(committed["item_id"], draft["item_id"]);
+        running.send(ResultPart::Preview("STALE".into(), vec![3]));
+        let (finish, Work::Advance { pcm, state, last }) = job(jobs) else {
+            panic!()
+        };
+        assert_eq!((pcm.last(), state, last), (Some(&17719), vec![3], true));
+        finish.send(ResultPart::Transcript("HELP ME".into(), None));
+        let done = hear(client);
+        assert_eq!(done["type"], kind("completed"));
+        assert_eq!(done["item_id"], draft["item_id"]);
+        assert_eq!(done["transcript"], "HELP ME");
+
+        step(client, 0..7320, &[]).send(ResultPart::Preview("NEVER MIND".into(), vec![4]));
+        let abandoned = hear(client);
+        assert_eq!(abandoned["type"], kind("interim"));
+        assert_ne!(abandoned["item_id"], draft["item_id"]);
+        say(client, r#"{"type":"input_audio_buffer.clear"}"#);
+        let discarded = hear(client);
+        assert_eq!(discarded["type"], kind("discarded"));
+        assert_eq!(discarded["item_id"], abandoned["item_id"]);
+        assert_eq!(hear(client)["type"], "input_audio_buffer.cleared");
     });
 }
 
@@ -983,6 +1074,60 @@ fn compact_failure(text: String, calls: Vec<boubou_runtime::realtime::Call>) {
     );
     assert_eq!(result["response"]["position"], "p");
     assert_eq!(result["response"]["output"], json!([]));
+}
+
+#[test]
+fn streamed_speech_uses_one_response_until_end_or_a_bad_fragment() {
+    session([("tts", "kokoro:82m")], |client, jobs, opened| {
+        assert_eq!(opened["streaming"], json!({"say":true, "tts":false}));
+        for malformed in [false, true] {
+            say(
+                client,
+                r#"{"type":"response.create","event_id":"line","response":{"conversation":"none","say":{"stream":true}}}"#,
+            );
+            let created = hear(client);
+            assert_eq!(created["type"], "response.created");
+            let id = &created["response"]["id"];
+            say(
+                client,
+                &format!(r#"{{"type":"response.say.append","response_id":{id},"text":"Look. "}}"#),
+            );
+            let (job, Work::Speak(_, _, text)) = job(jobs) else {
+                panic!()
+            };
+            assert_eq!(text, "Look.");
+            job.send(ResultPart::Pcm(vec![1; 2400]));
+            job.send(ResultPart::Spoken);
+            loop {
+                let part = hear(client);
+                assert_eq!(part["response_id"], *id);
+                if part["type"] == "response.output_audio.delta" {
+                    break;
+                }
+            }
+            let extra = if malformed { r#","text":"lost""# } else { "" };
+            say(
+                client,
+                &format!(r#"{{"type":"response.say.end","response_id":{id}{extra}}}"#),
+            );
+            loop {
+                let event = hear(client);
+                assert_ne!(event["type"], "error");
+                if event["type"] == "response.done" {
+                    let reply = &event["response"];
+                    assert_eq!(reply["id"], *id);
+                    assert_eq!(event["request_id"], "line");
+                    if malformed {
+                        assert_eq!(reply["status"], "failed");
+                        assert_eq!(reply["status_details"]["error"]["code"], "invalid_request");
+                    } else {
+                        assert_eq!(reply["status"], "completed");
+                    }
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[test]

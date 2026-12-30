@@ -161,9 +161,10 @@ uint64_t bou_button(const char *bundle, const char *program, const char *pin, in
     AudioDeviceID device;
     uint32_t generation;
     int16_t *samples;
-    size_t count, limit;
-    uint64_t earliest, latest, began, deadline;
-    _Atomic uint64_t through, packet;
+    size_t limit;
+    uint64_t began, deadline;
+    _Atomic size_t count;
+    _Atomic uint64_t earliest, latest, through, packet;
     _Atomic bool failed, stopping;
 }
 @end
@@ -196,6 +197,7 @@ static void capture(void *context, AudioQueueRef queue, AudioQueueBufferRef buff
     // The last packet can straddle the cap. Keep its prefix and the earlier audio.
     count = MIN(count, mic->limit - mic->count);
     memcpy(mic->samples + mic->count, buffer->mAudioData, count * sizeof(int16_t));
+    // Publish last. heldSamples can run during a capture.
     mic->count += count;
     mic->packet = now;
     if (mic->count < mic->limit && !mic->stopping &&
@@ -298,21 +300,36 @@ int bou_mic_poll(void *handle, uint64_t instant) {
     }
 }
 
-static size_t heldSamples(BouCapture *mic, int16_t *output) {
-    if (mic->through <= mic->latest) return 0;
-    size_t elapsed = [AVAudioTime secondsForHostTime:mic->through - mic->latest] * 16000;
-    size_t start = mic->earliest < mic->began ?
-        (size_t)ceil([AVAudioTime secondsForHostTime:mic->began - mic->earliest] * 16000) : 0;
-    size_t end = MIN(elapsed, mic->count);
+// Points into the append-only buffer. Load the count first and each bound once. A packet
+// arriving meanwhile can then only narrow the range, never expose unpublished samples.
+static size_t heldSamples(BouCapture *mic, const int16_t **held) {
+    size_t count = mic->count;
+    uint64_t earliest = mic->earliest, latest = mic->latest, through = mic->through;
+    if (through <= latest) return 0;
+    size_t elapsed = [AVAudioTime secondsForHostTime:through - latest] * 16000;
+    size_t start = earliest < mic->began ?
+        (size_t)ceil([AVAudioTime secondsForHostTime:mic->began - earliest] * 16000) : 0;
+    size_t end = MIN(elapsed, count);
     if (start >= end) return 0;
-    memcpy(output, mic->samples + start, (end - start) * sizeof(int16_t));
+    *held = mic->samples + start;
     return end - start;
+}
+
+// Call only after bou_mic_poll returns 1 for the same observation. Returns the first `needed`
+// held samples, valid until bou_mic_end, or NULL if fewer are confirmed. A later packet can
+// still move either bound, so the final clip may not start with them.
+const int16_t *bou_mic_peek(void *handle, size_t needed) {
+    @autoreleasepool {
+        const int16_t *held = NULL;
+        return heldSamples((__bridge BouCapture *)handle, &held) >= needed ? held : NULL;
+    }
 }
 
 // Consumes one retained handle. Discarded holds never return samples, even if startup finishes late.
 size_t bou_mic_end(void *handle, int16_t *output) {
     @autoreleasepool {
-        BouCapture *mic = CFBridgingRelease(handle);
+        // The borrowed sample pointer must survive the copy below.
+        NS_VALID_UNTIL_END_OF_SCOPE BouCapture *mic = CFBridgingRelease(handle);
         mic->stopping = true;
         if (!output || mic->failed || !receiving(mic)) {
             mic->failed = true;
@@ -322,6 +339,9 @@ size_t bou_mic_end(void *handle, int16_t *output) {
         dispatch_sync(mic->opening, ^{ [mic close]; });
         if (mic->failed || mic->generation != changes || mic->device != defaultInput() ||
             [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return 0;
-        return heldSamples(mic, output);
+        const int16_t *held;
+        size_t count = heldSamples(mic, &held);
+        if (count) memcpy(output, held, count * sizeof(int16_t));
+        return count;
     }
 }

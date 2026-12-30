@@ -91,6 +91,7 @@ For example, an app that packages the JSON record as `reader` can use
 ## Requests and results
 
 - A `reply` takes the [Realtime response fields](../server/realtime/README.md#compose-a-reply).
+  For `say`, send the complete line as a string.
   Offer `tools` each time. The default is none. A `record` requires an LLM.
 - A `done` reports how a request ended, including refusals and presses without
   words. Check `status`, `code` and `field`. If synthesis fails, it can still
@@ -118,6 +119,10 @@ Use scan codes for keys and add 128 for an extended key, or use mouse buttons
 1–5. At 30 seconds of confirmed hold, BouBou ends capture and submits the
 valid clip once. Release before pressing again. Losing focus, access, timing or
 the device during capture discards the clip.
+
+With a recognizer such as `zipformer2:en`, BouBou can start decoding during
+the hold. The app still gets only the final result. A short hold or a busy
+worker may require all the decoding after release.
 
 The transcript stays out of the conversation and authorizes nothing. Ignore it
 or pass its press once as `source` within five seconds. A newer question

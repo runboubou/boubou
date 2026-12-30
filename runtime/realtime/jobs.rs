@@ -18,14 +18,27 @@ use std::thread::JoinHandle;
 pub enum Work {
     Detect(Bound<Detector>, Vec<u8>),
     Recognize(Vec<i16>, Option<String>),
+    Advance {
+        pcm: Vec<i16>,
+        state: Vec<u8>,
+        last: bool,
+    },
     Count(Prompt),
     Generate(Prompt),
     Speak(Bound<Speech>, Option<&'static str>, String),
 }
 
+impl Work {
+    // A full playback queue must not stall detection or microphone progress.
+    pub(super) fn during_capture(&self) -> bool {
+        matches!(self, Work::Detect(..) | Work::Advance { last: false, .. })
+    }
+}
+
 #[derive(Debug)]
 pub enum ResultPart {
     Scores(Vec<u8>, Vec<f32>),
+    Preview(String, Vec<u8>),
     Transcript(String, Option<String>),
     Count(Option<usize>),
     Text(String),
@@ -127,22 +140,23 @@ impl Drop for Threads {
 impl Jobs {
     pub(super) fn start(executor: Arc<Executor>, selection: Selection) -> Result<Self> {
         let (output, results) = mpsc::sync_channel(64);
-        // A full queue of synthesized audio must not delay barge-in. Only
-        // one detector request can be active at a time.
-        let (scores, detections) = mpsc::sync_channel(1);
+        // At most one detector and one preview can be active at a time.
+        let (scores, detections) = mpsc::sync_channel(2);
         let mut threads = Threads::default();
         let operation = crate::activity::current();
         let mut start = |model| {
             let (sender, requests) = mpsc::sync_channel::<Slot>(1);
             let executor = executor.clone();
-            let output = if matches!(model, Model::Detector(_)) {
-                scores.clone()
-            } else {
-                output.clone()
-            };
+            let scores = scores.clone();
+            let output = output.clone();
             let serve = move || {
                 for slot in requests {
                     let (cancelled, work) = slot.lock().unwrap().take().unwrap();
+                    let output = if work.during_capture() {
+                        &scores
+                    } else {
+                        &output
+                    };
                     let progress = std::cell::Cell::new(Instant::now());
                     let send = |part| {
                         // A full queue leaves this result undelivered.
@@ -190,6 +204,15 @@ impl Jobs {
                                 let (text, language) =
                                     executor.recognize(b, &pcm, lang.as_deref(), &check)?;
                                 send(ResultPart::Transcript(text, language))
+                            }
+                            (Model::Recognition(b), Work::Advance { pcm, state, last }) => {
+                                let (text, state) =
+                                    executor.advance(b, &pcm, &state, last, &check)?;
+                                send(if last {
+                                    ResultPart::Transcript(text, None)
+                                } else {
+                                    ResultPart::Preview(text, state)
+                                })
                             }
                             (Model::Generation(b), Work::Count(prompt)) => {
                                 send(ResultPart::Count(executor.count(b, &prompt, &check)?))
@@ -275,7 +298,7 @@ impl Jobs {
     pub(super) fn submit(&self, work: Work) -> Result<Ticket> {
         let sender = match work {
             Work::Detect(..) => &self.detector,
-            Work::Recognize(..) => &self.stt,
+            Work::Recognize(..) | Work::Advance { .. } => &self.stt,
             Work::Count(_) | Work::Generate(_) => &self.llm,
             Work::Speak(..) => &self.tts,
         };

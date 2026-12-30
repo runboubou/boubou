@@ -402,6 +402,9 @@ fn a_refusal_cannot_consume_a_source_or_cut_independent_output() {
     assert_eq!(record(&invalid, 6, "done")["field"], "llm");
     assert_eq!(invalid["state"]["position"], position);
     assert_eq!(invalid["state"]["foreground"], 1);
+    let stream =
+        c.send(json!({"seq":7,"type":"reply","response":{"after":position,"say":{"stream":true}}}));
+    assert_eq!(record(&stream, 7, "done")["field"], "say");
     assert!(c.player.playing());
     assert_eq!(c.player.cuts, 0);
 }
@@ -616,6 +619,122 @@ fn a_second_matched_press_replaces_a_hold_still_opening_on_the_same_grant() {
     assert_eq!(mail["state"]["foreground"], 2);
     assert_eq!(mail["state"]["grant"], c.state["grant"]);
     assert!(!c.game.take_key_reset());
+}
+
+fn advance(c: &Client) -> (Job, Vec<i16>, Vec<u8>, bool) {
+    let (job, Work::Advance { pcm, state, last }) = c.player.job() else {
+        panic!("expected live recognition")
+    };
+    (job, pcm, state, last)
+}
+
+#[test]
+fn a_hold_recognizes_privately_and_its_release_finishes_that_progress_once() {
+    let mut c = Client::open(json!({"stt":"zipformer2:en"}));
+    c.arm();
+    let audio: Vec<i16> = (0..20000).collect();
+    for (seq, start) in [(1, 20), (2, 310)] {
+        c.hold(seq, start);
+        c.game.preview(&c.player.session, &audio[..7319]);
+        assert!(c.player.jobs.next().is_none());
+        c.game.preview(&c.player.session, &audio[..8000]);
+        let (job, pcm, state, last) = advance(&c);
+        assert_eq!(
+            (&pcm[..], &state[..], last),
+            (&audio[..7320], &[][..], false)
+        );
+        job.send(ResultPart::Preview("DRAFT".into(), vec![7]));
+        assert!(!c.step().to_string().contains("DRAFT"));
+        c.game.preview(&c.player.session, &audio[..12440]);
+        let (job, pcm, state, last) = advance(&c);
+        assert_eq!(
+            (&pcm[..], &state[..], last),
+            (&audio[5000..12440], &[7][..], false)
+        );
+        // The release waits for the running step, then decodes only the rest.
+        c.game.commit(&c.player.session, audio.clone()).unwrap();
+        c.step();
+        assert!(c.player.jobs.next().is_none());
+        job.send(ResultPart::Preview("DRAFT".into(), vec![8]));
+        assert!(!c.step().to_string().contains("DRAFT"));
+        let (job, pcm, state, last) = advance(&c);
+        assert_eq!(
+            (&pcm[..], &state[..], last),
+            (&audio[10120..], &[8][..], true)
+        );
+        job.send(ResultPart::Transcript("FINAL".into(), None));
+        assert_eq!(record(&c.step(), seq, "transcript")["text"], "FINAL");
+    }
+}
+
+#[test]
+fn a_new_hold_drops_the_previous_release_waiting_for_recognition() {
+    for interrupt in [true, false] {
+        let mut c = Client::open(json!({"stt":"zipformer2:en","interrupt_response":interrupt}));
+        c.arm();
+        c.hold(1, 20);
+        let audio = vec![10; 16000];
+        c.game.preview(&c.player.session, &audio);
+        let (old, ..) = advance(&c);
+        c.game.commit(&c.player.session, audio.clone()).unwrap();
+        c.hold(2, 310);
+        assert_eq!(record(&c.step(), 1, "done")["status"], "cancelled");
+        assert!(old.cancelled());
+        old.send(ResultPart::Preview("OLD".into(), vec![1]));
+        c.step();
+        c.game.preview(&c.player.session, &audio);
+        let (_, _, state, last) = advance(&c);
+        assert!(state.is_empty() && !last);
+    }
+}
+
+#[test]
+fn progress_that_no_longer_matches_the_clip_or_grant_is_never_reused() {
+    for change in [
+        "edited", "shorter", "revised", "failed", "replaced", "revoked",
+    ] {
+        let mut c = Client::open(json!({"stt":"zipformer2:en"}));
+        c.arm();
+        c.hold(1, 20);
+        let mut audio = vec![10; 16000];
+        c.game.preview(&c.player.session, &audio);
+        let (job, ..) = advance(&c);
+        let mut seq = 1;
+        if change == "revoked" {
+            c.game.revoke_key();
+            assert_eq!(record(&c.step(), 1, "done")["status"], "cancelled");
+            assert!(job.cancelled());
+            c.game.preview(&c.player.session, &audio);
+            c.game.commit(&c.player.session, audio.clone()).unwrap();
+            assert!(c.player.jobs.next().is_none());
+            c.arm();
+        }
+        job.send(match change {
+            "failed" => ResultPart::Failed,
+            _ => ResultPart::Preview("OLD".into(), vec![7]),
+        });
+        c.step();
+        match change {
+            "edited" => audio[0] = 11,
+            "shorter" => audio.truncate(7000),
+            "revised" => {
+                audio[0] = 11;
+                c.game.preview(&c.player.session, &audio);
+            }
+            "replaced" | "revoked" => {
+                seq = 2;
+                c.hold(2, 310);
+            }
+            _ => {}
+        }
+        c.game.commit(&c.player.session, audio.clone()).unwrap();
+        let (job, Work::Recognize(pcm, _)) = c.player.job() else {
+            panic!("{change}: expected the whole clip")
+        };
+        assert_eq!(pcm, audio, "{change}");
+        job.send(ResultPart::Transcript("FINAL".into(), None));
+        assert_eq!(record(&c.step(), seq, "transcript")["text"], "FINAL");
+    }
 }
 
 #[test]

@@ -7,6 +7,7 @@ mod conversation;
 mod detection;
 mod input;
 mod playback;
+mod preview;
 mod request;
 mod tools;
 
@@ -59,6 +60,20 @@ fn stop(stopped: bool) -> Command {
     Command::Cancel {
         target: None,
         stopped: Some(stopped),
+    }
+}
+
+fn fragment(response_id: &str, text: Option<&str>) -> Command {
+    Command::Say {
+        response_id: response_id.into(),
+        text: text.map(Into::into),
+    }
+}
+
+fn malformed(response_id: Option<&str>) -> Command {
+    Command::Invalid {
+        field: "text".into(),
+        input: InvalidInput::Say(response_id.map(Into::into)),
     }
 }
 
@@ -223,6 +238,31 @@ impl Driver {
         (job, prompt)
     }
 
+    /// Admit a line whose text is still being written.
+    fn open(&self, after: Option<&str>) -> String {
+        let mut options = json!({"say":{"stream":true}});
+        if let Some(after) = after {
+            options["after"] = after.into();
+        } else {
+            options["conversation"] = "none".into();
+        }
+        let id = created(&self.submit("line", reply(options)));
+        self.idle();
+        id
+    }
+
+    fn voice(&self) -> (Job, String) {
+        let (job, Work::Speak(_, _, text)) = self.job() else {
+            panic!("expected speech")
+        };
+        (job, text)
+    }
+
+    fn speak(&self, voice: &Job, pcm: Vec<i16>) -> Vec<Event> {
+        voice.send(ResultPart::Pcm(pcm));
+        self.finish(voice, ResultPart::Spoken)
+    }
+
     fn cancel(&self) -> Vec<Event> {
         self.send(Command::Cancel {
             target: None,
@@ -234,9 +274,7 @@ impl Driver {
         let events = self.finish(generate, ResultPart::Text(line.into()));
         let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
         self.finish(generate, ResultPart::Finished(Finish::Stop));
-        let (voice, Work::Speak(_, _, text)) = self.job() else {
-            panic!("expected speech")
-        };
+        let (voice, text) = self.voice();
         assert_eq!(text, line.trim());
         (voice, item)
     }

@@ -88,6 +88,12 @@ pub(crate) fn files(
             let joint = graph(&mut files[2].1, "decoder")?;
             onnx::vocabulary(joint, &vocab).context(Incompatible)?;
         }
+        "zipformer2" => {
+            onnx::zipformer_tokens(&bytes(3)?).context(Incompatible)?;
+            graph(&mut files[0].1, "zipformer_encoder")?;
+            graph(&mut files[1].1, "zipformer_decoder")?;
+            graph(&mut files[2].1, "zipformer_joiner")?;
+        }
         "kokoro" => {
             let (tokenizer, duplicate) = crate::parse_json(&bytes(1)?).context(Incompatible)?;
             ensure!(duplicate.is_none(), Incompatible);

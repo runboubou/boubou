@@ -28,7 +28,7 @@ pub enum Unavailable {
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Busy => "The selected worker is busy.",
+            Self::Busy => "Another operation is in progress.",
             Self::Capacity => "The selected models exceed available memory.",
             Self::Limit(reason) => reason,
             Self::Measurement(reason) => reason,

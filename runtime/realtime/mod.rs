@@ -8,6 +8,7 @@ mod input;
 mod items;
 mod jobs;
 mod prepare;
+mod preview;
 mod reply;
 mod settings;
 
@@ -29,8 +30,10 @@ use crate::{
 use anyhow::{Result, ensure};
 use audio::{Boundary, Buffer};
 use history::History;
+use items::Say;
 use jobs::{Jobs, ResultPart, Ticket, Work};
 use prepare::{Change, Preparation};
+use preview::Preview;
 use reply::Reply;
 use serde_json::{Value, json};
 use settings::Settings;
@@ -159,6 +162,7 @@ struct State {
     audio: Buffer,
     checking: Option<(Ticket, Bound<Detector>)>,
     speech: Option<String>,
+    preview: Option<Preview>,
     recognition: Option<Recognition>,
     failed_input: Option<&'static str>,
     preparing: Option<Preparation>,
@@ -199,6 +203,7 @@ impl Session {
             audio: Buffer::default(),
             checking: None,
             speech: None,
+            preview: None,
             recognition: None,
             failed_input: None,
             preparing: None,
@@ -269,6 +274,12 @@ impl Session {
             state.append(pcm, at)?;
         }
         if !output_ready {
+            // A final waiting for the last speculative step can start even
+            // when a full player prevents delivery of its result.
+            if state.waiting.front().is_some_and(Input::recognition) {
+                state.dispatch_next()?;
+            }
+            state.preview_input();
             return Ok(None);
         }
         loop {
@@ -289,15 +300,12 @@ impl Session {
                 state.complete(reply);
                 continue;
             }
-            let at = state.next_command();
-            if state
-                .waiting
-                .get(at)
-                .is_some_and(|next| !state.blocked(next))
-                && let Some(next) = state.waiting.remove(at)
-            {
-                state.dispatch(next, at)?;
+            if state.dispatch_next()? {
                 continue;
+            }
+            state.preview_input();
+            if let Some(event) = state.interim() {
+                return Ok(Some(event));
             }
             match state.jobs.results.try_recv() {
                 Ok(result) => state.receive(result)?,
@@ -358,6 +366,17 @@ impl State {
             );
         }
         Ok(())
+    }
+
+    fn dispatch_next(&mut self) -> Result<bool> {
+        let at = self.next_command();
+        if self.waiting.get(at).is_some_and(|next| !self.blocked(next))
+            && let Some(next) = self.waiting.remove(at)
+        {
+            self.dispatch(next, at)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn dispatch(&mut self, input: Input, at: usize) -> Result<()> {
@@ -435,7 +454,10 @@ impl State {
                         trim: defaults.trim,
                         reply: ReplyMode::Standalone,
                     }),
-                    Err(code) => self.refuse(id, code, "audio"),
+                    Err(code) => {
+                        self.discard_clip(id.as_ref());
+                        self.refuse(id, code, "audio");
+                    }
                 }
             }
             Command::Record { item, after } => self.record(id, item, after, bytes, prior),
@@ -456,6 +478,11 @@ impl State {
                 }
             }
             Command::Reply(response) => self.begin_reply(id, response, None, bytes, prior),
+            Command::Say { response_id, text } => self.say(id, Some(response_id), Ok(text)),
+            Command::Invalid {
+                input: InvalidInput::Say(target),
+                ..
+            } => self.say(id, target, Err(())),
             Command::Playback {
                 item_id,
                 heard,
@@ -473,7 +500,7 @@ impl State {
             Command::Cancel { target, stopped } => self.cancel(
                 id,
                 target.as_ref(),
-                stopped.unwrap_or(self.speech.is_none()),
+                stopped.unwrap_or(self.settings.detect.is_none() || self.speech.is_none()),
             ),
         }
         Ok(())
@@ -496,6 +523,8 @@ impl State {
                     "vad"
                 },
             );
+        } else if let Some(preview) = self.preview.as_mut().filter(|p| p.owns(&id)) {
+            preview.receive(part);
         } else if let Some(active) = self.recognition.take_if(|r| r.ticket.owns(&id)) {
             self.transcribed(active.capture, part);
         } else if let Some(prep) = self.preparing.take_if(|p| p.ticket.owns(&id)) {

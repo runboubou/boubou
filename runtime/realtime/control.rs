@@ -64,6 +64,7 @@ impl State {
             self.barrier(at, "response_cancelled");
         }
         if matches!(request.command, Command::Transcribe(_)) {
+            self.discard_clip(request.id.as_ref());
             self.refuse(request.id, "transcription_cancelled", "audio");
         } else {
             self.refuse(request.id, "response_cancelled", "response");
@@ -201,14 +202,10 @@ impl State {
                     return;
                 }
                 Heard::Samples(_) | Heard::Millis(_) => {
-                    if r.synthesis.is_some() {
-                        r.playback.unfinished();
-                    }
-                    let (frames, ms) = r.playback.offset(heard).unwrap();
-                    r.heard = Some((heard, frames));
+                    let (text, ms) = r.report(heard);
                     r.playback.explicit_stop |= stopped;
                     r.playback.queued = false;
-                    (r.playback.heard(frames), ms, r.turn.is_none())
+                    (text, ms, r.turn.is_none())
                 }
             }
         } else if matches!(heard, Heard::Queued)

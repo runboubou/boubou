@@ -42,6 +42,7 @@ fn manual_limits_apply_to_one_turn_and_failed_audio_cannot_authorize_a_reply() {
 #[test]
 fn broken_wire_audio_cannot_use_the_previous_transcript_or_a_partial_turn() {
     for kind in [InvalidInput::Append, InvalidInput::Commit] {
+        let append = matches!(kind, InvalidInput::Append);
         let d = Driver::new(all());
         manual(&d);
         commit(&d, 512);
@@ -56,7 +57,7 @@ fn broken_wire_audio_cannot_use_the_previous_transcript_or_a_partial_turn() {
                 },
             )
             .unwrap();
-        if matches!(kind, InvalidInput::Append) {
+        if append {
             commit(&d, 512);
         }
         d.send(reply(json!({})));

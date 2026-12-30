@@ -289,6 +289,9 @@ pub(super) struct Playback {
     pub completed: bool,
     pub private: bool,
     pub prefix: usize,
+    // A player can drain a passage before the converter releases its tail.
+    // Keep this one exact (frame, text byte) pair across later corrections.
+    pub drained: Option<(usize, usize)>,
     pub samples: usize,
     pub sentences: Vec<(String, usize)>,
 }
@@ -305,6 +308,7 @@ impl Playback {
             completed: false,
             private: false,
             prefix: 0,
+            drained: None,
             samples: 0,
             sentences: Vec::new(),
         }
@@ -338,6 +342,11 @@ impl Playback {
 
     pub fn offset(&self, heard: Heard) -> Option<(usize, u64)> {
         let rate = u64::from(self.rate);
+        if let (Heard::Millis(ms), Some((n, _))) = (heard, self.drained)
+            && ms == (n as u64 * 1000).div_ceil(rate)
+        {
+            return Some((n, ms));
+        }
         let requested = match heard {
             Heard::Samples(n) => n,
             Heard::Millis(ms) => ms.saturating_mul(rate) / 1000,
@@ -352,10 +361,14 @@ impl Playback {
         Some((frames as usize, ms))
     }
 
+    pub fn passage_start(&self) -> usize {
+        self.sentences.iter().rev().nth(1).map_or(0, |s| s.1)
+    }
+
     /// A cancelled synthesis has no final sample count. Bound the speaking
     /// rate in both characters and words for compact scripts.
     pub fn unfinished(&mut self) {
-        let before = self.sentences.iter().rev().nth(1).map_or(0, |s| s.1);
+        let before = self.passage_start();
         if let Some((text, end)) = self.sentences.last_mut() {
             let rate = self.rate as usize;
             let estimate =
@@ -367,8 +380,19 @@ impl Playback {
     /// Estimate a whole-word boundary inside the last audible sentence.
     pub fn heard(&self, frames: usize) -> String {
         let heard = frames.min(self.samples);
+        let source = || {
+            self.sentences
+                .iter()
+                .map(|(s, _)| s.as_str())
+                .collect::<String>()
+        };
+        if let Some((drain, bytes)) = self.drained
+            && heard == drain
+        {
+            return source()[..bytes].trim().to_owned();
+        }
         if self.completed && heard == self.samples {
-            return self.sentences.iter().map(|(s, _)| s.as_str()).collect();
+            return source();
         }
         let mut out = String::new();
         let mut start = 0;

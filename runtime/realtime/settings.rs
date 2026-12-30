@@ -629,6 +629,12 @@ impl Serialize for Description {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut session = self.models.fields();
         self.write_parameters(&mut session);
+        if let Some(voice) = &self.settings.voice {
+            session["streaming"] = json!({"say":true, "tts":voice.incremental()});
+        }
+        if let Some(stt) = &self.models.stt {
+            session["streaming"]["stt"] = stt.incremental().into();
+        }
         session["id"] = self.id.clone().into();
         session["position"] = self.position.clone().into();
         session["type"] = "realtime".into();

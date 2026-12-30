@@ -349,6 +349,7 @@ impl Game {
         // A newly matched physical press supersedes the old hold on the same grant.
         b.end_hold(now);
         b.new_input(host, seq, Interrupt::NewInput, now)?;
+        host.session().discard_clip_preview();
         if !b.usable(Instant::now()) || !b.voice.armed() {
             b.cancelled(seq, Instant::now());
             return Ok(false);
@@ -381,6 +382,14 @@ impl Game {
             && let Some(seq) = b.voice.held
         {
             b.queue(seq, json!({"type":"capture_limit"}), Instant::now());
+        }
+    }
+
+    pub(crate) fn preview(&self, session: &Session, pcm: &[i16]) {
+        if self.talk_until().is_some()
+            && let Some(seq) = self.binding.as_ref().and_then(|b| b.voice.held)
+        {
+            session.preview_clip(&seq.to_string(), pcm);
         }
     }
 

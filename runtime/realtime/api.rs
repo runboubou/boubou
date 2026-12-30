@@ -32,6 +32,11 @@ pub enum Command {
         after: Option<String>,
     },
     Reply(Response),
+    /// Supply more text for an open line. None seals the line.
+    Say {
+        response_id: String,
+        text: Option<String>,
+    },
     Cancel {
         target: Option<Target>,
         stopped: Option<bool>,
@@ -49,11 +54,12 @@ pub enum Command {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub enum InvalidInput {
     User,
     Append,
     Commit,
+    Say(Option<String>),
 }
 
 #[derive(Debug)]
@@ -112,6 +118,14 @@ pub enum Output {
     Stopped {
         item_id: String,
         at_ms: u64,
+    },
+    /// Replace the whole draft, including when the replacement is empty.
+    Interim {
+        item_id: String,
+        text: String,
+    },
+    Discarded {
+        item_id: String,
     },
     Transcript {
         item_id: String,

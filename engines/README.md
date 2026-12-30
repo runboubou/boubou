@@ -10,6 +10,7 @@
 | Detection | `earshot:1.2` | `earshot` | Built in | Speech spans from a mono 16 kHz PCM16 WAV |
 | Detection | `silero-vad:5` | `onnxruntime` | `boubou-onnx` | Speech spans from the same WAV format |
 | Detection | `smart-turn:3.2` | `onnxruntime` | `boubou-onnx` | Turn completion probability from the last eight seconds |
+| Transcription | [`zipformer2:en`](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/tree/672fbf1b30579d6585301139bb363f42a0ad4a24) | `onnxruntime` | `boubou-onnx` | English, uppercase without punctuation. Live drafts and a final transcript. No language hint or detection. |
 | Transcription | `whisper-tiny`, `whisper-base`, `whisper-large-v3-turbo` | `whisper.cpp` | `boubou-whisper` | Final text with an optional language hint |
 | Transcription | `parakeet-tdt-0.6b-v3` | `onnxruntime` | `boubou-onnx` | Final text with automatic language detection |
 | Generation | Built-in Qwen3.5 or a [compatible GGUF](../runtime/models/README.md#gguf-text) | `llama.cpp` | `boubou-llama` | Text deltas. Qualified Qwen3.5 bindings also return function calls. |

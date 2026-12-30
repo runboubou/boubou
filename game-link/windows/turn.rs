@@ -95,6 +95,8 @@ pub(in crate::windows) trait Holds {
     fn session(&self) -> u64;
     fn permit(&mut self) -> &mut Option<PressPermit>;
     fn commit(&mut self, pcm: Vec<i16>) -> Result<()>;
+    /// All audio so far of a hold that is still open. A `commit` need not follow.
+    fn preview(&mut self, _pcm: &[i16]) {}
 
     fn begin_hold(
         &mut self,
@@ -116,6 +118,16 @@ pub(in crate::windows) trait Holds {
         let permit = PressPermit::new(press);
         *self.permit() = Some(permit.clone());
         Ok(Some(permit))
+    }
+
+    /// Offers what the open hold of `press` has taken, cut off where its recording would be.
+    fn preview_hold(&mut self, hold: &Hold, press: Press) {
+        let permit = self.permit().as_ref();
+        if permit.is_some_and(|permit| permit.press() == press && !permit.revoked())
+            && let Some(samples) = hold.taken(press)
+        {
+            self.preview(&samples[..samples.len().min(MAX_TURN_SAMPLES)]);
+        }
     }
 
     fn send_recording(
@@ -198,6 +210,10 @@ impl<H: Host> Holds for Talker<'_, H> {
 
     fn commit(&mut self, pcm: Vec<i16>) -> Result<()> {
         self.game.commit(self.host.session(), pcm)
+    }
+
+    fn preview(&mut self, pcm: &[i16]) {
+        self.game.preview(self.host.session(), pcm);
     }
 }
 
@@ -325,6 +341,8 @@ impl Sink for FakeSink {
 pub(in crate::windows) struct Script {
     pub(in crate::windows) expected: Option<PressPermit>,
     pub(in crate::windows) recordings: Vec<Vec<i16>>,
+    /// The last audio offered from an open hold.
+    pub(in crate::windows) previewed: Vec<i16>,
     pub(in crate::windows) log: Vec<&'static str>,
     /// Refuses each press at the last moment.
     pub(in crate::windows) refuses: bool,
@@ -348,6 +366,10 @@ impl Holds for Script {
         self.log.push("sent");
         self.recordings.push(pcm);
         Ok(())
+    }
+    fn preview(&mut self, pcm: &[i16]) {
+        self.previewed.clear();
+        self.previewed.extend_from_slice(pcm);
     }
 }
 

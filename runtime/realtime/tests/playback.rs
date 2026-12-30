@@ -331,6 +331,7 @@ fn leading_symbols_survive_a_full_drain_without_invalidating_dependent_work() {
     let d = Driver::new(all());
     let (g, _) = d.begin(json!({"user_text":"question"}));
     let text = "😊\n\nHello.";
+    assert!(d.finish(&g, ResultPart::Text("\n ".into())).is_empty());
     let events = d.finish(&g, ResultPart::Text(text.into()));
     let item = one!(events,Output::Delta{item_id,..}=>item_id.clone());
     d.finish(&g, ResultPart::Finished(Finish::Stop));
@@ -651,5 +652,194 @@ fn sixteen_khz_sentence_boundaries_include_the_resampler_lookahead() {
             one!(events,Output::Truncated{text,..}=>text.as_str()),
             expected
         );
+    }
+}
+
+#[test]
+fn fragments_and_cancel_pass_queued_edits_and_history_keeps_the_heard_prefix() {
+    for cancel in [false, true] {
+        let d = Driver::new(all());
+        d.insert("question");
+        let line = d.open(Some(&d.session.position()));
+        assert!(d.send(record("next")).is_empty());
+        let queued = reply(json!({"conversation":"none","say":{"stream":true}}));
+        assert!(d.submit("queued", queued).is_empty());
+
+        let events = d.send(fragment(&line, Some("Alpha beta gamma delta. ")));
+        let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+        d.speak(&d.voice().0, vec![1; 48000]);
+        let (last, status) = if cancel {
+            let target = Some(Target::Response(line.clone()));
+            let stopped = Some(false);
+            (Command::Cancel { target, stopped }, Status::Cancelled)
+        } else {
+            (fragment(&line, None), Status::Completed)
+        };
+        done(&d.send(last), status);
+
+        let events = d.count(20);
+        recorded(&events);
+        let next = created(&events);
+        d.send(fragment(&next, Some("Aside")));
+        d.send(fragment(&next, None));
+        let events = d.speak(&d.voice().0, vec![1; 2400]);
+        assert_eq!(done(&events, Status::Completed), "Aside");
+
+        d.send(report(&item, Heard::Samples(24000)));
+        let (_, p) = d.begin(json!({}));
+        assert_eq!(contents(&p), ["question", "Alpha beta", "next"]);
+    }
+}
+
+#[test]
+fn reporting_playback_cannot_hide_a_silent_second_passage() {
+    let d = Driver::new(all());
+    d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+    let line = d.open(None);
+    let events = d.send(fragment(&line, Some("First. Second.")));
+    let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+    d.send(fragment(&line, None));
+    d.speak(&d.voice().0, vec![1; 24000]);
+    d.send(report(&item, Heard::Samples(100)));
+    let events = d.finish(&d.voice().0, ResultPart::Spoken);
+    done(&events, Status::SpeechFailed("inference_failed"));
+}
+
+#[test]
+fn a_pause_between_fragments_keeps_sixteen_khz_audio_continuous() {
+    let samples = |events: Vec<Event>| -> Vec<i16> {
+        let pcm = events.into_iter().filter_map(|e| match e.kind {
+            Output::Audio { pcm, .. } => Some(pcm),
+            _ => None,
+        });
+        pcm.flatten().collect()
+    };
+    let d = Driver::new(all());
+    d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+    let pcm: Vec<i16> = (0..24000).map(|i| i % 50 * 400).collect();
+    d.send(reply(json!({"conversation":"none","say":"First. Second."})));
+    let (voice, _) = d.voice();
+    let mut whole = d.finish(&voice, ResultPart::Pcm(pcm.clone()));
+    whole.extend(d.speak(&voice, pcm.clone()));
+
+    let line = d.open(None);
+    let mut events = Vec::new();
+    for text in ["First. ", "Second. "] {
+        d.send(fragment(&line, Some(text)));
+        events.extend(d.speak(&d.voice().0, pcm.clone()));
+    }
+    events.extend(d.send(fragment(&line, None)));
+    assert_eq!(done(&events, Status::Completed), "First. Second. ");
+    assert_eq!(samples(events), samples(whole));
+
+    // The converter still holds this passage's tail when the player reports.
+    let line = d.open(None);
+    let events = d.send(fragment(&line, Some("Alpha. ")));
+    let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+    d.speak(&d.voice().0, pcm);
+    let events = d.send(report(&item, Heard::Samples(u64::MAX)));
+    one!(events, Output::Truncated { text, .. } => assert_eq!(text, "Alpha."));
+}
+
+#[test]
+fn cancelling_an_unread_end_excludes_the_resampler_tail() {
+    let d = Driver::new(all());
+    d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+    let line = d.open(None);
+    let events = d.send(fragment(&line, Some("Alpha. ")));
+    let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+    let events = d.speak(&d.voice().0, vec![1; 24000]);
+    let sent = one!(events, Output::Audio { pcm, .. } => pcm.len());
+    assert!(sent < 16000);
+    d.session.send(None, fragment(&line, None)).unwrap();
+    let events = d.cancel();
+    done(&events, Status::Cancelled);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, Output::Audio { .. }))
+    );
+    let events = d.send(report(&item, Heard::Samples(sent as u64)));
+    one!(events, Output::Truncated { text, audio_end_ms, .. } => {
+        assert_eq!(text, "Alpha.");
+        assert_eq!(*audio_end_ms, (sent as u64).div_ceil(16));
+    });
+}
+
+#[test]
+fn a_mid_passage_report_uses_the_real_duration_when_it_becomes_known() {
+    let d = Driver::new(all());
+    let line = "Alpha beta gamma delta.";
+    let events = d.send(reply(json!({"say":line,"after":d.session.position()})));
+    let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+    let (voice, _) = d.voice();
+    d.finish(&voice, ResultPart::Pcm(vec![1; 48000]));
+    d.send(report(&item, Heard::Millis(2000)));
+    let events = d.speak(&voice, vec![1; 48000]);
+    assert_eq!(done(&events, Status::Completed), "Alpha beta");
+    let position = d.session.position();
+    d.send(report(&item, Heard::Millis(2000)));
+    assert_eq!(d.session.position(), position);
+    let (_, p) = d.continuation();
+    assert_eq!(contents(&p), ["Alpha beta"]);
+}
+
+#[test]
+fn a_playback_report_freezes_the_words_without_moving_the_next_passage() {
+    for more in [true, false] {
+        let d = Driver::new(all());
+        d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+        let line = d.open(Some(&d.session.position()));
+        let events = d.send(fragment(&line, Some("Alpha beta gamma delta. ")));
+        let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+        d.speak(&d.voice().0, vec![1; if more { 24000 } else { 300 }]);
+        let events = d.send(report(&item, Heard::Millis(u64::MAX)));
+        let (heard, ms) = one!(events, Output::Truncated { text, audio_end_ms, .. } =>
+            (text.clone(), *audio_end_ms));
+        assert_eq!(heard, "Alpha beta gamma delta.");
+        if more {
+            d.send(fragment(
+                &line,
+                Some("I am here to tell you what happened today. "),
+            ));
+            d.speak(&d.voice().0, vec![1; 300]);
+        }
+        let events = d.send(fragment(&line, None));
+        let answer = done(&events, Status::Completed);
+        let position = d.session.position();
+        let events = d.send(report(&item, Heard::Millis(ms)));
+        one!(events, Output::Truncated { text, .. } => assert_eq!(text, &heard));
+        assert_eq!(d.session.position(), position);
+        if more {
+            let events = d.send(report(&item, Heard::Millis(1000)));
+            one!(events, Output::Truncated { text, .. } => assert_eq!(text, &heard));
+        }
+        assert_eq!(answer, heard);
+        let (_, prompt) = d.continuation();
+        assert_eq!(contents(&prompt), [heard.as_str()]);
+    }
+}
+
+#[test]
+fn a_drain_just_before_the_worker_finishes_keeps_the_last_word() {
+    for (rate, text) in [
+        (16000, "Please take your seat"),
+        (24000, "Please take your seat "),
+    ] {
+        let d = Driver::new(all());
+        d.update(json!({"audio":{"output":{"format":{"rate":rate}}}}));
+        let line = d.open(Some(&d.session.position()));
+        let events = d.send(fragment(&line, Some(text)));
+        let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+        d.send(fragment(&line, None));
+        let (voice, _) = d.voice();
+        d.finish(&voice, ResultPart::Pcm(vec![1; 24000]));
+        let events = d.send(report(&item, Heard::Millis(u64::MAX)));
+        let ms = one!(events, Output::Truncated { audio_end_ms, .. } => *audio_end_ms);
+        let events = d.finish(&voice, ResultPart::Spoken);
+        assert_eq!(done(&events, Status::Completed), "Please take your seat");
+        let position = d.session.position();
+        d.send(report(&item, Heard::Millis(ms)));
+        assert_eq!(d.session.position(), position);
     }
 }

@@ -25,6 +25,10 @@ impl Input {
         matches!(self.command(), Some(Command::Append(_)))
     }
 
+    pub(super) fn recognition(&self) -> bool {
+        matches!(self, Input::Capture(_)) || matches!(self.command(), Some(Command::Transcribe(_)))
+    }
+
     fn capture_boundary(&self, settings: &Settings) -> bool {
         match self.command() {
             Some(Command::Commit { .. } | Command::Clear) => true,
@@ -94,6 +98,7 @@ impl State {
     pub(super) fn blocked(&self, input: &Input) -> bool {
         if self.preparing.is_some()
             || self.recognition.is_some()
+            || (input.recognition() && self.advancing())
             || matches!(input, Input::Listening)
             || (input.audio() && self.checking.is_some())
         {
@@ -139,10 +144,11 @@ impl State {
                 .recognition
                 .as_ref()
                 .is_some_and(|r| r.capture.request.as_deref() == Some(id))
-            || self
-                .waiting
-                .iter()
-                .any(|i| matches!(i, Input::Request(r) if r.id.as_deref() == Some(id)))
+            || self.waiting.iter().any(|i| match i {
+                Input::Request(r) => r.id.as_deref() == Some(id),
+                Input::Capture(c) => c.request.as_deref() == Some(id),
+                _ => false,
+            })
             || self.events.iter().any(|e| e.request.as_deref() == Some(id))
     }
 
@@ -172,7 +178,14 @@ impl State {
             match &request.command {
                 // Never retain control behind a resize or a blocked writer.
                 // Changed playback makes an in-flight count stale.
-                Command::Cancel { .. } | Command::Playback { .. } => {
+                // An edit may itself be waiting for the line to end.
+                Command::Cancel { .. }
+                | Command::Playback { .. }
+                | Command::Say { .. }
+                | Command::Invalid {
+                    input: InvalidInput::Say(_),
+                    ..
+                } => {
                     return self.dispatch(input, 0);
                 }
                 Command::Update(edit) if edit.changes_offers(&self.settings) => {
@@ -330,6 +343,7 @@ impl State {
         }
         match input {
             Input::Capture(c) => {
+                self.preview.take_if(|p| p.matches(&c));
                 self.barrier(at, "input_audio_transcription_failed");
                 self.emit(
                     c.request,
@@ -346,6 +360,7 @@ impl State {
                     match req.command {
                         Command::Commit { .. } => self.reject_audio(InvalidInput::Commit),
                         Command::Append(_) => self.reject_audio(InvalidInput::Append),
+                        Command::Transcribe(_) => self.discard_clip(req.id.as_ref()),
                         Command::Invalid { input, .. } => self.reject_audio(input),
                         _ => (),
                     }
@@ -413,7 +428,7 @@ impl State {
     pub(super) fn clear_audio(&mut self) {
         self.stop_listening();
         self.audio = Buffer::default();
-        self.speech = None;
+        self.discard_preview();
     }
 
     pub(super) fn append(&mut self, pcm: Vec<i16>, position: usize) -> Result<()> {
@@ -490,9 +505,12 @@ impl State {
     }
 
     fn stop_speech(&mut self, at_ms: u64) {
-        if let Some(item_id) = self.speech.take() {
+        if self.settings.detect.is_some()
+            && let Some(item_id) = self.speech.clone()
+        {
             self.emit(None, Output::Stopped { item_id, at_ms });
         }
+        self.discard_preview();
     }
 
     pub(super) fn invalidate_audio(&mut self) {
@@ -513,14 +531,18 @@ impl State {
                 let mut capture = self.capture(pcm, ReplyMode::Manual, request, prior);
                 // The commit carries its own request ID in addition to the buffered audio.
                 capture.bytes += bytes;
-                if at == 0 {
+                if at == 0 && !self.advancing() {
                     self.recognize(capture);
+                } else if at == 0 {
+                    // This commit already owns the next recognition slot.
+                    // Later queued edits cannot consume its admission.
+                    self.waiting.push_front(Input::Capture(capture));
                 } else {
                     self.enqueue(Input::Capture(capture), at);
                 }
             }
             Err(code) => {
-                self.speech = None;
+                self.discard_preview();
                 self.waiting
                     .insert(at, Input::Failed("input_audio_transcription_failed"));
                 self.refuse(request, code, "audio");
@@ -567,7 +589,13 @@ impl State {
     }
 
     pub(super) fn recognize(&mut self, mut capture: Capture) {
-        let work = Work::Recognize(std::mem::take(&mut capture.pcm), capture.language.take());
+        let work = self
+            .preview
+            .take_if(|p| p.matches(&capture))
+            .and_then(|p| p.finish(&mut capture.pcm))
+            .unwrap_or_else(|| {
+                Work::Recognize(std::mem::take(&mut capture.pcm), capture.language.take())
+            });
         match self.jobs.submit(work) {
             Ok(ticket) => self.recognition = Some(Recognition { ticket, capture }),
             Err(_) => self.transcribed(capture, ResultPart::Failed),

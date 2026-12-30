@@ -7,7 +7,7 @@ use crate::{
     models::catalog::{Model, Selection},
     platform,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::{FileExt as _, OpenOptionsExt};
@@ -334,7 +334,7 @@ fn adapter(record: &File) -> Result<Option<[u8; 16]>> {
     match record.read_at(&mut raw, ADAPTER)? {
         0 => Ok(None),
         16 => Ok(Some(raw)),
-        _ => bail!("Invalid GPU record"),
+        _ => anyhow::bail!("Invalid GPU record"),
     }
 }
 
@@ -344,7 +344,7 @@ fn adapter(record: &File) -> Result<Option<u64>> {
     match record.seek_read(&mut raw, ADAPTER)? {
         0 => Ok(None),
         8 => Ok(Some(u64::from_le_bytes(raw))),
-        _ => bail!("Invalid GPU record"),
+        _ => anyhow::bail!("Invalid GPU record"),
     }
 }
 
@@ -536,7 +536,7 @@ fn lock(folder: &Path, active: &dyn Fn() -> Result<()>) -> Result<File> {
         }
         active()?;
         if Instant::now() >= until {
-            bail!(Unavailable::Busy);
+            return Err(Unavailable::Busy).context("Timed out waiting for worker memory records");
         }
         std::thread::sleep(Duration::from_millis(10));
     }

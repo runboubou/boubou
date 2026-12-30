@@ -253,6 +253,12 @@ impl Item {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum Say {
+    Text(String),
+    Stream,
+}
+
 #[derive(Default, Debug)]
 pub struct Response {
     pub(super) after: Option<String>,
@@ -260,7 +266,7 @@ pub struct Response {
     pub(super) context: Vec<Item>,
     pub(super) input: Option<Vec<Item>>,
     pub(super) isolated: bool,
-    pub(super) say: Option<String>,
+    pub(super) say: Option<Say>,
     pub(super) metadata: Value,
     pub(super) settings: Update,
 }
@@ -344,7 +350,16 @@ impl TryFrom<Value> for Response {
             None => Value::Null,
             _ => return Err("metadata"),
         };
-        if let Some(say) = text(fields.remove("say"), "say")? {
+        if let Some(value) = fields.remove("say") {
+            let say = match value {
+                Value::String(s) if !s.trim().is_empty() => Say::Text(s),
+                Value::Object(opts)
+                    if opts.len() == 1 && opts.get("stream") == Some(&Value::Bool(true)) =>
+                {
+                    Say::Stream
+                }
+                _ => return Err("say"),
+            };
             if !isolated && after.is_none() {
                 return Err("after");
             }

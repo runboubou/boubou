@@ -1,6 +1,6 @@
 use super::*;
 use crate::activity::{Activity, Source};
-use std::env;
+use std::{env, sync::atomic::AtomicUsize};
 
 #[cfg(unix)]
 #[test]
@@ -332,12 +332,35 @@ fn the_speech_lock_deadline_only_applies_while_waiting() -> Result<()> {
     };
     let activity = Activity::default();
     let operation = activity.admit(Source::Http, None).unwrap();
-    let held = download::preparation_lock(&cache.join("qwen"))?;
+    static NOTICES: AtomicUsize = AtomicUsize::new(0);
+    listen(|message| {
+        if message.starts_with("Waiting") {
+            NOTICES.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let held = download::preparation_lock(&inventory.root)?;
+    let error = operation.run(prepare);
     assert!(matches!(
-        operation.run(prepare).downcast_ref(),
+        error.downcast_ref(),
         Some(crate::Unavailable::Busy)
     ));
     assert_eq!(activity.snapshot().entries[0].phase, Phase::Waiting);
+    assert_eq!(NOTICES.load(Ordering::Relaxed), 0);
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("model files") && !message.contains("worker"),
+        "{message}"
+    );
+    let checks = std::cell::Cell::new(0);
+    let error = download::retain(&inventory.root, &|| {
+        checks.set(checks.get() + 1);
+        ensure!(checks.get() < 3, crate::Cancelled);
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(error.is::<crate::Cancelled>());
+    assert_eq!(NOTICES.load(Ordering::Relaxed), 1);
     drop(held);
     assert!(matches!(
         prepare().downcast_ref(),

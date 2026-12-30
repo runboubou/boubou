@@ -92,6 +92,10 @@ pub(super) fn reply(
     if timeout_ms.is_some_and(|ms| !background || !(1..=MAX).contains(&ms)) {
         return Err("timeout_ms");
     }
+    // The mailbox has no follow-up messages to complete a line.
+    if raw["say"].is_object() {
+        return Err("say");
+    }
     Response::try_from(raw)
 }
 
