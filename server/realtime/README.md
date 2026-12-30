@@ -137,7 +137,7 @@ The correction sets the heard prefix that history keeps. It can follow cancellat
 
 To cancel one item, add `request_id` for a pending clip or reply, or `response_id` for a created reply. On `response.cancel`, `stopped: false` cancels without marking an explicit stop. It is the default while the user is speaking. Committed user input survives cancellation. A stop during recognition prevents the reply without marking that input cancelled.
 
-If you cancel a request by ID before `response.created`, expect an `error` with `response_cancelled` and no `response.done`. Cancelling an `input_audio.transcribe` clip returns an `error` with `transcription_cancelled`. Both errors identify the original request in `error.event_id`.
+A reply cancelled before admission ends with an `error` carrying `response_cancelled`. The server may already have admitted the reply even if you have yet to receive `response.created`. In that case, expect `response.created` followed by `response.done` and check its status. A cancelled `input_audio.transcribe` clip ends with an `error` carrying `transcription_cancelled`. Both errors identify the original request in `error.event_id`.
 
 ### Stop wording
 

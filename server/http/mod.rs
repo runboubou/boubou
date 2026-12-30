@@ -27,10 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(test)]
-use std::{
-    fs,
-    sync::mpsc::{self, Receiver},
-};
+use std::{fs, sync::mpsc};
 
 mod access;
 #[cfg(unix)]
