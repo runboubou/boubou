@@ -423,6 +423,7 @@ impl Format {
 // Some templates silently drop unsupported roles or earlier turns.
 fn after_history<'a>(source: &str, text: &'a str, messages: &[Message<'_>]) -> Result<&'a str> {
     let mut rest = text;
+    let mut suffix = text;
     for msg in messages {
         let mut content = msg.content.trim();
         // A template can consume its own system switches. The surrounding
@@ -448,12 +449,17 @@ fn after_history<'a>(source: &str, text: &'a str, messages: &[Message<'_>]) -> R
         let (_, tail) = rest
             .split_once(content)
             .context("Incomplete chat history")?;
-        // A template may put the instructions inside the last user turn.
+        // Instructions may come before or inside the last user turn. The
+        // assistant prefix must follow both, even when a short turn also
+        // occurs inside the instructions.
+        if tail.len() < suffix.len() {
+            suffix = tail;
+        }
         if msg.role != "system" {
             rest = tail;
         }
     }
-    Ok(rest)
+    Ok(suffix)
 }
 
 // Match the model's local date format. Only allow plain strftime

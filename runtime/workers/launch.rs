@@ -467,7 +467,7 @@ impl Executor {
             && self.files.check_probe(model).is_err()
             && self.files.can_reuse(model, true)
         {
-            self.pool.reap_probes();
+            self.pool.reap_finished();
             budget::check(
                 Peak::new(model, llama::PROBE_MEMORY),
                 budget::Target::default(),
@@ -497,7 +497,7 @@ impl Executor {
     ) -> Result<()> {
         let idle = request.and_then(|_| self.idle_pool());
         let owner = idle.as_deref().unwrap_or(&self.pool);
-        owner.reap_probes();
+        owner.reap_finished();
         // Before reclaiming for a probe, check that the full request could fit.
         if let (Some(needed), Some(pool)) = (request, idle.as_deref()) {
             budget::check(
@@ -693,6 +693,14 @@ mod tests {
         assert!(executor.pool.loaded(&idle));
         active(model.peak())?;
         assert!(!executor.pool.loaded(&idle));
+
+        // A dead idle worker still owns a reservation until the pool reaps it.
+        let mut exited = reserved_reader(&idle, 1)?;
+        budget::shrink(exited.reservation(), u64::MAX)?;
+        exited.stop()?;
+        executor.pool.acquire(&idle, 1, || Ok(exited))?.release();
+        executor.check_preparation(&model, &check)?;
+        executor.probe(&model, &file, &check)?;
         Ok(())
     }
 

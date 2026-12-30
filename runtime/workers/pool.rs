@@ -192,17 +192,13 @@ impl Pool {
         entry.pending = Some(check);
     }
 
-    pub(super) fn reap_probes(&self) {
+    // Only the thread that took the check can free the slot. Never repeat the
+    // stop signal: the original process group number may have been reused.
+    fn reap(&self) {
         self.retiring_probes
             .lock()
             .unwrap()
             .retain_mut(|s| !s.exited());
-    }
-
-    // Only the thread that took the check can free the slot. Never repeat the
-    // stop signal: the original process group number may have been reused.
-    fn reap(&self) {
-        self.reap_probes();
         let pending: Vec<_> = self
             .entries
             .lock()

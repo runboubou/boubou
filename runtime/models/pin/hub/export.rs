@@ -178,9 +178,10 @@ fn quant_label(label: &str) -> bool {
         || matches!(mix, "mxfp4" | "iq4_nl_4_4" | "iq4_nl_4_8" | "iq4_nl_8_8")
         || mix.split_once('_').is_some_and(|(bits, rest)| {
             matches!(bits.as_bytes(), [b'q', b'1'..=b'8'])
-                && rest
-                    .split('_')
-                    .all(|s| matches!(s, "k" | "s" | "m" | "l" | "xl" | "0" | "4" | "8"))
+                && (rest == "k_p"
+                    || rest
+                        .split('_')
+                        .all(|s| matches!(s, "k" | "s" | "m" | "l" | "xl" | "0" | "4" | "8")))
         })
 }
 

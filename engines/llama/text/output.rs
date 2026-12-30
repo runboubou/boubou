@@ -265,6 +265,23 @@ mod tests {
     }
 
     #[test]
+    fn a_system_switch_must_not_make_the_user_match_the_instructions() -> Result<()> {
+        let source = "{% for m in messages %}{{m.content}}|{% endfor %}assistant:{% if '/no_think' not in messages[0].content %}<think>{% endif %}";
+        let chat = with_tokens(source, &[(Control, "</s>"), (Control, "</think>")])?;
+        for text in ["Hi", "Go"] {
+            let request = prompt(vec![
+                json!({"role":"system","content":"Hi /no_think <think>"}),
+                json!({"role":"user","content":text}),
+            ]);
+            let (_, reply) = chat.prepare(&request)?;
+            let (stop, text) = reply.replay(&[(Normal, "Blue")])?;
+            assert!(matches!(stop, Finish::Stop));
+            assert_eq!(text, "Blue");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_mandatory_thought_needs_a_reserved_closing_token() -> Result<()> {
         let source = "{{ messages[0].content }}{% if add_generation_prompt %}[|assistant|]<thought>\n{% endif %}";
         assert!(template(source).is_err());

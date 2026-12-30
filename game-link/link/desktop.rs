@@ -229,6 +229,11 @@ impl Game {
         }
         match b.files {
             Files::Probing | Files::Preparing => match b.operation.as_ref().map(Operation::phase) {
+                Some(Phase::Idle | Phase::Waiting)
+                    if matches!(b.deferred, Some((_, Waiting::Memory))) =>
+                {
+                    Waiting::Memory
+                }
                 Some(Phase::Idle) => self.waiting,
                 Some(Phase::Waiting) if b.files == Files::Probing => Waiting::Busy,
                 phase => phase.map_or(Waiting::Resource, Waiting::preparing),
@@ -296,7 +301,7 @@ impl Game {
             !b.activated
                 && (b.usable(Instant::now())
                     || b.prepare_only() && b.operation.is_some() && b.heard.elapsed() < STALE)
-                && matches!(b.deferred, Some((_, Waiting::Memory)))
+                && self.pending(Waiting::Resource) == Waiting::Memory
         })
     }
 }
@@ -417,7 +422,8 @@ impl DesktopGroup {
         } else {
             Files::Preparing
         };
-        b.deferred = None;
+        // A retry is still waiting for memory until verification makes progress.
+        b.deferred = b.deferred.filter(|(_, reason)| *reason == Waiting::Memory);
         Some((
             b.host.clone(),
             b.setup.as_ref().ok()?.models.clone(),
@@ -432,7 +438,11 @@ impl DesktopGroup {
     pub(crate) fn finish_files(&mut self, host: &str, result: Waiting) -> Option<&mut Game> {
         let game = self.file_game(host)?;
         match result {
-            Waiting::FilesReady => game.binding.as_mut()?.files = Files::Ready,
+            Waiting::FilesReady => {
+                let binding = game.binding.as_mut()?;
+                binding.files = Files::Ready;
+                binding.deferred = None;
+            }
             Waiting::Busy => {
                 game.request_files();
                 game.defer(Waiting::Transfer);
