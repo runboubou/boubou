@@ -43,6 +43,9 @@ pub fn home() -> Result<PathBuf> {
 /// asking for admission to a release the installer still owns.
 pub fn trial() -> Result<()> {
     let program = env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    let trial = File::open(program.parent().unwrap())?;
+    #[cfg(target_os = "macos")]
     let trial = File::open(&program)?;
     trial.try_lock_shared()?;
     boubou_runtime::installation::pin_desktop(&trial)?;

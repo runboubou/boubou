@@ -170,35 +170,24 @@ impl Setup {
             }
             Err(error) => return Err(error.into()),
         };
-        let authorize = || {
-            env::current_exe()
-                .map_err(anyhow::Error::from)
-                .and_then(|setup| boubou_desktop::install::authorize(&setup))
-                .map_err(|_| Trouble::Verify)
-        };
-        let mut replacing_pending = false;
+        let change = pending(&reserved).map_err(|_| Trouble::Unchanged)?;
         let mut owner = None;
-        if pending(&reserved)
-            .map_err(|_| Trouble::Unchanged)?
-            .is_some()
-        {
+        if let Some(update) = change {
             owner = Some(Owner::take(&self.data)?);
-            match self.finish(&reserved) {
-                Ok(()) => {}
-                Err(Trouble::Verify) => {
-                    // A fresh authorized Setup can replace a withdrawn first
-                    // install without ever opening it or admitting readers.
-                    authorize()?;
-                    self.isolate().map_err(|_| Trouble::Unfinished)?;
-                    replacing_pending = true;
-                }
-                Err(error) => return Err(error),
+            if update {
+                self.finish(&reserved)?;
+            } else {
+                // A fresh verified Setup can supersede a withdrawn first
+                // install without ever admitting the uncommitted version.
+                Self::authorize()?;
+                self.isolate().map_err(|_| Trouble::Unfinished)?;
             }
         }
         let before = installed(&self.app).map_err(|_| Trouble::Unchanged)?;
         if let Some(version) = before.as_ref().filter(|version| **version >= own) {
             if self.starts(version, &reserved) {
-                self.register(false).map_err(|_| Trouble::Unchanged)?;
+                self.register(version, false)
+                    .map_err(|_| Trouble::Unchanged)?;
                 drop((owner, reserved));
                 self.open();
                 return Ok(());
@@ -214,8 +203,8 @@ impl Setup {
         if !update && self.app.exists() && !self.is_leftover() {
             return Err(Trouble::Unchanged);
         }
-        if !replacing_pending {
-            authorize()?;
+        if change != Some(false) {
+            Self::authorize()?;
         }
         let owner = match owner {
             Some(owner) => owner,
@@ -226,15 +215,7 @@ impl Setup {
         }
         let result = if self.set_aside(&reserved, update).is_err() {
             Err(Trouble::Unchanged)
-        } else if self.velopack(&reserved).is_ok()
-            && installed(&self.app).is_ok_and(|version| version.as_ref() == Some(&own))
-            && self.starts(&own, &reserved)
-            && self.register(false).is_ok()
-            // A version counts only once it is on disk, or a power cut could leave empty files.
-            && patient(|| flush(&self.app)).is_ok()
-            && flush_registry().is_ok()
-            && (!update || self.retire(&self.previous).is_ok())
-        {
+        } else if self.deploy(&reserved, &own) && (!update || self.retire(&self.previous).is_ok()) {
             Ok(())
         } else if update {
             Err(Trouble::WentBack)
@@ -251,6 +232,26 @@ impl Setup {
         drop((owner, reserved));
         self.open();
         result
+    }
+
+    fn authorize() -> Result<(), Trouble> {
+        env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|setup| boubou_desktop::install::authorize(&setup))
+            .map_err(|_| Trouble::Verify)
+    }
+
+    fn deploy(&self, reserved: &File, own: &Version) -> bool {
+        self.velopack(reserved).is_ok()
+            // Velopack registers its own uninstaller last. Take over before
+            // the bounded worker trial so Settings observes the pending lock.
+            && crate::owner::register_uninstall(&self.app.join(APP)).is_ok()
+            && installed(&self.app).is_ok_and(|version| version.as_ref() == Some(own))
+            && self.starts(own, reserved)
+            && self.register(own, false).is_ok()
+            // A power cut before the flush could leave empty files.
+            && patient(|| flush(&self.app)).is_ok()
+            && flush_registry().is_ok()
     }
 
     /// Finishes a switch that was cut off, then starts BouBou. If BouBou runs already, only what
@@ -279,36 +280,39 @@ impl Setup {
 
     /// Goes back if the switch did not get to its end. Then nothing is left for the next sign-in.
     fn finish(&self, reserved: &File) -> Result<(), Trouble> {
-        let change = pending(reserved).map_err(|_| Trouble::Unfinished)?;
-        if let Some(update) = change {
-            if !update {
-                self.resume_first(reserved)?;
+        match pending(reserved).map_err(|_| Trouble::Unfinished)? {
+            Some(true) => self
+                .settle()
+                .and_then(|_| flush_registry())
+                .map_err(|_| Trouble::Unfinished)?,
+            Some(false) => {
+                // First launch has no known good predecessor. The hook can
+                // be interrupted before shortcuts, licenses or registration
+                // are complete. Recheck the saved Setup and replay its payload.
+                let saved = self.data.join(SETUP);
+                if !saved
+                    .symlink_metadata()
+                    .is_ok_and(|m| ordinary(&m) && m.is_file())
+                    || env::current_exe()
+                        .and_then(|p| p.canonicalize())
+                        .map_err(|_| Trouble::Verify)?
+                        != saved.canonicalize().map_err(|_| Trouble::Verify)?
+                {
+                    return Err(Trouble::Verify);
+                }
+                Self::authorize()?;
+                self.isolate().map_err(|_| Trouble::Unfinished)?;
+                let own =
+                    Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo checks its version");
+                if !self.deploy(reserved, &own) {
+                    self.reject_first().map_err(|_| Trouble::Unfinished)?;
+                    self.complete(reserved)?;
+                    return Err(Trouble::Removed);
+                }
             }
-            self.settle(update).map_err(|_| Trouble::Unfinished)?;
+            None => {}
         }
         self.complete(reserved)
-    }
-
-    fn resume_first(&self, reserved: &File) -> Result<(), Trouble> {
-        let Ok(Some(version)) = installed(&self.app) else {
-            return self.isolate().map_err(|_| Trouble::Unfinished);
-        };
-        // A power cut can outlive the original offer. A saved Setup is
-        // recovery material, not permission to activate its payload.
-        let saved = self.data.join(SETUP);
-        if version.to_string() != env!("CARGO_PKG_VERSION")
-            || !saved
-                .symlink_metadata()
-                .is_ok_and(|m| ordinary(&m) && m.is_file())
-            || boubou_desktop::install::authorize(&saved).is_err()
-        {
-            return Err(Trouble::Verify);
-        }
-        if self.starts(&version, reserved) {
-            patient(|| flush(&self.app)).map_err(|_| Trouble::Unfinished)
-        } else {
-            self.reject_first().map_err(|_| Trouble::Unfinished)
-        }
     }
 
     fn complete(&self, reserved: &File) -> Result<(), Trouble> {
@@ -318,21 +322,36 @@ impl Setup {
     }
 
     /// A cut can come between any two of these steps, so each run does all that apply.
-    fn settle(&self, update: bool) -> io::Result<()> {
-        if update && installed(&self.previous)?.is_some() {
+    fn settle(&self) -> io::Result<()> {
+        if installed(&self.previous)?.is_some() {
             self.put_back()?;
         }
         if let Some(version) = installed(&self.app)? {
-            // Installed apps in Windows Settings would keep the other version's number.
-            let number = format!("{}.{}.{}", version.major, version.minor, version.patch);
-            let _ = startup::write_text(INSTALLED, "DisplayVersion", number);
-            self.register(update)?;
+            self.register(&version, true)?;
         }
         Ok(())
     }
 
-    fn register(&self, recovering_update: bool) -> io::Result<()> {
-        crate::owner::register_uninstall(&self.app.join(APP))?;
+    fn register(&self, version: &Version, recovering_update: bool) -> io::Result<()> {
+        // The files and shortcut can survive a cut before Velopack writes
+        // Installed apps. Restore the entry before reopening admission.
+        let exe = self.app.join(APP);
+        crate::owner::register_uninstall(&exe)?;
+        startup::write_text(INSTALLED, "InstallLocation", &self.app)?;
+        startup::write_text(INSTALLED, "DisplayIcon", exe)?;
+        let number = format!("{}.{}.{}", version.major, version.minor, version.patch);
+        startup::write_text(INSTALLED, "DisplayVersion", number)?;
+        for field in ["DisplayName", "Publisher"] {
+            startup::write_text(INSTALLED, field, "BouBou")?;
+        }
+        for field in ["NoModify", "NoRepair"] {
+            startup::write(
+                INSTALLED,
+                field,
+                windows_sys::Win32::System::Registry::REG_DWORD,
+                &1u32.to_le_bytes(),
+            )?;
+        }
         match command::register(&self.data, &self.app.join("current")) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
             // An interrupted repair may return to a missing or damaged
@@ -807,7 +826,7 @@ mod tests {
                 setup.put_back()?;
                 assert_eq!(found(&setup.app).as_deref(), Some("1.0.0"));
             } else {
-                setup.resume_first(&reserved).unwrap();
+                setup.isolate()?;
                 assert!(!setup.app.exists());
             }
             mark(&reserved, None)?;

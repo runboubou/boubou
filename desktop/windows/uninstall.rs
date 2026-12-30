@@ -158,7 +158,13 @@ fn uninstall(request: Request) -> Result<(), Ended> {
         return Err(Ended::Busy);
     }
     super::package::check(&root, env!("CARGO_PKG_VERSION"), true).map_err(|_| Ended::Unchanged)?;
-    let manual = boubou_server::reserve_removal(&data).map_err(|_| Ended::Busy)?;
+    let removal = crate::Removal::reserve(&data, keep_models).map_err(|error| {
+        if crate::Removal::busy(&error) {
+            Ended::Busy
+        } else {
+            Ended::Unchanged
+        }
+    })?;
     let owner = Owner::take(&super::owner::known_folder().map_err(|_| Ended::Unchanged)?)?;
     let service = claim_service(&data).map_err(|error| {
         if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
@@ -167,7 +173,7 @@ fn uninstall(request: Request) -> Result<(), Ended> {
             Ended::Unchanged
         }
     })?;
-    drop(manual);
+    drop(removal.manual);
     command::unregister(&data).map_err(|_| Ended::Unchanged)?;
     let keys = Keys::user();
     // Without these, the program must not go either, or Windows would look for it at each sign-in.
@@ -176,7 +182,7 @@ fn uninstall(request: Request) -> Result<(), Ended> {
         .map_err(|_| Ended::Unchanged)?;
     delete(RUN, RECOVERY).map_err(|_| Ended::Unchanged)?;
     forget(&keys);
-    let left = remove(&data, keep_models, FILE_WAIT, owner, service);
+    let left = remove(&data, removal.models, FILE_WAIT, owner, service);
     if !left.is_empty() {
         report(&left, &data, request.silent);
     }
@@ -232,7 +238,8 @@ fn choose(models: u64) -> Option<bool> {
             &format!("Uninstall BouBou?\n\n{REST}"),
             MB_OKCANCEL | MB_ICONQUESTION,
         );
-        return (answer == IDOK).then_some(false);
+        // A zero count can mean an empty, unavailable or redirected library.
+        return (answer == IDOK).then_some(true);
     }
     let text = format!(
         "Keep the downloaded models ({})?\n\nYes: they stay on this PC, and BouBou needs a smaller download if you install it again.\nNo: they are deleted too.\n\n{REST}",

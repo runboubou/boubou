@@ -6,7 +6,7 @@ The graphical installer and terminal command install the same app, CLI, local AP
 | --- | --- | --- |
 | macOS 15 or later on Apple silicon | Open BouBou on the disk image. For a first install you can also drag it to Applications. | The zsh command mounts the same disk image. |
 | Windows 11 x64 | Open `BouBou-Setup.exe` as your usual user. | The PowerShell command runs the same Setup silently. |
-| Linux x86-64 with glibc | Extract the archive and open BouBou. With a native package, open **BouBou Installer** from Applications. | The Bash command needs curl or wget, GNU tar, gzip and sha256sum. Use a writable local home with executable storage and file locks. Run it without sudo. |
+| Linux x86-64 with glibc (tested from 2.35) | Extract the archive and open BouBou. With a native package, open **BouBou Installer** from Applications. | The Bash command needs curl or wget, GNU tar, gzip and sha256sum. Use a writable local home with executable storage and file locks. Run it without sudo. |
 
 Use only commands generated for a signed release. Each command checks the exact download and rechecks the offer before opening it. If the offer changes or expires, get a fresh command. This repository contains the [command generator](packaging/commands.py). The [release channel](https://github.com/runboubou/boubou/issues/1284) must authorize an installation before it can start. A local package check does not authorize a release.
 
@@ -31,5 +31,7 @@ Keep personal files outside the program folder. Windows refuses removal if it ca
 ## Check a package
 
 Build the [Mac app](packaging/macos/stage.py), [Windows Setup](packaging/windows/release.py) or [Linux archive](packaging/linux/stage.py) with the workspace version. Distributable builds need `BOUBOU_RELEASE_KEY`, the unpadded Base64url encoding of the 32-byte Ed25519 public key. Keep signing keys outside the build.
+
+On Mac, [sign the staged app](packaging/macos/package.py) before testing it. For a local packaging check, build without `BOUBOU_RELEASE_KEY` and use `--ad-hoc`. A distribution build requires Developer ID signing and notarization.
 
 Run `BouBou --setup-check` from the Mac bundle’s `Contents/MacOS` or the extracted Linux directory. On Windows, Setup runs `boubou-desktop.exe --setup-check VERSION` and checks the matching CLI. These checks start a temporary API and probe the workers without downloading models. For Linux, inspect `linux-x64.json` for the loader, libraries and symbol versions used by each program. [Native wrappers](packaging/linux/wrappers.py) take that same extracted directory.

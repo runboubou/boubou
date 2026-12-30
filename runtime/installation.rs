@@ -15,9 +15,8 @@ pub(crate) fn pin() -> Option<&'static File> {
 
 /// Only the installed command lives alongside a replaceable Desktop.
 pub fn pin_cli() -> io::Result<()> {
-    let path = env::current_exe()?;
-    #[cfg(unix)]
-    let path = path.canonicalize()?;
+    // CreateProcess can preserve the casing supplied by the caller.
+    let path = env::current_exe()?.canonicalize()?;
     #[cfg(windows)]
     const NAME: &str = "boubou-cli.exe";
     #[cfg(unix)]
@@ -32,7 +31,7 @@ pub fn pin_cli() -> io::Result<()> {
         let local = dirs::data_local_dir().ok_or(io::ErrorKind::NotFound)?;
         let guard = admit(&local.join("BouBou"))?;
         let expected = local.join(r"BouBouApp\current\boubou-cli.exe");
-        if expected.canonicalize()? != path.canonicalize()? {
+        if expected.canonicalize()? != path {
             return Err(io::Error::other(
                 "The installed command changed. Open BouBou again.",
             ));
@@ -42,31 +41,62 @@ pub fn pin_cli() -> io::Result<()> {
     }
 }
 
-/// POSIX allows a read-only open of the program itself. This also works
-/// for a Mac bundle shared with accounts that cannot modify Applications.
+/// A read-only pin also works for a Mac bundle shared with accounts
+/// that cannot modify Applications.
 #[cfg(unix)]
 pub fn pin_program(program: &Path) -> io::Result<()> {
-    let file = File::open(program)?;
+    let _ = PIN.set(pin_reader(program)?);
+    Ok(())
+}
+
+/// A Linux panel releases its own pin after a confirmed uninstall. Unlike
+/// the host, it has no workers to inherit the pin.
+#[cfg(unix)]
+pub fn pin_reader(program: &Path) -> io::Result<File> {
+    #[cfg(target_os = "macos")]
+    let path = if program.ends_with("boubou-cli") {
+        program.parent().ok_or(io::ErrorKind::InvalidInput)?
+    } else {
+        program
+    };
+    // A removed executable must not take its live pin with it. Commands
+    // exclude every switch. A Linux host pins just its own release.
+    #[cfg(target_os = "linux")]
+    let path = if let Some(folder) = program.parent()
+        && let Some(releases) = folder.parent()
+        && releases.ends_with(".local/opt/boubou/releases")
+    {
+        if program.ends_with("boubou-cli") {
+            releases
+        } else {
+            folder
+        }
+    } else {
+        program
+    };
+    let file = File::open(path)?;
     file.try_lock_shared()?;
-    same_file(program, &file)?;
+    same_file(path, &file)?;
     #[cfg(target_os = "macos")]
     {
-        mac::running(&file)?;
         if program.ends_with("boubou-cli") {
+            let command = File::open(program)?;
+            mac::running(&command)?;
             mac::verify_cli(
                 program,
-                &file,
+                &command,
                 &crate::models::cache::account_root().map_err(io::Error::other)?,
                 Path::new("/Applications"),
                 env::args_os().skip(1).eq(["--version"]),
             )
             .map_err(io::Error::other)?;
+        } else {
+            mac::running(&file)?;
         }
     }
     #[cfg(target_os = "linux")]
     verify_linux(program, true).map_err(io::Error::other)?;
-    let _ = PIN.set(file);
-    Ok(())
+    Ok(file)
 }
 
 /// An installed program must still belong to the selected release *after*
@@ -143,7 +173,8 @@ fn same_file(path: &Path, file: &File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let at_path = path.symlink_metadata()?;
     let held = file.metadata()?;
-    if !held.is_file() || held.dev() != at_path.dev() || held.ino() != at_path.ino() {
+    let allowed = held.is_file() || held.is_dir();
+    if !allowed || held.dev() != at_path.dev() || held.ino() != at_path.ino() {
         return Err(io::Error::other(
             "BouBou changed during startup. Try again.",
         ));
@@ -174,7 +205,10 @@ pub fn admit(data: &Path) -> io::Result<File> {
         .open(data.join("command.lock"))?;
     check_lock(&guard)?;
     if guard.metadata()?.len() != 0 {
-        return Err(io::Error::other("Open BouBou to finish the installation."));
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Open BouBou to finish the installation.",
+        ));
     }
     Ok(guard)
 }
@@ -277,6 +311,9 @@ mod tests {
     #[test]
     fn the_last_descendant_excludes_a_switch_and_an_old_pin_cannot_admit_a_new_path()
     -> io::Result<()> {
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("boubou-cli");
         let reader = File::create(&path)?;

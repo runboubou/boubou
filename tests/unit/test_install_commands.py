@@ -42,13 +42,17 @@ chmod +x "$HOME/{program}"
 
 def offer(target, path=None):
     data = path.read_bytes() if path else b"x"
+    digest = hashlib.sha256(data).hexdigest()
     return {"url": f"https://dl.runboubou.com/{VERSION}/BouBou{commands.SUFFIXES[target]}", "size": len(data),
-            "sha256": hashlib.sha256(data).hexdigest(), "payload_sha256": "1" * 64}
+            "sha256": digest, "payload_sha256": digest if target == "windows-x64" else "1" * 64}
 
 
-def envelope(target, artifact, version=VERSION, expires=4_000_000_000, withdrawn=()):
-    signed = json.dumps(dict(expires=expires, version=version, artifacts={target: artifact}, withdrawn=withdrawn))
-    return json.dumps({"signed": base64.urlsafe_b64encode(signed.encode()).decode().rstrip("=")}).encode()
+def envelope(target, artifact, version=VERSION, expires=4_000_000_000, withdrawn=(), sequence=1):
+    signed = json.dumps(dict(sequence=sequence, expires=expires, version=version,
+                             artifacts={target: artifact}, withdrawn=withdrawn))
+    # The release authority validates the signature before command generation.
+    return json.dumps({"signed": base64.urlsafe_b64encode(signed.encode()).decode().rstrip("="),
+                       "signature": "fixture"}).encode()
 
 
 def program(path, text):
@@ -287,8 +291,13 @@ class InstallCommands(unittest.TestCase):
         # An earlier relative link in ~/bin counts. An older command in ~/.local/bin is neither used nor put on the PATH.
         older = self.home / ".local/bin/boubou"
         older.unlink()
-        program(self.home / "older/boubou", "#!/bin/sh\necho boubou 0.1.0\n")
-        older.symlink_to("../../older/boubou")
+        # Two signed copies, but Desktop selects the per-user one. Point the
+        # shared location at a second fixture, never the machine's actual app.
+        shared = self.root / commands.MAC_CLI
+        program(shared, "#!/bin/sh\necho boubou 0.1.0\n")
+        line = line.replace('"/Applications/BouBou.app', f'"{self.root}/Applications/BouBou.app')
+        line = line.replace("bundle=/Applications/BouBou.app", f"bundle={self.root}/Applications/BouBou.app")
+        older.symlink_to(shared)
         (self.home / "bin").mkdir()
         (self.home / "bin/boubou").symlink_to(f"../{commands.MAC_CLI}")
         output = self.paste(line, shell=zsh, after="echo path=$PATH; boubou --version")
@@ -329,6 +338,14 @@ class InstallCommands(unittest.TestCase):
         self.assertIn("Copy a fresh command", run.stdout + run.stderr)
 
     def test_only_a_plain_immutable_offer_becomes_a_command(self):
+        target = "windows-x64"
+        setup = offer(target)
+        signed = envelope(target, setup)
+        for invalid in (envelope(target, setup, sequence=0), signed + b" " * 65536,
+                        envelope(target, setup | {"payload_sha256": "0" * 64}),
+                        json.dumps({"signed": json.loads(signed)["signed"]}).encode()):
+            with self.assertRaises(ValueError):
+                commands.command(target, invalid)
         good = offer("linux-x64")
         base = "https://dl.runboubou.com"
         for version, change in (("1.2", {}), ("01.2.3", {}), (f"{VERSION}\n", {}), ("1.2.3-$(id)", {}),

@@ -3,7 +3,7 @@
 //! link, never what that leads to. Nothing here needs Windows, so every platform runs its tests.
 
 use boubou_runtime::{
-    models::cache::{installed_bytes, remove_models},
+    models::cache::{ModelRemoval, installed_bytes},
     platform::files::{is_folder, ordinary},
 };
 use std::{
@@ -64,12 +64,12 @@ pub(crate) fn claim_service(data: &Path) -> io::Result<Option<File>> {
 /// removes the locks.
 pub(crate) fn remove(
     data: &Path,
-    keep_models: bool,
+    models: Option<ModelRemoval>,
     wait: Duration,
     claim: impl Sized,
     service_lock: Option<File>,
 ) -> Vec<PathBuf> {
-    remove_with(data, keep_models, wait, claim, service_lock, |path| {
+    remove_with(data, models, wait, claim, service_lock, |path| {
         // On Windows the second one also removes a link to a folder.
         fs::remove_file(path).or_else(|_| fs::remove_dir(path))
     })
@@ -77,7 +77,7 @@ pub(crate) fn remove(
 
 fn remove_with(
     data: &Path,
-    keep_models: bool,
+    models: Option<ModelRemoval>,
     wait: Duration,
     claim: impl Sized,
     service_lock: Option<File>,
@@ -97,9 +97,9 @@ fn remove_with(
     sweep.clear(&data.join("logs"), |name| LOGS.contains(&name));
     sweep.shared(data);
 
-    if !keep_models {
+    if let Some(models) = models {
         loop {
-            match remove_models(data) {
+            match models.remove() {
                 Ok(()) => break,
                 Err(_) if Instant::now() < sweep.until => thread::sleep(Duration::from_millis(100)),
                 Err(_) => {

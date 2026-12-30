@@ -111,7 +111,11 @@ impl Data {
     fn remove(&self, keep_models: bool) -> Vec<PathBuf> {
         remove(
             &self.folder,
-            keep_models,
+            if keep_models {
+                None
+            } else {
+                ModelRemoval::reserve(&self.folder).unwrap()
+            },
             Duration::ZERO,
             (),
             self.service(),
@@ -227,7 +231,7 @@ fn a_data_folder_that_is_a_link_is_left_alone_and_reported() {
     let link = data.outside.join("link");
     link_folder(&data.folder, &link);
     assert_eq!(models(&link), 0);
-    let left = remove(&link, false, Duration::ZERO, (), None);
+    let left = remove(&link, None, Duration::ZERO, (), None);
     assert_eq!(left.iter().collect::<Vec<_>>(), [&link]);
     assert!(link.symlink_metadata().is_ok());
     assert_eq!(data.files(), sorted(&[&OURS, &MODELS]));
@@ -252,9 +256,9 @@ fn files_in_use_are_reported_and_stop_nothing_else() {
     let wait = Duration::from_millis(300);
     let begun = Instant::now();
     #[cfg(windows)]
-    let mut left = remove(&data.folder, false, wait, (), data.service());
+    let mut left = remove(&data.folder, None, wait, (), data.service());
     #[cfg(unix)]
-    let mut left = remove_with(&data.folder, false, wait, (), data.service(), |path| {
+    let mut left = remove_with(&data.folder, None, wait, (), data.service(), |path| {
         if paths.iter().any(|locked| locked == path) {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -273,7 +277,7 @@ fn a_file_that_is_free_soon_goes() {
     let data = Data::new(&[&OURS]);
     let tries = std::cell::Cell::new(0);
     let wait = Duration::from_secs(20);
-    let left = remove_with(&data.folder, false, wait, (), data.service(), |path| {
+    let left = remove_with(&data.folder, None, wait, (), data.service(), |path| {
         if path.ends_with("serve/lock") {
             assert!(!data.folder.join("logs/boubou.log").exists());
         }
@@ -318,12 +322,41 @@ fn the_claim_ends_before_its_lock_goes() {
     let data = Data::new(&[&OURS]);
     remove(
         &data.folder,
-        false,
+        None,
         Duration::ZERO,
         Claim(&data.folder),
         data.service(),
     );
     assert!(!data.folder.exists());
+}
+
+#[test]
+fn removing_models_reserves_the_store_before_changing_desktop_or_credentials() {
+    let data = Data::new(&[&MODEL_LOCK, &MODELS]);
+    let active = File::open(data.folder.join("models/install.lock")).unwrap();
+    active.try_lock_shared().unwrap();
+    assert!(
+        crate::Removal::reserve(&data.folder, true)
+            .unwrap()
+            .models
+            .is_none()
+    );
+    let Err(error) = crate::Removal::reserve(&data.folder, false) else {
+        panic!("active download")
+    };
+    assert!(crate::Removal::busy(&error));
+    assert_eq!(data.files(), sorted(&[&MODEL_LOCK, &MODELS]));
+    active.unlock().unwrap();
+    drop(active);
+    let guard = crate::Removal::reserve(&data.folder, false).unwrap();
+    assert!(
+        File::open(data.folder.join("models/install.lock"))
+            .unwrap()
+            .try_lock_shared()
+            .is_err()
+    );
+    guard.models.unwrap().remove().unwrap();
+    assert_eq!(data.files(), sorted(&[&MODEL_LOCK]));
 }
 
 #[test]
@@ -334,7 +367,16 @@ fn a_redirected_model_cache_is_never_followed() {
     fs::rename(&cache, &target).unwrap();
     link_folder(&target, &cache);
     assert_eq!(models(&data.folder), 0);
-    assert_eq!(data.remove(false), [cache]);
+    let Err(error) = crate::Removal::reserve(&data.folder, false) else {
+        panic!("redirected library");
+    };
+    assert!(!crate::Removal::busy(&error));
+    assert!(
+        crate::Removal::reserve(&data.folder, true)
+            .unwrap()
+            .models
+            .is_none()
+    );
     for model in MODELS {
         assert!(target.join(model.strip_prefix("models/").unwrap()).exists());
     }
@@ -364,14 +406,14 @@ fn a_service_that_starts_after_the_claim_keeps_its_identity() {
     let claim = data.service();
     data.write("serve/lock");
     data.write("serve/key");
-    assert!(remove(&data.folder, true, Duration::ZERO, (), claim).is_empty());
+    assert!(remove(&data.folder, None, Duration::ZERO, (), claim).is_empty());
     assert_eq!(data.files(), ["serve/key", "serve/lock"]);
 }
 
 #[cfg(windows)]
 #[test]
 fn a_live_service_blocks_removal_but_not_other_services() -> io::Result<()> {
-    let data = Data::new(&[&["serve/lock", "serve/key"]]);
+    let data = Data::new(&[&["serve/lock", "serve/key", "serve/manual.lock"]]);
     let path = data.folder.join("serve/lock");
     let start = || boubou_runtime::platform::files::open(&path);
     let first = start().unwrap();
@@ -382,7 +424,7 @@ fn a_live_service_blocks_removal_but_not_other_services() -> io::Result<()> {
     drop(second);
     let claim = claim_service(&data.folder)?;
     assert!(start().is_err());
-    assert!(remove(&data.folder, true, Duration::ZERO, (), claim).is_empty());
+    assert!(remove(&data.folder, None, Duration::ZERO, (), claim).is_empty());
     assert!(!data.folder.exists());
     Ok(())
 }

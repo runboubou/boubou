@@ -176,7 +176,10 @@ fn remove(environment: &str, record: &str, entry: &str) -> io::Result<bool> {
     let mut removed = false;
     if let Some((kind, path)) = value(environment)? {
         let mut entries: Vec<_> = path.split(';').collect();
-        if let Some(own) = entries.iter().rposition(|&other| other == entry) {
+        if let Some(own) = entries
+            .iter()
+            .rposition(|other| other.eq_ignore_ascii_case(entry))
+        {
             entries.remove(own);
             match entries.join(";").as_str() {
                 "" => delete(environment, PATH)?,
@@ -265,7 +268,7 @@ mod tests {
             value(environment).unwrap(),
             Some((REG_EXPAND_SZ, ENTRY.into()))
         );
-        assert!(remove(environment, record, ENTRY).unwrap());
+        assert!(remove(environment, record, &ENTRY.to_ascii_lowercase()).unwrap());
         assert_eq!(value(environment).unwrap(), None);
 
         for kind in [REG_SZ, REG_EXPAND_SZ] {

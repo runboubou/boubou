@@ -84,8 +84,9 @@ pub fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().collect();
     let background = take_background(&mut args);
     let options = Developer::try_parse_from(args);
-    let installed =
-        std::env::current_exe().is_ok_and(|p| p.ends_with(r"BouBouApp\current\boubou-desktop.exe"));
+    let installed = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .is_ok_and(|p| p.ends_with(r"BouBouApp\current\boubou-desktop.exe"));
     let claimed = data_folder().and_then(|folder| {
         // A redirected process environment must not split the ownership
         // lock from the one used by Setup and Installed apps.
@@ -114,7 +115,8 @@ pub fn main() -> ExitCode {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e)
-                if e.kind() == std::io::ErrorKind::Other
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && boubou_runtime::platform::files::open(&lock.join(owner::SETUP)).is_ok()
                     && std::fs::read(lock.join("command.lock")).is_ok_and(|bytes| {
                         matches!(bytes.as_slice(), b"BouBou update" | b"BouBou install")
                     }) =>

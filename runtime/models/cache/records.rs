@@ -487,7 +487,9 @@ mod tests {
         let user = root.join("records/notes.ref");
         fs::write(&user, "keep")?;
         fs::write(reference(&root, &name)?, b"damaged")?;
-        crate::models::cache::remove_models(&cache)?;
+        crate::models::cache::ModelRemoval::reserve(&cache)?
+            .unwrap()
+            .remove()?;
         assert_eq!(stored(&root), [user]);
         fs::remove_dir_all(cache)?;
         Ok(())

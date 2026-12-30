@@ -2,7 +2,6 @@
 //! or ask a manual service to give up its identity.
 use crate::unix::Busy;
 use anyhow::Result;
-use boubou_runtime::models::cache::remove_models;
 use std::{
     fs::{self, File},
     net::Ipv4Addr,
@@ -26,14 +25,25 @@ fn clear(folder: &Path, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn remove(data: &Path, keep_models: bool) -> Result<()> {
-    after_claim(data, keep_models, || Ok(true))
+pub(crate) fn reserve(data: &Path, keep_models: bool) -> Result<crate::Removal> {
+    crate::Removal::reserve(data, keep_models).map_err(|error| {
+        if crate::Removal::busy(&error) {
+            Busy.into()
+        } else {
+            error
+        }
+    })
+}
+
+#[cfg(test)]
+fn remove(data: &Path, keep_models: bool) -> Result<()> {
+    let removal = reserve(data, keep_models)?;
+    after_claim(data, removal, || Ok(true))
 }
 
 pub(crate) fn after_claim(
     data: &Path,
-    keep_models: bool,
+    removal: crate::Removal,
     approved: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     if !data.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -57,15 +67,12 @@ pub(crate) fn after_claim(
         None
     };
 
+    drop(removal.manual);
     if !approved()? {
         return Ok(());
     }
-    let models = data.join("models");
-    if !keep_models
-        && models.symlink_metadata().is_ok_and(|m| m.is_dir())
-        && owned(&models.join("install.lock"))
-    {
-        remove_models(data)?;
+    if let Some(models) = removal.models {
+        models.remove()?;
     }
     if claim.is_some() {
         for entry in fs::read_dir(&service)? {
@@ -193,6 +200,9 @@ mod tests {
 
     #[test]
     fn a_manual_service_on_any_port_keeps_its_credentials() -> Result<()> {
+        if boubou_runtime::test_support::passed_alone() {
+            return Ok(());
+        }
         let data = tempfile::tempdir()?;
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = stopped.clone();

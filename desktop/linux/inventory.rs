@@ -154,7 +154,8 @@ impl Inventory {
             .files
             .iter()
             .map(|(name, hash)| (name.as_str(), hash.as_str()));
-        files.chain([(INVENTORY, self.digest.as_str())])
+        // A stopped copy still has a verifiable list of its own files.
+        std::iter::once((INVENTORY, self.digest.as_str())).chain(files)
     }
 }
 

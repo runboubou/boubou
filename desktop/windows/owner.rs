@@ -98,15 +98,23 @@ impl Owner {
     pub(super) fn claim(folder: &Path) -> io::Result<Option<Self>> {
         const ERROR_SHARING_VIOLATION: i32 = 32;
         fs::create_dir_all(folder)?;
+        boubou_runtime::platform::files::local(folder).map_err(io::Error::other)?;
         match OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .share_mode(0)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
             .open(folder.join("desktop.lock"))
         {
-            Ok(lock) => Ok(Some(Self { _lock: lock })),
+            Ok(lock) => {
+                let info = lock.metadata()?;
+                if !info.is_file() || !boubou_runtime::platform::files::ordinary(&info) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(Some(Self { _lock: lock }))
+            }
             Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
             Err(error) => Err(error),
         }

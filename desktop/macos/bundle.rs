@@ -11,12 +11,16 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub(super) fn programs(bundle: &Path) -> PathBuf {
+    bundle.join("Contents/MacOS")
+}
+
 pub(super) fn executable(bundle: &Path) -> PathBuf {
-    bundle.join("Contents/MacOS/BouBou")
+    programs(bundle).join("BouBou")
 }
 
 pub(super) fn cli(bundle: &Path) -> PathBuf {
-    bundle.join("Contents/MacOS/boubou-cli")
+    programs(bundle).join("boubou-cli")
 }
 
 fn team(path: &Path) -> Result<Option<String>> {

@@ -774,21 +774,34 @@ pub fn installed_bytes(cache: &Path) -> u64 {
         .sum()
 }
 
-/// Never remove user files, credentials, or other applications' snapshots.
-pub fn remove_models(cache: &Path) -> Result<()> {
-    let root = root(cache);
-    if managed(&root)? {
-        let _lock = download::preparation_lock(&root)?;
-        for path in installed_files(&root) {
+/// Hold off new preparation from the removal decision through the last
+/// managed file. A refused uninstall must leave the desktop running.
+pub struct ModelRemoval {
+    root: PathBuf,
+    _lock: fs::File,
+}
+
+impl ModelRemoval {
+    pub fn reserve(cache: &Path) -> Result<Option<Self>> {
+        let root = root(cache);
+        if !managed(&root)? {
+            return Ok(None);
+        }
+        let lock = download::preparation_lock(&root)?;
+        Ok(Some(Self { root, _lock: lock }))
+    }
+
+    pub fn remove(&self) -> Result<()> {
+        for path in installed_files(&self.root) {
             fs::remove_file(&path)?;
             for parent in path.ancestors().skip(1) {
-                if parent == root || fs::remove_dir(parent).is_err() {
+                if parent == self.root || fs::remove_dir(parent).is_err() {
                     break;
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]

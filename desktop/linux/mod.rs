@@ -10,12 +10,14 @@ use anyhow::{Context, Result, ensure};
 use boubou_desktop::{Kind, Row};
 use boubou_runtime::{installation, models::cache::account_root};
 use std::{
+    cell::Cell,
     env,
     fs::File,
     io::{self, ErrorKind},
     os::unix::process::CommandExt,
     path::Path,
     process::{Command, ExitCode, Stdio},
+    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
@@ -27,18 +29,23 @@ pub(super) fn main() -> ExitCode {
             .next()
             .is_some_and(|name| Path::new(&name).ends_with("boubou"));
     let graphical = desktop || args == ["--install"] || args == ["--panel"];
-    match start(&args, desktop) {
+    // A panel started at login may later handle an explicit removal.
+    // Show a failed action to that user without opening a window at login.
+    let clicked = Rc::new(Cell::new(false));
+    match start(&args, desktop, clicked.clone()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let busy = e.is::<unix::Busy>();
             eprintln!("BouBou: {e:#}");
-            if graphical {
-                let error =
-                    if busy || [unix::VERIFY, unix::REGULAR].contains(&e.to_string().as_str()) {
-                        e.to_string()
-                    } else {
-                        format!("{} {e:#}", unix::FAILED)
-                    };
+            if graphical || clicked.get() {
+                let error = if clicked.get()
+                    || busy
+                    || [unix::VERIFY, unix::REGULAR].contains(&e.to_string().as_str())
+                {
+                    e.to_string()
+                } else {
+                    format!("{} {e:#}", unix::FAILED)
+                };
                 let _ = panel::show(false, move |event| {
                     Ok(match event {
                         panel::Event::Close | panel::Event::Click(_) => None,
@@ -58,7 +65,7 @@ pub(super) fn main() -> ExitCode {
     }
 }
 
-fn start(args: &[std::ffi::OsString], desktop: bool) -> Result<()> {
+fn start(args: &[std::ffi::OsString], desktop: bool, clicked: Rc<Cell<bool>>) -> Result<()> {
     if args == ["--setup-check"] {
         return unix::trial();
     }
@@ -114,6 +121,7 @@ fn start(args: &[std::ffi::OsString], desktop: bool) -> Result<()> {
         };
     }
     if args == ["--refresh-shortcut"] {
+        let _pin = installation::pin_reader(&exe)?;
         return integration::refresh();
     }
     let hidden = args == ["--hidden"];
@@ -124,8 +132,7 @@ fn start(args: &[std::ffi::OsString], desktop: bool) -> Result<()> {
             .exec()
             .into());
     }
-    let pin = File::open(&exe)?;
-    pin.try_lock_shared()?;
+    let pin = installation::pin_reader(&exe)?;
     if hidden {
         if !integration::login() {
             return Ok(());
@@ -136,7 +143,10 @@ fn start(args: &[std::ffi::OsString], desktop: bool) -> Result<()> {
     drop(gate);
     let mut session = attach(&base)?;
     session.1 = Some(pin);
-    match panel::show(hidden, move |event| session.event(event)) {
+    match panel::show(hidden, move |event| {
+        clicked.set(matches!(event, panel::Event::Click(_)));
+        session.event(event)
+    }) {
         Err(e)
             if matches!(
                 kind(&e),

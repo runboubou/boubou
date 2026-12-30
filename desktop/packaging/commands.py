@@ -100,8 +100,8 @@ hash -r; }
 """
 
 
-def export(bin, *programs):
-    linked = " || ".join(f'[ "$HOME/{bin}/boubou" -ef "{program}" ]' for program in programs)
+def export(bin, program):
+    linked = f'[ "$HOME/{bin}/boubou" -ef "{program}" ]'
     return (f'if {linked}; then case ":$PATH:" in *":$HOME/{bin}:"*) ;; '
             f'*) export PATH="$PATH:$HOME/{bin}";; esac; fi;\n')
 
@@ -168,22 +168,23 @@ app=$dir/mount/BouBou.app;
 /usr/sbin/spctl --assess --type execute "$app" || fail "Apple could not verify BouBou. Nothing was changed.";
 app=$app/Contents/MacOS/BouBou;
 """,
-    "FIND": f"""
-for bin in "$HOME/.local/bin" "$HOME/bin" ""; do
-for cli in "$HOME/{MAC_CLI}" "/{MAC_CLI}"; do
-if [ -z "$bin" ] || [ "$bin/boubou" -ef "$cli" ]; then
-bundle=${{cli%/Contents/MacOS/boubou-cli}};
+    "FIND": """
+bundle="$HOME/Applications/BouBou.app";
+[ -e "$bundle" ] || bundle=/Applications/BouBou.app;
+cli=$bundle/Contents/MacOS/boubou-cli;
 [ ! -L "$bundle" ] && /usr/bin/codesign --verify --deep --strict
 -R "$signed and identifier \\"ai.entropy.boubou\\"" "$bundle" 2>/dev/null &&
-/usr/bin/codesign --verify --strict -R "$signed" "$cli" 2>/dev/null && break 2;
-fi;
+/usr/bin/codesign --verify --strict -R "$signed" "$cli" 2>/dev/null ||
+fail "The installer finished, but its command is missing or not signed by BouBou.";
+bin=;
+for folder in "$HOME/.local/bin" "$HOME/bin"; do
+if [ "$folder/boubou" -ef "$cli" ]; then bin=$folder; break; fi;
 done;
-cli=;
-done;
-[ "$cli" ] || fail "The installer finished, but its command is missing or not signed by BouBou.";
 """,
     "CURL": "/usr/bin/curl",
-    "EXPORT": "".join(export(bin, f"/{MAC_CLI}", f"$HOME/{MAC_CLI}") for bin in (".local/bin", "bin")),
+    "EXPORT": ('if [ -e "$HOME/Applications/BouBou.app" ]; then '
+               + "".join(export(bin, f"$HOME/{MAC_CLI}") for bin in (".local/bin", "bin"))
+               + 'else ' + "".join(export(bin, f"/{MAC_CLI}") for bin in (".local/bin", "bin")) + 'fi;'),
 }
 
 # Setup is silent, so its exit codes (desktop/windows/setup.rs) get their messages here. WaitForExit waits for Setup
@@ -284,12 +285,21 @@ def fill(text, values):
 
 def command(target, verified_envelope):
     """Pass the exact stable.json bytes after the release authority has verified their signature."""
-    signed = json.loads(verified_envelope)["signed"]
+    if len(verified_envelope) > 65536:
+        raise ValueError("The signed release offer exceeds the installer limit")
+    envelope = json.loads(verified_envelope)
+    if not envelope.get("signature"):
+        raise ValueError("The release offer needs a signature")
+    signed = envelope["signed"]
     offer = json.loads(base64.urlsafe_b64decode(signed + "==="))
     version, expires, artifact = offer["version"], offer["expires"], offer["artifacts"][target]
     url, size, sha256 = artifact["url"], artifact["size"], artifact["sha256"]
-    if type(expires) is not int or expires <= 0 or any(
-            digest in offer["withdrawn"] for digest in (sha256, artifact["payload_sha256"])):
+    payload = artifact["payload_sha256"]
+    if not SHA256.fullmatch(payload) or (target == "windows-x64" and payload != sha256):
+        raise ValueError("Invalid release payload digest")
+    if (type(offer.get("sequence")) is not int or offer["sequence"] <= 0
+            or type(expires) is not int or expires <= 0
+            or any(digest in offer["withdrawn"] for digest in (sha256, payload))):
         raise ValueError("Unavailable release offer")
     if not SEMVER.fullmatch(version):
         raise ValueError(f"Not a SemVer version: {version!r}")

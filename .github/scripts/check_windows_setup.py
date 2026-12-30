@@ -16,8 +16,8 @@ import winreg
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
 import check_windows_desktop as smoke
 from check_windows_host import console, service
-from check_windows_installer import (APP, LAUNCHER, LOCAL_APP_DATA, MODELS, PACKAGE, UNINSTALL, USER_PATH, known_folder,
-                                     require, verify_cli, verify_icon, verify_installation)
+from check_windows_installer import (APP, LAUNCHER, LOCAL_APP_DATA, MODELS, PACKAGE, START_MENU, UNINSTALL, USER_PATH,
+                                     known_folder, require, verify_cli, verify_icon, verify_installation, verify_receipt)
 import pair
 import stage
 
@@ -94,8 +94,7 @@ class Machine:
         require(APP in command and command.endswith("--background") == background,
                 f"BouBou was started as {command} {what}")
         require(self.installed() == version, f"{self.installed()} is installed {what}, not {version}")
-        listed = smoke.value(UNINSTALL, "DisplayVersion")
-        require(listed and listed[0] == version.split("-")[0], f"Windows lists {listed} {what}")
+        verify_receipt(lambda key: smoke.value(UNINSTALL, key), self.root, self.exe, self.exe, version)
         require(not self.previous.exists() and smoke.value(smoke.RUN, RECOVERY) is None,
                 f"Setup left an unfinished switch {what}")
         self.untouched(what)
@@ -107,9 +106,7 @@ class Machine:
         ours = [ntpath.normcase(entry) == ntpath.normcase(self.terminal.parent) for entry in path.split(";")]
         others = ";".join(entry for entry, own in zip(path.split(";"), ours) if not own)
         require(sum(ours) == 1 and (others, kind) == FOREIGN_PATH, f"The user's PATH is {path} {what}")
-        command, _ = smoke.value(UNINSTALL, "UninstallString")
-        require(command.lower() == f'"{self.exe}" --uninstall'.lower(),
-                f"Windows would uninstall BouBou with {command} {what}")
+
 
     def untouched(self, what):
         for name in PLAYER:
@@ -139,7 +136,7 @@ class Machine:
         require(self.previous.exists(), f"Setup had already finished {what}")
         require(self.installed() == there, f"{self.installed()} is there {what}, not {there}")
         if there:
-            for cli in (self.terminal, self.exe.with_name("boubou-cli.exe")):
+            for cli in (self.terminal, self.exe.with_name("boubou-cli.exe"), self.exe.with_name("BOUBOU-CLI.EXE")):
                 held = subprocess.run([cli, "--version"], env=self.env, capture_output=True, timeout=25)
                 require(held.returncode and not held.stdout, f"An uncommitted command ran {what}")
         require(smoke.value(smoke.RUN, RECOVERY) is not None, f"Nothing would recover {what}")
@@ -163,6 +160,22 @@ def check(machine, a, b, broken, scratch):
     machine.no_terminal("after a first version that does not start")
     machine.setup(a, DONE)
     machine.settled(old, "after the first install")
+    machine.quit()
+
+    # A cut after the hook can leave the files and shortcut without an Installed apps entry.
+    for field in ("DisplayName", "InstallLocation", "UninstallString", "QuietUninstallString"):
+        smoke.restore(UNINSTALL, field, None)
+    shortcut = known_folder(START_MENU) / "Programs/BouBou.lnk"
+    shortcut.unlink()
+    license_file = next(p for p in (machine.exe.parent / "licenses").rglob("*") if p.is_file())
+    license_file.unlink()
+    saved_setup = machine.data / "BouBou-Setup.exe"
+    shutil.copyfile(a, saved_setup)
+    (machine.data / "command.lock").write_bytes(b"BouBou install")
+    require(subprocess.run([saved_setup, "--recover", "--silent"], env=machine.env, timeout=120).returncode == 0,
+            "Could not recover an interrupted first installation")
+    machine.settled(old, "after restoring the first registration")
+    require(shortcut.is_file() and license_file.is_file(), "First-install recovery left a partial package")
     machine.quit()
 
     # Losing either entry used to pass the trial and leave a broken installation.
@@ -206,9 +219,16 @@ def check(machine, a, b, broken, scratch):
     require(subprocess.run(command, env=machine.env, timeout=60).returncode == 0, "Recovery failed")
     machine.settled(old, "after a cut before the new version was there")
 
-    # Velopack lists a version last, once its program is complete and has run.
-    machine.cut(b, lambda: smoke.value(UNINSTALL, "DisplayVersion")[0] == new.split("-")[0], new,
-                "after the new version was there")
+    # Stop during the trial, after Setup has restored the guarded uninstall entry.
+    def trial():
+        version = smoke.value(UNINSTALL, "DisplayVersion")
+        command = smoke.value(UNINSTALL, "UninstallString")
+        return version and version[0] == new.split("-")[0] and command and APP in command[0]
+
+    machine.cut(b, trial, new, "after the new version was there")
+    refused = subprocess.run([machine.exe, "--uninstall", "--silent"], env=machine.env, timeout=25)
+    require(refused.returncode and machine.previous.exists() and machine.installed() == new,
+            "Settings removed an uncommitted installation")
     # The person opens BouBou before anything else has run.
     require(subprocess.run([machine.exe], env=machine.env, cwd=machine.exe.parent, timeout=20).returncode == 0,
             "The new version must step aside even when launched in its own directory")

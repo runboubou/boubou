@@ -177,6 +177,10 @@ mod tests {
 
     #[test]
     fn only_standalone_services_exclude_removal_before_the_desktop_stops() -> Result<()> {
+        #[cfg(unix)]
+        if boubou_runtime::test_support::passed_alone() {
+            return Ok(());
+        }
         use crate::http::{manual_service, reserve_removal};
         let cache = &std::env::temp_dir().join(format!("boubou-removal-{}", std::process::id()));
         assert!(reserve_removal(cache)?.is_none());
@@ -185,15 +189,16 @@ mod tests {
             cache,
             Arc::new(Runtime::desktop(cache)),
         )?;
+        let removing = reserve_removal(cache)?.unwrap();
+        assert!(manual_service(cache).is_err());
+        drop(removing);
         let first = manual_service(cache)?;
         let second = manual_service(cache)?;
         assert!(reserve_removal(cache).is_err());
         drop(first);
         assert!(reserve_removal(cache).is_err());
         drop(second);
-        let removing = reserve_removal(cache)?.unwrap();
-        assert!(manual_service(cache).is_err());
-        drop(removing);
+        assert!(reserve_removal(cache)?.is_some());
         manual_service(cache)?;
         drop(desktop);
         std::fs::remove_dir_all(cache)?;

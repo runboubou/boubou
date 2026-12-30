@@ -1,7 +1,7 @@
 //! The disk image and terminal command start the same signed application.
 //! Trial on the destination volume first. The installed app never depends on
 //! the mounted image and can start offline from read-only Applications.
-use super::bundle::{self, cli, executable};
+use super::bundle::{self, cli, executable, programs};
 use crate::{unix, unix_data, unix_path};
 use anyhow::{Context, Result, ensure};
 use boubou_desktop::{
@@ -120,7 +120,7 @@ fn discard_backup(app: &Path) -> Result<()> {
     let backup = previous(app);
     if backup.try_exists()? {
         bundle::verified(&backup)?;
-        let _commands = unix::reserve(&cli(&backup))?;
+        let _commands = unix::reserve(&programs(&backup))?;
         let _program = unix::reserve(&executable(&backup))?;
         let path = CString::new(backup.as_os_str().as_bytes())?;
         // SAFETY: return this verified previous app to the Trash without touching settings.
@@ -180,8 +180,8 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
     let staged = staging.path().join("BouBou.app");
     bundle::stage(source, &staged)?;
     let digest = check(&staged)?;
-    let commands = if exists && cli(app).try_exists()? {
-        Some(unix::reserve(&cli(app))?)
+    let commands = if exists {
+        Some(unix::reserve(&programs(app))?)
     } else {
         None
     };
@@ -254,7 +254,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
         if old.is_some() {
             let guard = File::open(data)?;
             guard.try_lock().map_err(|_| unix::Busy)?;
-            let _commands = unix::reserve(&cli(app))?;
+            let _commands = unix::reserve(&programs(app))?;
             let _owner = unix::reserve(&executable(app))?;
             ensure!(
                 sha256(File::open(executable(app))?)? == digest,
@@ -297,7 +297,7 @@ pub(super) struct Installed {
     app: PathBuf,
     _owner: File,
     needs_path: bool,
-    removal: Option<(File, File, Option<File>, bool)>,
+    removal: Option<(File, File, crate::Removal)>,
 }
 
 impl Installed {
@@ -335,7 +335,7 @@ impl Installed {
             install(source, &app, &data, silent, gate)?;
             return Ok(None);
         }
-        let admission = File::open(cli(&app))?;
+        let admission = File::open(programs(&app))?;
         admission.try_lock_shared().map_err(|_| unix::Busy)?;
         let owner = File::open(&app)?;
         if let Err(e) = owner.try_lock() {
@@ -391,20 +391,20 @@ impl Installed {
     pub(super) fn request(&mut self, host: &Activity, keep: bool) -> Result<()> {
         let gate = File::open(account_root()?)?;
         gate.try_lock().map_err(|_| unix::Busy)?;
-        let guard = unix::reserve(&cli(&self.app))?;
-        let manual = boubou_server::reserve_removal(&account_root()?).map_err(|_| unix::Busy)?;
+        let guard = unix::reserve(&programs(&self.app))?;
+        let removal = unix_data::reserve(&account_root()?, keep)?;
         let claim = host.maintenance().map_err(|_| unix::Busy)?;
-        self.removal = Some((gate, guard, manual, keep));
+        self.removal = Some((gate, guard, removal));
         claim.commit();
         Ok(())
     }
 
     pub(super) fn finish(mut self, stopped: bool) -> Result<()> {
-        if let Some((gate, guard, manual, keep)) = self.removal.take() {
+        if let Some((gate, guard, removal)) = self.removal.take() {
             ensure!(stopped, unix::Busy);
             let path = CString::new(self.app.as_os_str().as_bytes())?;
             let mut removed = false;
-            let cleanup = unix_data::after_claim(&account_root()?, keep, || {
+            let cleanup = unix_data::after_claim(&account_root()?, removal, || {
                 bundle::verified(&self.app)?;
                 discard_backup(&self.app)?;
                 // SAFETY: called on the main thread, after the native menu loop exits.
@@ -415,7 +415,7 @@ impl Installed {
                 unix_path::unregister(&self.home, &cli(&self.app))?;
             } else {
                 // A cancelled system confirmation leaves the app installed.
-                drop((gate, guard, manual, self._owner));
+                drop((gate, guard, self._owner));
                 open(&self.app, true)?;
             }
             cleanup?;
