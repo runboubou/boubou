@@ -43,6 +43,7 @@ verification, BouBou retries once on that load, then stops with plain
 including during `prepare_only`. When `failed` includes `code` and `field`
 (such as an over-budget selection or an older v3 host rejecting the
 configuration), explain how to check the settings or update BouBou and stop.
+For `unsupported_model` on `selection`, choose a compatible export.
 On `missing_files` or plain `failed`, use Retry in BouBou or open a fresh load
 to recheck.
 

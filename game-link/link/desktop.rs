@@ -261,6 +261,13 @@ impl Game {
 
     /// Only completed refusals after verification spend this load's retry.
     pub(crate) fn admission_refused(&mut self, error: &anyhow::Error) -> bool {
+        if error.is::<boubou_runtime::models::pin::Incompatible>() {
+            self.binding
+                .as_mut()
+                .unwrap()
+                .refuse_selection("unsupported_model");
+            return true;
+        }
         let Some(cause) = error.downcast_ref::<Unavailable>() else {
             return false;
         };

@@ -494,6 +494,23 @@ fn late_refusals_share_one_automatic_retry_per_load() {
 }
 
 #[test]
+fn an_incompatible_reader_refuses_the_selection_without_retrying() {
+    let activity = Activity::default();
+    let (mut group, folder) = confirmed(&json!({"paused":false}), &activity);
+    poll(&mut group, &activity);
+    let game = group.active().unwrap();
+    let error = anyhow::Error::new(boubou_runtime::models::pin::Incompatible).context("reader");
+    assert!(game.admission_refused(&error));
+    poll(&mut group, &activity);
+    answer(&folder, "L", "failed");
+    let mail: Value =
+        serde_json::from_slice(&fs::read(folder.0.join("to_game.json")).unwrap()).unwrap();
+    assert_eq!(mail["state"]["code"], "unsupported_model");
+    assert_eq!(mail["state"]["field"], "selection");
+    assert!(group.retries().is_empty() && group.prepare(false).is_none());
+}
+
+#[test]
 fn a_file_setup_can_retry_a_measurement_but_not_a_known_limit() {
     // The Linux case lowers this process's memory limit.
     #[cfg(target_os = "linux")]
