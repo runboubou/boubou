@@ -745,8 +745,20 @@ fn installed_files(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
             }
         }
     }
+    // On Windows, checking every ancestor of every absent voice can take seconds.
+    // Skip missing folders once per scan. Still validate each file before using it.
+    #[cfg(windows)]
+    let mut folders = HashMap::new();
     paths.into_iter().filter_map(move |path| {
-        integrity::safe_destination(root, Path::new(&path)).ok()?;
+        let relative = Path::new(&path);
+        #[cfg(windows)]
+        if !*folders
+            .entry(relative.parent()?.to_owned())
+            .or_insert_with_key(|folder| crate::platform::files::local(&root.join(folder)).is_ok())
+        {
+            return None;
+        }
+        integrity::safe_destination(root, relative).ok()?;
         let file = root.join(path);
         file.is_file().then_some(file)
     })

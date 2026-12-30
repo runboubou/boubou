@@ -51,7 +51,7 @@ Disable proxies, redirects and automatic retries. Reload the files on a new conn
 
 ### Call the local API with curl
 
-In Bash or zsh with curl 7.76 or later, this helper passes the header on standard input. It shows JSON errors and keeps failed requests out of audio files.
+On macOS and Linux, paste this helper into Bash or zsh with curl 7.76 or later. It passes the header on standard input. It shows JSON errors and keeps failed requests out of audio files.
 
 ```sh
 boubou_api() {

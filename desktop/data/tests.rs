@@ -341,6 +341,24 @@ fn a_redirected_model_cache_is_never_followed() {
 }
 
 #[test]
+fn a_linked_hub_is_not_counted_or_cleaned() {
+    let data = Data::new(&[&MODEL_LOCK, &MODELS]);
+    let hub = data.folder.join("models/hub");
+    let target = data.outside.join("user models");
+    fs::rename(&hub, &target).unwrap();
+    link_folder(&target, &hub);
+    assert_eq!(models(&data.folder), 0);
+    assert!(data.remove(false).is_empty());
+    for model in MODELS {
+        assert!(
+            target
+                .join(model.strip_prefix("models/hub/").unwrap())
+                .is_file()
+        );
+    }
+}
+
+#[test]
 fn a_service_that_starts_after_the_claim_keeps_its_identity() {
     let data = Data::new(&[]);
     let claim = data.service();
