@@ -428,7 +428,7 @@ function BouBou.open(config, folder)
             if job.user and not job.handle.source then s.lastTyped = seq end
             if s.queuedQuestion == job.handle then
                 s.queuedQuestion = nil
-                if s.lostInput then s.replacement = seq end
+                if s.lostInput then s.lostInput[seq] = true end
             end
             items[#items + 1] = text
             if seq == s.ack + 1 then s.waiting, s.poll = now, now end
@@ -476,9 +476,10 @@ function BouBou.open(config, folder)
         job.user = (body.user_text ~= nil and body.user_text ~= json.null)
             or (type(item) == "table" and rawget(item, "role") == "user")
         if job.user then
+            local typed = s.queuedQuestion and not s.queuedQuestion.source
             if not source then
-                s.queuedQuestion, s.lostInput, s.replacement = request, nil, nil
-            elseif (not s.queuedQuestion or s.queuedQuestion.source) and source.id > (s.lastTyped or 0) then
+                s.queuedQuestion, s.lostInput = request, nil
+            elseif s.lostInput or (not typed and source.id > (s.lastTyped or 0)) then
                 s.queuedQuestion = request
             end
         elseif kind == "reply" and after == nil and body.say == nil and body.input == nil then
@@ -566,7 +567,7 @@ function BouBou.open(config, folder)
         if s.queuedQuestion == job.handle then
             s.queuedQuestion = nil
             if not job.handle.source or eligible(job.handle.source) then
-                s.lostInput, s.replacement = true, nil
+                s.lostInput = {} -- pending replacements by sequence
                 -- Cancelling typed words can leave a returned press eligible.
                 for i = #s.queue, index, -1 do
                     if s.queue[i].user then s.queuedQuestion = s.queue[i].handle break end
@@ -633,10 +634,11 @@ function BouBou.open(config, folder)
         end
         local request = s.active[event.request]
         if not request then return end
-        -- Only a confirmed replacement can clear a local loss if the
-        -- returned press might have expired before reaching the host.
-        if s.replacement == event.request and (event.type == "input" or event.type == "recorded") then
-            s.lostInput, s.replacement = nil, nil
+        -- A press can expire on the way to the host. Only a committed
+        -- replacement clears a local loss, never a late receipt for older input.
+        if s.lostInput and s.lostInput[event.request] then
+            s.lostInput[event.request] = nil
+            if event.type == "input" or event.type == "recorded" then s.lostInput = nil end
         end
         if event.type == "input" then
             if link.onInput then link.onInput(request, event) end

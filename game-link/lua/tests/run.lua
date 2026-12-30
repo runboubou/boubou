@@ -898,6 +898,23 @@ local function unpublishedInput()
         end
     end
 
+    -- A typed refusal can leave the earlier press current. Its committed
+    -- transcript still replaces a question cancelled locally afterwards.
+    local retry, live, source = transcript()
+    retry.blocked = false
+    local bad = assert(live.reply({ user_text = "bad", after = "stale" }))
+    retry:send(retry.ready, { { type = "done", seq = 2, request = bad.id, status = "refused",
+        admitted = false, code = "stale_position", field = "after" } }, bad.id)
+    retry.blocked = true
+    local withdrawn = assert(live.reply({ user_text = "lost" }))
+    assert(live.cancel(withdrawn))
+    retry.blocked = false
+    local fresh = assert(live.record({ source = source, user_text = "fresh" }))
+    blocked(live)
+    retry.ready.source = nil
+    retry:send(retry.ready, { { type = "recorded", seq = 3, request = fresh.id, position = "p2" } }, fresh.id)
+    assert(live.reply({}))
+
     local box, client, press = transcript()
     local typed = assert(client.reply({ user_text = "unsent" }))
     local kept = assert(client.record({ source = press, user_text = "new" }))

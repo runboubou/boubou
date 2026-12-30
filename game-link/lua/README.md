@@ -91,6 +91,11 @@ and the original target first. A transcript can arrive late. Its grant
 expires within five seconds. A newer question or pending press can cause
 `stale_source`. Language is optional. Empty speech ends in `no_speech`.
 
+To answer immediately, use `link.reply({ source = press, user_text = words })`.
+If you record speech first, wait for `onRecorded` and reply with
+`after = event.position`. A rejected source can leave an older question
+unanswered, which `link.reply({})` would still target.
+
 A matched press cuts output even for silence. Windows skips the previous
 sound's tail. New `user_text` without `after` cuts after validation, before
 token counting. See [microphone and interruption](../README.md#microphone)
@@ -191,10 +196,9 @@ and supersession suppress obsolete callbacks. Track pending work separately.
 
 `link.stop()` cuts playback even after synthesis. A lost unpublished question
 makes a bare reply return `nil, "invalid_conversation_item"`. Send new words
-or use an explicit `after`. For a replacement from a press, wait for its
-committed input before requesting a separate answer. An optional `stop_note`
-at open adds the app's text before the next question only when the player
-stopped speech before hearing a word. Direct retries skip it.
+or use an explicit `after`. An optional `stop_note` at open adds the app's
+text before the next question only when the player stopped speech before
+hearing a word. Direct retries skip it.
 
 Use `link.report()` only on explicit request. Use `BouBou.json.array()` for
 an empty array, `{}` for an object and `BouBou.json.null` for null. Sequences
