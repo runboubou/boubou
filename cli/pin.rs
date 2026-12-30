@@ -148,10 +148,13 @@ pub fn lookup(name: &Local, cache: &Path, offline: bool) -> Result<Option<Record
     }
 }
 
-pub fn repair(error: anyhow::Error, id: &str, cache: &Path) -> anyhow::Error {
-    if matches!(error.downcast_ref(), Some(InferenceError::MissingFiles)) {
+pub fn repair(error: anyhow::Error, target: &str, cache: &Path) -> anyhow::Error {
+    // A lossy path could send the repair to a different directory.
+    if cache.to_str().is_some()
+        && matches!(error.downcast_ref(), Some(InferenceError::MissingFiles))
+    {
         error.context(format!(
-            "Run `boubou pull {id}{}` to repair this exact version",
+            "Run `boubou pull {target}{}` to repair this exact version",
             cache_option(cache)
         ))
     } else {
@@ -397,9 +400,11 @@ pub fn summary(manifest: &Manifest) -> String {
 }
 
 pub fn quote(value: &str) -> String {
-    if value
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"_.-/+:=@ ".contains(&c))
+    // An unquoted leading '=' triggers command expansion in zsh.
+    if !value.starts_with('=')
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-/+:=@ ".contains(&c))
     {
         if value.contains(' ') {
             format!("\"{value}\"")
@@ -418,8 +423,9 @@ pub fn option(name: &str, value: &str) -> String {
     format!(" --{name}{separator}{}", quote(value))
 }
 
-pub fn cache_option(cache: &Path) -> String {
-    if crate::default_cache().as_deref() == Some(cache) {
+fn cache_option(cache: &Path) -> String {
+    if std::env::var_os("BOUBOU_HOME").is_none() && crate::default_cache().as_deref() == Some(cache)
+    {
         String::new()
     } else {
         option("cache-dir", &cache.to_string_lossy())
@@ -621,22 +627,22 @@ mod tests {
         };
         let a = "a".repeat(40);
         let b = "b".repeat(40);
-        let cache = crate::default_cache().unwrap();
-        let text = reproduction(&manifest, "bd1.test", &cache);
+        let cache = Path::new("local");
+        let text = reproduction(&manifest, "bd1.test", cache);
         let expected = format!(
             "boubou pin phonon:31m-en \
             --voice \"Dr Lee=hf.co/org/speakers@{b}/voices/x.safetensors\" \
             --voice Sam=hf.co/org/speakers@{b}/voices/y.safetensors -o model.json"
         );
         assert!(text.contains(&expected));
-        assert!(text.ends_with("boubou pin bd1.test -o model.json\n"));
+        assert!(text.ends_with("boubou pin bd1.test -o model.json --cache-dir local\n"));
         manifest.reader = "kokoro".into();
         manifest.files = vec![
             part(0, "graph", "sub dir/onnx/model.onnx"),
             part(0, "voice", "voices/af_sol.bin"),
         ];
         manifest.voices = vec!["Dr Lee".into()];
-        assert!(reproduction(&manifest, "bd1.test", &cache).contains(&format!(
+        assert!(reproduction(&manifest, "bd1.test", cache).contains(&format!(
             "boubou pin \"hf.co/org/base@{a}/sub dir/onnx/model.onnx\" --voice \"Dr Lee=af_sol\""
         )));
         manifest.voices = vec!["-Lee".into()];

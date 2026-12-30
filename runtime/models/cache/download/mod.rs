@@ -88,6 +88,7 @@ pub(super) fn preparation(
 }
 
 fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<File> {
+    let mut reported = false;
     fs::create_dir_all(path.parent().context("Missing cache parent")?)?;
     let file = writable(path)?;
     loop {
@@ -100,6 +101,10 @@ fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<
             Ok(()) => return Ok(file),
             Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
                 check()?;
+                if !reported {
+                    status("Waiting for access to model files...");
+                    reported = true;
+                }
                 thread::sleep(TICK);
             }
             Err(e) => return Err(e.into()),

@@ -8,7 +8,7 @@ use crate::{
         pin::{quant, whisper_export},
     },
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::{
     collections::HashMap,
     fs::File,
@@ -17,6 +17,7 @@ use std::{
 };
 
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
+const WORKER_BUSY: &str = "The selected worker is busy";
 
 #[derive(Default)]
 pub struct Pool {
@@ -357,11 +358,10 @@ impl Pool {
                 // reader is in a different group from its launcher.
                 budget::Peak::new(model, model.peak()).check_capacity_at(capacity)?;
             }
-            bail!(if occupied {
-                Unavailable::Busy
-            } else {
-                Unavailable::Capacity
-            })
+            if occupied {
+                return Err(Unavailable::Busy).context(WORKER_BUSY);
+            }
+            bail!(Unavailable::Capacity)
         }
         // Move only an admitted idle worker. Retention and slot accounting
         // follow the current binding, even after a change of alias.
@@ -397,7 +397,7 @@ impl Pool {
         // A standalone launch can pay for a second process. A session must
         // see the previous voice leave its one shared slot first.
         if self.speech_slot(model).is_some() && self.entries.lock().unwrap().keys().any(other) {
-            bail!(Unavailable::Busy)
+            return Err(Unavailable::Busy).context(WORKER_BUSY);
         }
         Ok(())
     }
@@ -877,6 +877,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(error.downcast_ref(), Some(Unavailable::Busy)));
+        assert!(error.to_string().contains("worker"));
         assert!(pool.loaded(&other));
         pool.defer(&SPEECH, Box::new(|| true));
         pool.acquire(&alternate, 1, test_support::loaded_reader)?
