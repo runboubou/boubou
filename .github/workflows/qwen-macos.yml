@@ -17,7 +17,7 @@ on:
       - 'packaging/native-archives.md'
       - '.github/scripts/check_worker_isolation.sh'
       - 'engines/isolate.rs'
-      - 'engines/linux.rs'
+      - 'engines/isolate/**'
       - 'engines/worker.rs'
   workflow_dispatch:
     inputs:

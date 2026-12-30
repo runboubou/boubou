@@ -19,7 +19,7 @@ fn main() -> std::process::ExitCode {
         let billions: u32 = args.next().context("Missing model size")?.parse()?;
         let maximum = args.next().context("Missing context capacity")?.parse()?;
         let initial = args.next().context("Missing initial context")?.parse()?;
-        let cuda = args.next().context("Missing placement")?.parse()?;
+        let cuda: bool = args.next().context("Missing placement")?.parse()?;
         let expected = if worker::pinned() {
             Some((
                 args.next().context("Missing reader")?,
@@ -40,7 +40,9 @@ fn main() -> std::process::ExitCode {
                 );
                 if kind == "probe" {
                     limit::memory(protocol::PROBE_MEMORY)?;
-                    Reader::Probe
+                    Reader::Probe {
+                        hybrid: layout.recurrent != 0,
+                    }
                 } else {
                     Reader::Text
                 }
@@ -56,7 +58,7 @@ fn main() -> std::process::ExitCode {
             Reader::Catalog(billions)
         };
         let model = model::Model::load(&path, maximum, cuda, reader);
-        if reader == Reader::Probe {
+        if matches!(reader, Reader::Probe { .. }) {
             let status = if model.is_ok() {
                 protocol::PROBE_READY
             } else {

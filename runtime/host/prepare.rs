@@ -41,7 +41,7 @@ impl Runtime {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let _preparing = Preparing;
-        Executor::check_runner(model, check)?;
+        self.executor.check_preparation(model, check)?;
         let (access, wait) = match self.executor.mode {
             Mode::Desktop => (Access::Reuse, Duration::ZERO),
             Mode::Offline => (Access::Inspect, Duration::from_secs(300)),
@@ -96,7 +96,9 @@ impl Runtime {
         ensure!(self.is_desktop(), "Local download controls unavailable");
         let result = operation.run(|| {
             for model in models {
-                Executor::check_runner(model, check).with_context(|| model.clone())?;
+                self.executor
+                    .check_preparation(model, check)
+                    .with_context(|| model.clone())?;
             }
             prepare_files(&self.executor, models, operation, check)
         });

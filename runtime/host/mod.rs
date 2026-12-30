@@ -59,7 +59,6 @@ impl Runtime {
     }
 
     pub fn expire(&self, now: Instant) {
-        self.executor.reap_probes();
         self.executor.pool.expire(now);
         // Never wait for process exit with the session list locked.
         let sessions = self.sessions.lock().unwrap().clone();

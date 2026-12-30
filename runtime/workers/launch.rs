@@ -157,6 +157,9 @@ impl Launch {
     ) -> Result<Self> {
         phase(Phase::Verifying);
         check()?;
+        if model.pin().is_some() {
+            crate::models::pin::require_isolation(model.uses_vram())?;
+        }
         let exe = executable(model)?;
         #[cfg(unix)]
         if exe
@@ -182,10 +185,6 @@ impl Launch {
         let mut command = Server::command(exe);
         command.env_clear();
         if model.pin().is_some() {
-            ensure!(
-                crate::models::pin::supported() && !model.uses_vram(),
-                "This device lacks an isolated reader for pinned models"
-            );
             command.arg("--bb1");
             #[cfg(unix)]
             command.env(super::unix::FILES, "");
@@ -375,22 +374,58 @@ impl Executor {
         Ok(())
     }
 
-    pub(crate) fn reap_probes(&self) {
-        self.retiring_probes
-            .lock()
-            .unwrap()
-            .retain_mut(|s| !s.exited());
+    pub(crate) fn check_preparation(
+        &self,
+        model: &Model,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        Self::check_runner(model, check)?;
+        // Desktop retries under pressure. Don't hash the same cached weights
+        // each time while even the temporary reader cannot start.
+        if self.mode == Mode::Desktop
+            && self.files.needs_probe(model)
+            && self.files.can_reuse(model, true)
+        {
+            self.pool.reap_probes();
+            budget::check(
+                Peak::new(model, llama::PROBE_MEMORY),
+                budget::Target::default(),
+                None,
+                check,
+            )?;
+        }
+        Ok(())
     }
 
-    /// Probe only the inherited, verified weights. This temporary worker must
-    /// never claim a generator slot or evict a running application's idle worker.
+    /// File preparation never evicts an application's idle worker.
     pub(crate) fn probe(
         &self,
         model: &Model,
         file: &File,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        self.reap_probes();
+        self.launch_probe(model, file, None, check)
+    }
+
+    fn launch_probe(
+        &self,
+        model: &Model,
+        file: &File,
+        request: Option<Peak>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let idle = request.and_then(|_| self.idle_pool());
+        let owner = idle.as_deref().unwrap_or(&self.pool);
+        owner.reap_probes();
+        // Before reclaiming for a probe, check that the full request could fit.
+        if let (Some(needed), Some(pool)) = (request, idle.as_deref()) {
+            budget::check(
+                needed,
+                budget::Target::default(),
+                Some(budget::Recovery::Preview(pool)),
+                check,
+            )?;
+        }
         let mut launch = Launch::verify(model, true, check)?;
         // Only inspect native dimensions, vocabulary and template. Compiling
         // Metal shaders here would pay the full startup cost a second time.
@@ -398,9 +433,10 @@ impl Executor {
         launch.command.env("GGML_METAL_DEVICES", "0");
         launch.attach(model.assets()[0], file.try_clone()?)?;
         let peak = Peak::new(model, llama::PROBE_MEMORY);
-        let record = budget::reserve_all(&mut [(&mut launch.command, peak)], None, check)?
-            .pop()
-            .unwrap();
+        let record =
+            budget::reserve_all(&mut [(&mut launch.command, peak)], idle.as_deref(), check)?
+                .pop()
+                .unwrap();
         check()?;
         let mut worker = launch.start(record)?;
         let result = banner(
@@ -413,7 +449,7 @@ impl Executor {
         let stopped = worker.stop();
         if stopped.is_err() {
             // Keep the charge until the whole process group has exited.
-            self.retiring_probes.lock().unwrap().push(worker);
+            owner.retiring_probes.lock().unwrap().push(worker);
         }
         result.and(stopped)
     }
@@ -422,6 +458,7 @@ impl Executor {
         &self,
         model: &Model,
         launch: &mut Launch,
+        needed: Peak,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         // A content request must not wait for another consumer's download.
@@ -442,8 +479,9 @@ impl Executor {
         };
         // A direct offline caller may own an exact pin without a stored ID.
         // Check the inherited file without publishing or downloading anything.
-        self.files
-            .probe_new(model, &files, &|m, file| self.probe(m, file, check))?;
+        self.files.probe_new(model, &files, &|m, file| {
+            self.launch_probe(m, file, Some(needed), check)
+        })?;
         for (i, (asset, file)) in files.into_iter().enumerate() {
             // The publisher's speaker index is a host-side pairing check.
             if !model.startup_asset(i) {
@@ -505,4 +543,90 @@ pub(crate) fn ready_reader(server: &Server, check: &dyn Fn() -> Result<()>) -> R
         &Model::Speech(crate::models::catalog::POCKET),
         check,
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        Runtime,
+        models::{catalog::POCKET, pin},
+        test_support,
+        workers::{Pool, reserved_reader},
+    };
+
+    #[test]
+    fn only_active_probe_admission_can_reclaim_idle_workers() -> Result<()> {
+        if !pin::supported() || test_support::responding_to_speech()? {
+            return Ok(());
+        }
+        let Some(dir) = test_support::isolated_host()? else {
+            return Ok(());
+        };
+        let host = Runtime::desktop(&dir);
+        let executor = &host.executor;
+        let model = test_support::gguf().record()?.model(None, None)?;
+        let path = executor
+            .files
+            .root
+            .join("blobs")
+            .join(model.assets()[0].sha256);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, b"gguf")?;
+        test_support::write_program(
+            &dir.join("boubou-llama"),
+            "#!/bin/sh\nprintf 'bb1\\ngguf/1 ready\\n' >&4\nread -r line <&4\n",
+        );
+        let idle = Model::Speech(POCKET);
+        let worker = reserved_reader(&idle, 1)?;
+        budget::shrink(worker.reservation(), u64::MAX)?;
+        executor.pool.acquire(&idle, 1, || Ok(worker))?.release();
+        // The invalid fixture would fail inspection if preparation read it.
+        let operation = host
+            .activity
+            .admit(crate::activity::Source::Game, None)
+            .unwrap();
+        let file = File::open(&path)?;
+        let check = || Ok(());
+        for result in [
+            host.prepare(&model, &check),
+            host.prepare_for(std::slice::from_ref(&model), &operation, &check),
+            executor.probe(&model, &file, &check),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error.downcast_ref(), Some(Unavailable::Capacity)),
+                "{error:#}"
+            );
+        }
+        let active =
+            |bytes| executor.launch_probe(&model, &file, Some(Peak::new(&model, bytes)), &check);
+        assert!(matches!(
+            active(u64::MAX).unwrap_err().downcast_ref(),
+            Some(Unavailable::Limit(_))
+        ));
+        assert!(executor.pool.loaded(&idle));
+        active(model.peak())?;
+        assert!(!executor.pool.loaded(&idle));
+        Ok(())
+    }
+
+    #[test]
+    fn admission_rechecks_a_delayed_probe_exit() -> Result<()> {
+        if test_support::responding_to_speech()? || test_support::passed_alone() {
+            return Ok(());
+        }
+        let pool = Pool::default();
+        let model = Model::Speech(POCKET);
+        let mut probe = reserved_reader(&model, 1)?;
+        budget::shrink(probe.reservation(), u64::MAX)?;
+        probe.stop()?;
+        pool.retiring_probes.lock().unwrap().push(probe);
+        budget::check(
+            Peak::new(&model, 1),
+            budget::Target::default(),
+            Some(budget::Recovery::Preview(&pool)),
+            &|| Ok(()),
+        )
+    }
 }

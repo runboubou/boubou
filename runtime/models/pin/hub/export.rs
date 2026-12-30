@@ -172,14 +172,15 @@ pub(super) fn split_gguf(path: &str) -> Option<(&str, &str)> {
     Some((base.trim_end_matches(['-', '.', '_']), label))
 }
 
-/// Include vendor mixes such as `UD-Q4_K_XL`, `Q4_K_L` and `Q4_0_4_4`.
+/// Recognize alternate quantizations without treating them as standard exports.
 fn quant_label(label: &str) -> bool {
     let lower = label.to_ascii_lowercase();
     let mix = lower
-        .strip_prefix("ud")
-        .and_then(|s| s.strip_prefix(['-', '.', '_']))
+        .split_once(['-', '.', '_'])
+        .and_then(|(prefix, rest)| matches!(prefix, "ud" | "qad").then_some(rest))
         .unwrap_or(&lower);
     file_type(mix).is_some()
+        || matches!(mix, "mxfp4" | "iq4_nl_4_4" | "iq4_nl_4_8" | "iq4_nl_8_8")
         || mix.split_once('_').is_some_and(|(bits, rest)| {
             matches!(bits.as_bytes(), [b'q', b'1'..=b'8'])
                 && rest

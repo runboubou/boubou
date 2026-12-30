@@ -112,7 +112,7 @@ pub(in crate::models) fn gguf(
     if let Some(g) = layout {
         // One staging buffer, a possibly duplicated output embedding, and
         // headroom for the tokenizer, render, allocator and graph workspace.
-        peak += g.stage + g.tied + (1 << 30) + 128 * 4 * u64::from(g.vocab);
+        peak += g.stage + g.tied + g.state_bytes() + (1 << 30) + 128 * 4 * u64::from(g.vocab);
         // Charge every layer for full FP16 K and V, even with a sliding
         // window. Also allow for two attention scores and masks per batch.
         let kv = 2

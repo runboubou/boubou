@@ -32,6 +32,25 @@ pub fn supported() -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64"))
 }
 
+/// The pin format alone does not qualify a particular worker placement.
+pub(crate) fn require_isolation(cuda: bool) -> Result<()> {
+    if !supported() {
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            bail!(
+                "External models need Landlock ABI 3 or later and seccomp. Use `boubou list` for built-in models."
+            );
+        }
+        bail!(
+            "External models require Apple silicon or x86-64 Linux. Use `boubou list` for built-in models."
+        );
+    }
+    ensure!(
+        !cuda,
+        "This build selected CUDA. External GGUF models on Linux need the CPU build. Use `boubou list` for built-in models."
+    );
+    Ok(())
+}
+
 pub const MAX_RECORD: usize = 64 * 1024;
 // Compact JSON record with a 47-byte id and a trailing newline.
 const MAX_PIN: usize = MAX_RECORD - 47 - br#"{"id":"","pin":""}"#.len() - 1;
@@ -283,7 +302,6 @@ impl Manifest {
             let layout = Layout::parse(&self.variant).context(Incompatible)?;
             ensure!(
                 layout.stage <= file.size
-                    && layout.tied <= layout.stage
                     && hub::gguf_quant(&file.path).is_none_or(|kind| kind == layout.quant),
                 Incompatible
             );
@@ -460,10 +478,7 @@ impl crate::Runtime {
             Unsupported::Hardware(message) => anyhow::anyhow!(message),
             _ => anyhow::anyhow!("Unsupported backend for this model"),
         })?;
-        ensure!(
-            supported() && !preflight.cuda,
-            "This device lacks an isolated reader for pinned models"
-        );
+        require_isolation(preflight.cuda)?;
         let selection = catalog::Selection::from(preflight.clone());
         if !confirm(&selection)? {
             return Ok(false);

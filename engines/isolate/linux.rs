@@ -1,4 +1,4 @@
-//! Confine an x86-64 Linux CPU worker. Every other target must refuse the job.
+//! Confine a Linux x86-64 CPU worker with Landlock and seccomp.
 use anyhow::Result;
 use std::{
     ffi::c_long,

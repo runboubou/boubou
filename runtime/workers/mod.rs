@@ -25,7 +25,7 @@ use launch::{Launch, ready};
 pub(crate) use pool::{Lease, Pool};
 use std::{
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
 };
 #[cfg(unix)]
 pub use unix::Server;
@@ -44,7 +44,6 @@ pub(crate) struct Executor {
     pub(crate) files: Arc<Inventory>,
     pub(crate) mode: Mode,
     standalone: Option<Weak<Pool>>,
-    retiring_probes: Mutex<Vec<Server>>,
 }
 
 impl Executor {
@@ -54,7 +53,6 @@ impl Executor {
             files: Arc::new(Inventory::new(cache)),
             mode,
             standalone: None,
-            retiring_probes: Mutex::default(),
         }
     }
 
@@ -105,8 +103,9 @@ impl Executor {
         }
         // An unstaged pin must fail before a built-in download starts.
         commands.sort_by_key(|(model, _)| model.pin().is_none());
+        let needed = choices.peak();
         for (model, launch) in &mut commands {
-            self.attach_files(model, launch, check)
+            self.attach_files(model, launch, needed, check)
                 .with_context(|| model.clone())?;
         }
         check()?;
@@ -158,7 +157,6 @@ impl Executor {
             standalone: Some(Arc::downgrade(&self.pool)),
             files: self.files.clone(),
             mode: self.mode,
-            retiring_probes: Mutex::default(),
         })
     }
 
@@ -193,7 +191,7 @@ impl Executor {
                     }
                 }
                 let mut launch = Launch::verify(model, false, check)?;
-                self.attach_files(model, &mut launch, check)?;
+                self.attach_files(model, &mut launch, needed, check)?;
                 if matches!(model, Model::Speech(_)) {
                     budget::check(
                         needed,

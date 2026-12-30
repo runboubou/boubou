@@ -205,7 +205,7 @@ impl<'a> Job<'a> {
                         {
                             budget::shrink(lease.worker().reservation(), old)?;
                         }
-                        lease.release_unused();
+                        lease.release_rejected();
                         return Err(InferenceError::InvalidInput.into());
                     }
                     ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
@@ -263,26 +263,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_cancelled_resize_keeps_the_worker_charged_for_the_larger_cache() -> Result<()> {
+    fn a_rejected_prompt_keeps_the_cache_and_cancellation_keeps_the_larger_charge() -> Result<()> {
         use crate::{
-            models::catalog::Model,
             test_support,
             workers::{Pool, reserved_reader},
         };
         if test_support::responding_to_speech()? || test_support::passed_alone() {
             return Ok(());
         }
-        let model = Model::Speech(crate::models::catalog::POCKET);
+        let model = test_support::gguf().record()?.model(None, None)?;
         let worker = reserved_reader(&model, 40)?;
         let reader = worker.reservation().try_clone()?;
         let pool = Pool::new(1);
-        pool.acquire(&model, 1, || Ok(worker))?.release();
+        let reject = |lease, resize| -> Result<()> {
+            let mut rejected = Job::start(lease, b"reject", &|| Ok(()), resize)?;
+            let error = rejected.next(&mut [], false, &|| Ok(())).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(InferenceError::InvalidInput)
+            ));
+            assert_eq!(budget::read_peak(&reader)?, 40);
+            Ok(())
+        };
+        reject(pool.acquire(&model, 1, || Ok(worker))?, None)?;
         let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
-        let grow = |lease: &Lease<'_>, size| {
+        let resize = |lease: &Lease<'_>, size| {
             let change = budget::Resize::Live(lease.worker(), size);
             budget::resize(&model, change, None, &|| Ok(()))
         };
-        let old = grow(&lease, 80)?;
+        let old = resize(&lease, 80)?;
         let start = Job::start(
             lease,
             b"clean",
@@ -291,15 +300,11 @@ mod tests {
         );
         assert!(start.is_err());
         assert_eq!(budget::read_peak(&reader)?, 40);
-        let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
-        let old = grow(&lease, 80)?;
-        let mut rejected = Job::start(lease, b"reject", &|| Ok(()), Some((old, 80)))?;
-        let error = rejected.next(&mut [], false, &|| Ok(())).unwrap_err();
-        assert!(matches!(
-            error.downcast_ref(),
-            Some(InferenceError::InvalidInput)
-        ));
-        assert_eq!(budget::read_peak(&reader)?, 40);
+        for size in [80, 20] {
+            let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
+            let old = resize(&lease, size)?;
+            reject(lease, Some((old, size)))?;
+        }
         for (size, cancelled, charged) in [
             (80, true, 80),
             (40, false, 40),
@@ -308,7 +313,7 @@ mod tests {
             (40, false, 40),
         ] {
             let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
-            let old = grow(&lease, size)?;
+            let old = resize(&lease, size)?;
             let input: &[u8] = if cancelled { b"cooperate" } else { b"clean" };
             let mut job = Job::start(lease, input, &|| Ok(()), Some((old, size)))?;
             let mut frame = [0; 2];

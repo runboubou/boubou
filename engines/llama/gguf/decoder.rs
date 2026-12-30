@@ -2,7 +2,7 @@
 //! reader still checks the native graph and the actual chat template.
 use super::{
     ARRAY, BOOL, F32, INT32, Metadata, Q6_K, Q8_0, STRING, Tensors, UINT32, read, read_u32,
-    read_u64, recurrent, string, uint,
+    read_u64, string, uint,
 };
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
@@ -26,12 +26,14 @@ pub struct Layout {
     pub stage: u64,
     /// Input embeddings that may also be placed on the output device.
     pub tied: u64,
+    /// F32 elements for a single sequence in a recurrent layer, if present.
+    pub recurrent: u32,
 }
 
 impl Layout {
     pub fn variant(&self) -> String {
         format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             self.architecture,
             self.context,
             self.width,
@@ -43,7 +45,8 @@ impl Layout {
             self.vocab,
             self.quant,
             self.stage,
-            self.tied
+            self.tied,
+            self.recurrent
         )
     }
 
@@ -66,10 +69,15 @@ impl Layout {
             quant: number()?.parse()?,
             stage: number()?.parse()?,
             tied: number()?.parse()?,
+            recurrent: number()?.parse()?,
         };
         ensure!(layout.variant() == variant, "Noncanonical GGUF variant");
         layout.validate()?;
         Ok(layout)
+    }
+
+    pub fn state_bytes(&self) -> u64 {
+        4 * u64::from(self.layers) * u64::from(self.recurrent)
     }
 
     fn validate(&self) -> Result<()> {
@@ -99,21 +107,12 @@ impl Layout {
                     .is_some_and(|n| n <= i32::MAX as u32),
             "Unsupported GGUF transformer dimensions"
         );
-        if self.architecture == "qwen35" {
-            // One F32 convolution and state row per recurrent layer, for
-            // one sequence with no rollback. Each must fit the full-attention
-            // charge that this layer already receives at the initial context.
-            let inner = u64::from(self.heads) * 256;
-            let state = 4 * (3 * (inner + 4096) + 128 * inner);
-            let cache = 2
-                * u64::from(self.kv_heads)
-                * u64::from(self.key + self.value)
-                * u64::from(self.context.min(8192));
-            ensure!(
-                128 * inner <= u64::from(u32::MAX) && state <= cache,
-                "Unsupported Qwen3.5 recurrent dimensions"
-            );
-        }
+        // Unlike KV, llama.cpp materializes recurrent state even in no_alloc
+        // mode. Leave the rest of the probe budget for the vocabulary and graph.
+        ensure!(
+            self.state_bytes() <= 256 << 20,
+            "GGUF recurrent state is too large for inspection"
+        );
         ensure!(
             matches!(self.quant, 0..=3 | 7..=32 | 36..=41),
             "Unsupported GGUF file type {}",
@@ -125,8 +124,11 @@ impl Layout {
 
 fn architecture(name: &str) -> Result<String> {
     ensure!(
-        name != "llama-embed",
-        "Embedding-only GGUF has no text decoder"
+        !matches!(
+            name,
+            "llama-embed" | "gemma-embedding" | "qwen3tts" | "pockettts"
+        ),
+        "This GGUF does not produce text"
     );
     ensure!(
         (1..=64).contains(&name.len())
@@ -157,7 +159,7 @@ fn per_layer(mut raw: &[u8], layers: u32) -> Result<Vec<u32>> {
             .collect::<Result<_>>()?
     };
     ensure!(
-        values.iter().all(|n| (1..=MAX_WIDTH).contains(n)),
+        values.iter().all(|&n| n <= MAX_WIDTH),
         "Invalid GGUF dimension"
     );
     Ok(values)
@@ -204,7 +206,10 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
             && !values
                 .keys()
                 .filter_map(|k| k.strip_prefix(&prefix))
-                .any(|k| (k.starts_with("ssm.") && arch != "qwen35")
+                .any(|k| k.starts_with("kda.")
+                    || k.starts_with("ple.")
+                    || k.starts_with("wkv.")
+                    || k.starts_with("hyper_connection.")
                     || k.starts_with("attention.indexer.")
                     || k.starts_with("attention.kv_lora_rank")
                     || k.starts_with("attention.recurrent_layers")
@@ -215,7 +220,7 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
         "Expected a causal GGUF decoder with conventional attention"
     );
     ensure!(
-        !matches!(text("tokenizer.ggml.model")?, "none" | "no_vocab"),
+        !matches!(text("tokenizer.ggml.model")?, "none" | "no_vocab" | "test"),
         "Missing GGUF tokenizer"
     );
     ensure!(
@@ -241,14 +246,56 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
             .map(|v| per_layer(v, layers).with_context(|| format!("Invalid {key}")))
             .transpose()
     };
-    dimensions("feed_forward_length")?;
+    // llama_hparams::n_embd_r and n_embd_s, with one sequence and no
+    // rollback. Count both buffers even on layers that also use attention.
+    let state_dim = |key| -> Result<u64> {
+        let n = required(key)?;
+        ensure!((1..=MAX_WIDTH).contains(&n), "Invalid GGUF {key}");
+        Ok(n.into())
+    };
+    let has_ssm = values.keys().any(|key| {
+        key.strip_prefix(&prefix)
+            .is_some_and(|k| k.starts_with("ssm."))
+    });
+    let recurrent = if let Some(cache) = field("shortconv.l_cache")? {
+        ensure!(
+            !has_ssm && (2..=MAX_WIDTH).contains(&cache),
+            "Invalid GGUF convolution"
+        );
+        u64::from(width) * u64::from(cache - 1)
+    } else if has_ssm {
+        let conv = state_dim("ssm.conv_kernel")?;
+        let inner = state_dim("ssm.inner_size")?;
+        let groups = state_dim("ssm.group_count")?;
+        let state = state_dim("ssm.state_size")?;
+        state_dim("ssm.time_step_rank")?;
+        let span = inner + 2 * groups * state;
+        ensure!(span <= u64::from(u32::MAX), "Invalid GGUF state width");
+        (conv - 1) * span + state * inner
+    } else {
+        0
+    };
+    if let Some(ff) = dimensions("feed_forward_length")? {
+        ensure!(
+            ff.iter().all(|&n| (1..=131_072).contains(&n)),
+            "Invalid GGUF feed-forward width"
+        );
+    }
     let heads = dimensions("attention.head_count")?.context("Missing GGUF attention heads")?;
     let kv = dimensions("attention.head_count_kv")?;
     let kv = kv.as_ref().unwrap_or(&heads);
     // The two maxima may come from different layers. llama.cpp infers
     // default K and V widths from layer zero before applying overrides.
     ensure!(
-        heads.iter().zip(kv).all(|(h, k)| h.is_multiple_of(*k)),
+        heads.iter().zip(kv).enumerate().all(|(i, (&h, &k))| {
+            if h == 0 {
+                return false;
+            }
+            let tensor = |name| weights.contains_key(&format!("blk.{i}.{name}.weight"));
+            let attention = k != 0 && (tensor("attn_q") || tensor("attn_qkv"));
+            let state = recurrent > 0 && (tensor("shortconv.conv") || tensor("ssm_conv1d"));
+            (k == 0 || h.is_multiple_of(k)) && (attention || state)
+        }),
         "Invalid GGUF grouped attention"
     );
     let size = width / heads[0];
@@ -274,6 +321,7 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
         value: head_size("attention.value_length")?,
         vocab,
         quant: number("general.file_type")?.context("Missing GGUF file type")?,
+        recurrent: recurrent.try_into().context("Oversized GGUF state")?,
         stage: weights.values().map(|t| t.bytes).max().unwrap(),
         tied: if weights.contains_key("output.weight") {
             0
@@ -282,16 +330,9 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
         },
     };
     layout.validate()?;
-    if layout.architecture == "qwen35" {
-        for (name, _, expected) in recurrent(layout.heads) {
-            ensure!(number(name)? == Some(expected), "Unsupported {name:?}");
-        }
-    }
     ensure!(
-        embedding.shape == [u64::from(width), u64::from(vocab)]
-            && (0..layout.layers).all(|i| weights.contains_key(&format!("blk.{i}.attn_q.weight"))
-                || weights.contains_key(&format!("blk.{i}.attn_qkv.weight"))),
-        "Missing or incompatible GGUF token embedding or attention weights"
+        embedding.shape == [u64::from(width), u64::from(vocab)],
+        "Incompatible GGUF token embedding"
     );
     // general.file_type identifies the export recipe. Row widths and
     // per-tensor overrides can replace every nominal block in a mixed export.
@@ -386,7 +427,7 @@ mod tests {
     #[test]
     fn preflight_uses_verified_dimensions_even_for_an_unlisted_decoder() -> Result<()> {
         let model = scan(|_| {})?;
-        let variant = "new-model:1024:256:2:4:4:64:64:2:15:36864:544";
+        let variant = "new-model:1024:256:2:4:4:64:64:2:15:36864:544:0";
         assert_eq!(model.variant(), variant);
         assert_eq!(Layout::parse(variant)?, model);
         let model = scan(|m| {
@@ -447,11 +488,39 @@ mod tests {
     }
 
     #[test]
-    fn recurrent_state_must_fit_the_initial_cache_without_tool_qualification() -> Result<()> {
-        // One recurrent row and 798 full-attention slots both take 3,268,608 bytes.
-        let variant = "qwen35:798:5120:64:24:4:256:256:248320:15:1042944000:0";
-        assert_eq!(Layout::parse(variant)?.qwen(), None);
-        assert!(Layout::parse(&variant.replace(":798:", ":797:")).is_err());
+    fn hybrid_attention_and_state_are_both_charged_without_family_names() -> Result<()> {
+        let ssm = |m: &mut Metadata| {
+            for (key, n) in [
+                ("conv_kernel", 4),
+                ("state_size", 256),
+                ("group_count", 1),
+                ("time_step_rank", 48),
+                ("inner_size", 3072),
+            ] {
+                m.insert(format!("new-model.ssm.{key}"), number(n));
+            }
+        };
+        let parallel = scan(ssm)?;
+        assert_eq!(parallel.state_bytes(), 2 * 3_188_736);
+        assert_eq!(Layout::parse(&parallel.variant())?, parallel);
+        let conv = scan(|m| {
+            m.insert("new-model.shortconv.l_cache".into(), number(3));
+        })?;
+        assert_eq!(conv.state_bytes(), 2 * 256 * 2 * 4);
+        assert!(
+            scan(|m| {
+                ssm(m);
+                m.insert("new-model.ssm.state_size".into(), number(1 << 20));
+            })
+            .is_err()
+        );
+        assert!(
+            scan(|m| {
+                ssm(m);
+                m.insert("new-model.kda.head_dim".into(), number(128));
+            })
+            .is_err()
+        );
         Ok(())
     }
 
@@ -483,6 +552,7 @@ mod tests {
             ("general.type", text("adapter")),
             ("general.alignment", number(0)),
             ("general.file_type", number(7)),
+            ("tokenizer.ggml.model", text("test")),
             ("new-model.attention.causal", vec![BOOL as u8, 0, 0, 0, 0]),
             ("new-model.ssm.inner_size", number(32)),
             ("new-model.block_count", number(513)),

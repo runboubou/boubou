@@ -24,7 +24,7 @@ pub(super) enum Reader {
     Catalog(u32),
     Qwen,
     Text,
-    Probe,
+    Probe { hybrid: bool },
 }
 
 enum Template {
@@ -51,7 +51,7 @@ pub(super) struct Generator<'a> {
 
 impl Model {
     pub(super) fn load(path: &Path, maximum: u32, cuda: bool, reader: Reader) -> Result<Self> {
-        let probe = reader == Reader::Probe;
+        let probe = matches!(reader, Reader::Probe { .. });
         let mut backend = LlamaBackend::init()?;
         backend.void_logs();
         // CUDA can reclaim the GGUF mapping after upload. CPU repacks
@@ -93,9 +93,9 @@ impl Model {
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         let source = weights.chat_template(None)?.to_string()?;
         let template = match reader {
-            Reader::Probe | Reader::Text => {
-                if probe {
-                    check_decoder(&mut weights)?;
+            Reader::Probe { .. } | Reader::Text => {
+                if let Reader::Probe { hybrid } = reader {
+                    check_decoder(&mut weights, hybrid)?;
                 }
                 Template::Text(crate::alloc::bounded(|| {
                     text::Template::new(env, source, &weights.vocab(), maximum)
@@ -168,13 +168,12 @@ fn instructions(history: &[Value]) -> Result<(Option<String>, &[Value])> {
 }
 
 // The effective attention mode is a context property. A single token is
-// sufficient to ask the backend. During inspection no_alloc also applies
-// to this context's weights, KV cache and compute graph.
-fn check_decoder(weights: &mut LlamaModel) -> Result<()> {
+// sufficient to ask the backend. no_alloc skips weights, KV and the
+// compute graph, but recurrent state still consumes probe memory.
+fn check_decoder(weights: &mut LlamaModel, hybrid: bool) -> Result<()> {
     use llama_cpp_sys_2 as sys;
     ensure!(
-        !weights.is_recurrent()
-            && (!weights.is_hybrid() || weights.meta_val_str("general.architecture")? == "qwen35"),
+        !weights.is_recurrent() && weights.is_hybrid() == hybrid,
         "Unsupported decoder memory layout"
     );
     // SAFETY: In the pinned 0.1.161 bindings, both LlamaModel and its Ptr

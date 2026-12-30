@@ -1,6 +1,4 @@
 //! Confine a worker before it reads weights that no release has reviewed.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-use anyhow::Result;
 
 /// Check in the child too. Another thread might have opened a file between
 /// the host listing its descriptors and spawning the worker.
@@ -28,62 +26,20 @@ pub fn check_handles() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The worker keeps its open descriptors, the CPU and Metal. It loses the
-/// network, user files, new processes and the shared Metal shader cache.
-/// Call this once, before Metal starts: Metal keeps that cache open for writing.
 #[cfg(target_os = "macos")]
-pub fn restrict() -> Result<()> {
-    use anyhow::ensure;
-    use std::{
-        ffi::{CStr, c_char, c_int, c_void},
-        ptr::null_mut,
-    };
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFBundleGetMainBundle() -> *mut c_void;
-    }
-    unsafe extern "C" {
-        fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
-        fn sandbox_free_error(error: *mut c_char);
-    }
-    // Reopening /dev/fd/N duplicates an inherited descriptor and its access
-    // mode. The file behind it stays unreachable by path.
-    const PROFILE: &CStr = cr#"
-(version 1)
-(deny default)
-; The default still permits sockets and reading the arguments of other processes.
-(deny process-info* system-socket)
-(allow file-read-data (regex #"^/dev/fd/[0-9]+$"))
-(allow file-read* (subpath "/System/Library"))
-(allow sysctl-read (sysctl-name-prefix "hw."))
-(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService"))
-(allow iokit-open-user-client
-    (iokit-user-client-class "AGXDeviceUserClient" "IOSurfaceRootUserClient"))
-"#;
-    let mut reason = null_mut();
-    // SAFETY: the profile is NUL-terminated and both pointers outlive the call.
-    let status = unsafe {
-        // Metal needs the main bundle, which is found by path and then cached.
-        CFBundleGetMainBundle();
-        // With no flags the first argument is the profile itself.
-        let status = sandbox_init(PROFILE.as_ptr(), 0, &mut reason);
-        if !reason.is_null() {
-            sandbox_free_error(reason);
-        }
-        status
-    };
-    ensure!(status == 0, "Cannot isolate the worker");
-    Ok(())
-}
+#[path = "isolate/macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::restrict;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[path = "linux.rs"]
+#[path = "isolate/linux.rs"]
 mod linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux::restrict;
 
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]
-pub fn restrict() -> Result<()> {
+pub fn restrict() -> anyhow::Result<()> {
     anyhow::bail!("Worker isolation is unavailable on this platform")
 }
 

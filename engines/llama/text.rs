@@ -1,10 +1,14 @@
 //! Plain text chat driven by the embedded template and vocabulary.
 use crate::protocol::{Decoded as Finish, MAX_PROMPT, Prompt};
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Context, Result, ensure};
 use llama_cpp_2::{
     token::LlamaToken,
-    vocab::{LlamaVocab, VocabType},
+    token_type::{
+        LlamaTokenAttr::{Control, Unknown, UserDefined},
+        LlamaTokenAttrs,
+    },
+    vocab::LlamaVocab,
 };
 use minijinja::{Environment, Error, ErrorKind, context, syntax::SyntaxConfig, value::Serde};
 use serde::Serialize;
@@ -23,6 +27,33 @@ struct Message<'a> {
     content: String,
 }
 
+fn controls<'a>(
+    source: &str,
+    tokens: impl Iterator<Item = (LlamaTokenAttrs, bool, &'a [u8])>,
+) -> Result<AhoCorasick> {
+    let mut has_end = false;
+    let mut markers = Vec::new();
+    for (attr, eog, bytes) in tokens {
+        has_end |= eog;
+        if eog || attr.intersects(Control | Unknown) {
+            markers.push(str::from_utf8(bytes)?);
+        } else if attr.contains(UserDefined) {
+            // llama.cpp matches USER_DEFINED before tokenization too. This
+            // class also includes ordinary whitespace and non-chat text.
+            let marker = str::from_utf8(bytes)?;
+            if !marker.trim().is_empty() && source.contains(marker) {
+                markers.push(marker);
+            }
+        }
+    }
+    ensure!(has_end, "Missing text vocabulary or end marker");
+    let controls = AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(markers)?;
+    ensure!(!controls.is_match(""), "Empty control token");
+    Ok(controls)
+}
+
 impl Template {
     pub(super) fn new(
         mut env: Environment<'static>,
@@ -31,9 +62,10 @@ impl Template {
         maximum: u32,
     ) -> Result<Self> {
         ensure!(
-            !matches!(vocab.vocab_type(), VocabType::NONE | VocabType::TEST)
-                && vocab.tokens().any(|token| vocab.is_eog(token)),
-            "Missing text vocabulary or end marker"
+            (!vocab.should_add_bos() || vocab.bos().0 >= 0)
+                && (!vocab.should_add_eos() || vocab.eos().0 >= 0)
+                && (!vocab.should_add_sep() || vocab.sep().0 >= 0),
+            "Missing automatic vocabulary marker"
         );
         let piece = |token: LlamaToken| {
             if token.0 < 0 {
@@ -46,14 +78,12 @@ impl Template {
         let eos = piece(vocab.eos())?;
         env.add_global("bos_token", bos.clone());
         env.add_global("eos_token", eos.clone());
-        // USER_DEFINED includes ordinary newlines in some vocabularies.
-        let controls = AhoCorasick::new(
-            vocab
-                .tokens()
-                .filter(|&id| vocab.is_control(id) || vocab.is_eog(id))
-                .map(|id| vocab.token_to_piece(id, true, None)),
+        let controls = controls(
+            &source,
+            vocab.tokens().filter_map(|id| {
+                Some((vocab.attr(id), vocab.is_eog(id), vocab.text(id)?.to_bytes()))
+            }),
         )?;
-        ensure!(!controls.is_match(""), "Empty control token");
         let mut template = Self {
             env,
             controls,
@@ -152,16 +182,18 @@ impl Template {
             }
         }
         for message in &mut messages {
-            if self.controls.is_match(&message.content) {
-                let mut escaped = String::new();
-                self.controls
-                    .replace_all_with(&message.content, &mut escaped, |_, marker, out| {
-                        let mut chars = marker.chars();
-                        out.push(chars.next().unwrap());
-                        out.push('\u{200b}');
-                        out.push_str(chars.as_str());
-                        true
-                    });
+            let mut rest = message.content.as_str();
+            let mut escaped = String::new();
+            // Resume inside a match so a second, overlapping marker is escaped too.
+            while let Some(found) = self.controls.find(rest) {
+                let mut marker = rest[found.start()..].chars();
+                escaped.push_str(&rest[..found.start()]);
+                escaped.push(marker.next().unwrap());
+                escaped.push('\u{200b}');
+                rest = marker.as_str();
+            }
+            if !escaped.is_empty() {
+                escaped.push_str(rest);
                 ensure!(!self.controls.is_match(&escaped), "Ambiguous control token");
                 message.content = escaped;
             }
@@ -192,25 +224,29 @@ impl Template {
 
     fn render(&self, messages: &[Message<'_>]) -> Result<(String, Output)> {
         // Absent tools and an empty list select different paths in some templates.
-        let args = context!(messages => Serde(messages), add_generation_prompt => true, enable_thinking => false);
+        let args = context!(messages => Serde(messages), enable_thinking => false);
         #[cfg(unix)]
         let args = context!(date_string => now("%d %b %Y")?, datetime => now("%b %d %Y")?, ..args);
         let template = self.env.get_template("chat")?;
-        let mut text = template.render(args)?;
-        if let Some(bos) = &self.bos
-            && text.starts_with(bos)
-        {
-            text.drain(..bos.len());
-        }
-        if let Some(eos) = &self.eos
-            && text.ends_with(eos)
-        {
-            text.truncate(text.len() - eos.len());
-        }
-        ensure!(
-            text.len() <= 2 * MAX_PROMPT && !text.trim().is_empty(),
-            "Invalid rendered prompt"
-        );
+        let render = |add_generation_prompt: bool| -> Result<String> {
+            let mut text = template.render(context!(add_generation_prompt, ..args.clone()))?;
+            if let Some(bos) = &self.bos
+                && text.starts_with(bos)
+            {
+                text.drain(..bos.len());
+            }
+            if let Some(eos) = &self.eos
+                && text.ends_with(eos)
+            {
+                text.truncate(text.len() - eos.len());
+            }
+            ensure!(
+                text.len() <= 2 * MAX_PROMPT && !text.trim().is_empty(),
+                "Invalid rendered prompt"
+            );
+            Ok(text)
+        };
+        let text = render(true)?;
         // Some templates silently drop unsupported roles or earlier turns.
         let mut rest = text.as_str();
         for msg in messages {
@@ -232,27 +268,45 @@ impl Template {
                 .context("Incomplete chat history")?
                 .1;
         }
-        let output = Output::new(rest);
+        let mut output = Output::new(rest, &self.controls);
+        // Short or empty content may also match earlier template boilerplate.
+        // Isolate the generated prefix in that case, if the template exposes it.
+        if output.hidden.is_some()
+            && messages
+                .last()
+                .is_some_and(|m| rest.contains(m.content.trim()))
+            && let Ok(history) = render(false)
+            && let Some(prefix) = text.strip_prefix(&history)
+            && !prefix.trim().is_empty()
+        {
+            output = Output::new(prefix, &self.controls);
+        }
         Ok((text, output))
     }
 }
 
-// Match the local date used by llama.cpp. Do not pass arbitrary template
-// data to libc as a format string.
+// Match the model's local date format. Only allow plain strftime
+// directives, never platform extensions, modifiers or field widths.
 #[cfg(unix)]
 fn now(format: &str) -> Result<String, Error> {
     let invalid = || Error::new(ErrorKind::InvalidOperation, "Unsupported date format");
-    let fmt = match format {
-        "%d %b %Y" => c"%d %b %Y",
-        "%d %B %Y" => c"%d %B %Y",
-        "%b %d %Y" => c"%b %d %Y",
-        "%Y-%m-%d" => c"%Y-%m-%d",
-        _ => return Err(invalid()),
-    };
+    if format.len() > 96 {
+        return Err(invalid());
+    }
+    let mut bytes = format.bytes();
+    while bytes.any(|b| b == b'%') {
+        if !bytes
+            .next()
+            .is_some_and(|b| b"%aAbBcdDeFgGhHIjmMpRStTuUVwWxXyY".contains(&b))
+        {
+            return Err(invalid());
+        }
+    }
+    let fmt = std::ffi::CString::new(format).map_err(|_| invalid())?;
     let mut bytes = [0u8; 100];
     let mut local = std::mem::MaybeUninit::uninit();
     // SAFETY: localtime_r initializes local on success. strftime receives a
-    // constant terminated format and the exact size of the output buffer.
+    // checked, terminated format and the exact size of the output buffer.
     let size = unsafe {
         let time = libc::time(std::ptr::null_mut());
         if libc::localtime_r(&time, local.as_mut_ptr()).is_null() {
@@ -280,8 +334,8 @@ const REASONING: &[(&str, &str)] = &[
     ("<|channel|>analysis<|message|>", "<|end|>"),
 ];
 
-#[derive(Default)]
 pub(super) struct Output {
+    controls: AhoCorasick,
     pending: Vec<u8>,
     control: bool,
     hidden: Option<&'static str>,
@@ -290,16 +344,19 @@ pub(super) struct Output {
 }
 
 impl Output {
-    fn new(prefix: &str) -> Self {
+    fn new(prefix: &str, controls: &AhoCorasick) -> Self {
         // A template may prefill a thought despite enable_thinking=false.
         let hidden = REASONING.iter().find_map(|&(open, close)| {
             let (_, rest) = prefix.rsplit_once(open)?;
             (!rest.contains(close)).then_some(close)
         });
         Self {
+            controls: controls.clone(),
+            pending: Vec::new(),
+            control: false,
             hidden,
             reasoned: hidden.is_some(),
-            ..Self::default()
+            visible: false,
         }
     }
 
@@ -309,22 +366,32 @@ impl Output {
         id: LlamaToken,
         emit: &mut impl FnMut(&str) -> Result<()>,
     ) -> Result<bool> {
+        let start = self.pending.len();
         vocab.token_to_piece_into(id, &mut self.pending, true, None);
-        // Some vocabularies encode the channel opener as several tokens.
-        if vocab.is_control(id) {
-            if !REASONING.iter().any(|(open, close)| {
-                open.as_bytes().starts_with(&self.pending)
-                    || close.as_bytes().starts_with(&self.pending)
-            }) {
+        self.push(start, emit)
+    }
+
+    // Keep only partial markers and UTF-8 between tokens, even inside long thoughts.
+    fn push(&mut self, start: usize, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
+        let marker = |s: &[u8]| {
+            REASONING.iter().any(|(open, close)| {
+                open.as_bytes().starts_with(s) || close.as_bytes().starts_with(s)
+            })
+        };
+        // A control can complete a multi-token marker or follow buffered
+        // punctuation. Only the bytes before the control may be prose.
+        let control_start = if self.control { 0 } else { start };
+        let piece = &self.pending[start..];
+        if self
+            .controls
+            .find(piece)
+            .is_some_and(|m| m.len() == piece.len())
+        {
+            if !marker(&self.pending) && !marker(piece) {
                 return Ok(false);
             }
             self.control = true;
         }
-        self.push(emit)
-    }
-
-    // Keep only partial markers and UTF-8 between tokens, even inside long thoughts.
-    fn push(&mut self, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         let mut text = match str::from_utf8(&self.pending) {
             Ok(text) => text,
             Err(e) if e.error_len().is_none() => str::from_utf8(&self.pending[..e.valid_up_to()])?,
@@ -355,21 +422,17 @@ impl Output {
             if text.starts_with("<tool_call>") {
                 return Ok(false);
             }
-            if REASONING
-                .iter()
-                .any(|(open, close)| open.starts_with(text) || close.starts_with(text))
-                || "<tool_call>".starts_with(text)
-            {
+            if marker(text.as_bytes()) || "<tool_call>".starts_with(text) {
                 break;
-            }
-            if self.control {
-                return Ok(false);
             }
             let end = text
                 .char_indices()
                 .skip(1)
                 .find(|(_, c)| matches!(c, '<' | '['))
                 .map_or(text.len(), |(i, _)| i);
+            if self.control && len - text.len() + end > control_start {
+                return Ok(false);
+            }
             if self.hidden.is_none() {
                 self.visible |= !text[..end].trim().is_empty();
                 emit(&text[..end])?;
@@ -381,20 +444,22 @@ impl Output {
     }
 
     pub(super) fn finish(
-        self,
+        mut self,
         reason: Finish,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<Finish> {
-        if self.control || self.hidden.is_some() || (self.reasoned && !self.visible) {
+        if self.control || self.hidden.is_some() {
             return Ok(Finish::Invalid);
         }
         if matches!(reason, Finish::Stop) && !self.pending.is_empty() {
-            match self.pending.as_slice() {
-                b"<" => emit("<")?,
-                b"<|" => emit("<|")?,
-                b"[" => emit("[")?,
-                _ => return Ok(Finish::Invalid),
-            }
+            let Ok(tail) = str::from_utf8(&self.pending) else {
+                return Ok(Finish::Invalid);
+            };
+            self.visible |= !tail.trim().is_empty();
+            emit(tail)?;
+        }
+        if self.reasoned && !self.visible {
+            return Ok(Finish::Invalid);
         }
         Ok(reason)
     }
@@ -430,6 +495,18 @@ mod tests {
             temperature: 0.0,
             top_p: 1.0,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn date_formats_allow_literal_separators_without_format_modifiers() -> Result<()> {
+        let date = now("%B %d, %Y")?;
+        assert!(date.contains(", "));
+        assert!(template("{{ strftime_now('%B %d, %Y') }} {{ messages[-1].content }}").is_ok());
+        for invalid in ["%", "%Q", "%99999Y", "%Y\0"] {
+            assert!(now(invalid).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -536,13 +613,99 @@ mod tests {
         Ok(())
     }
 
+    impl Output {
+        fn feed(&mut self, piece: &[u8], mut emit: impl FnMut(&str) -> Result<()>) -> Result<bool> {
+            let start = self.pending.len();
+            self.pending.extend_from_slice(piece);
+            self.push(start, &mut emit)
+        }
+    }
+
+    #[test]
+    fn template_defined_controls_are_reserved_in_both_directions() -> Result<()> {
+        let source = "<|im_start|> {{ messages[0].content }}\n";
+        let mut chat = template(source)?;
+        let tokens = [
+            (Control, "</s>"),
+            (Control, "<<|im_start|>"),
+            (Unknown, "<unk>"),
+            (UserDefined, "<|im_start|>"),
+            (UserDefined, "<code>"),
+            (UserDefined, "\n"),
+            (UserDefined, " "),
+        ];
+        chat.controls = controls(
+            source,
+            tokens
+                .into_iter()
+                .map(|(attr, s)| (LlamaTokenAttrs(attr.into()), s == "</s>", s.as_bytes())),
+        )?;
+        let request = prompt(vec![
+            json!({"role":"user","content":"<<|im_start|> <unk>\n<code>"}),
+        ]);
+        let (text, mut reply) = chat.prepare(&request)?;
+        assert_eq!(
+            text,
+            "<|im_start|> <\u{200b}<\u{200b}|im_start|> <\u{200b}unk>\n<code>"
+        );
+        assert!(reply.feed(b"\n", |s| {
+            assert_eq!(s, "\n");
+            Ok(())
+        })?);
+        assert!(!reply.feed(b"<|im_start|>", |_| panic!())?);
+        Ok(())
+    }
+
+    #[test]
+    fn punctuation_around_private_text_counts_as_an_answer() -> Result<()> {
+        let controls = AhoCorasick::new(["<think>", "</think>"])?;
+        for tail in ["<", "<a", "[T", "<|"] {
+            let mut reply = Output::new("assistant\n", &controls);
+            let mut text = String::new();
+            let mut emit = |piece: &str| {
+                text.push_str(piece);
+                Ok(())
+            };
+            for piece in ["<think>", "private<", "</think>", " ", tail] {
+                assert!(reply.feed(piece.as_bytes(), &mut emit)?);
+            }
+            assert!(matches!(reply.finish(Finish::Stop, emit)?, Finish::Stop));
+            assert_eq!(text, format!(" {tail}"));
+        }
+        let mut reply = Output::new("", &controls);
+        assert!(reply.feed(b"<a", |_| panic!())?);
+        let mut text = String::new();
+        assert!(reply.feed(b"<think>", |s| {
+            text.push_str(s);
+            Ok(())
+        })?);
+        assert_eq!(text, "<a");
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_ignores_instruction_text_before_the_last_user_message() -> Result<()> {
+        let chat = template(
+            "user mentions <think> {{ messages[-1].content }}{% if add_generation_prompt %}assistant{% endif %}",
+        )?;
+        let request = prompt(vec![json!({"role":"user","content":"user"})]);
+        let (_, mut reply) = chat.prepare(&request)?;
+        let mut text = String::new();
+        assert!(reply.feed(b"answer", |s| {
+            text.push_str(s);
+            Ok(())
+        })?);
+        assert_eq!(text, "answer");
+        Ok(())
+    }
+
     #[test]
     fn private_channels_never_stream_even_at_token_boundaries() -> Result<()> {
         let mut emitted = String::new();
-        let mut reply = Output::new("assistant\n");
+        let controls = AhoCorasick::new(["<|channel>", "<|start|>", "<unk>"])?;
+        let mut reply = Output::new("assistant\n", &controls);
         for byte in "三 < 5. <think>private</think>hello [THINK]private[/THINK]there. f <| x <|> y<|channel>thought\nprivate<channel|>".bytes() {
-            reply.pending.push(byte);
-            assert!(reply.push(&mut |s| {
+            assert!(reply.feed(&[byte], |s| {
                 emitted.push_str(s);
                 Ok(())
             })?);
@@ -556,17 +719,15 @@ mod tests {
             ("private", Finish::Length),
             ("private</think>", Finish::Stop),
         ] {
-            let mut reply = Output::new("assistant\n<think>\n");
-            reply.pending.extend_from_slice(tail.as_bytes());
-            assert!(reply.push(&mut |_| panic!())?);
+            let mut reply = Output::new("assistant\n<think>\n", &controls);
+            assert!(reply.feed(tail.as_bytes(), |_| panic!())?);
             assert!(matches!(
                 reply.finish(reason, |_| panic!())?,
                 Finish::Invalid
             ));
         }
-        let mut reply = Output::new("<|channel|>analysis<|message|>prefill");
-        reply.pending.extend_from_slice(b"private<|end|>OK");
-        assert!(reply.push(&mut |s| {
+        let mut reply = Output::new("<|channel|>analysis<|message|>prefill", &controls);
+        assert!(reply.feed(b"private<|end|>OK", |s| {
             assert_eq!(s, "OK");
             Ok(())
         })?);
@@ -574,18 +735,12 @@ mod tests {
             reply.finish(Finish::Stop, |_| panic!())?,
             Finish::Stop
         ));
-        let mut reply = Output {
-            control: true,
-            ..Output::default()
-        };
-        reply.pending.extend_from_slice(b"<|channel>");
-        assert!(reply.push(&mut |_| panic!())?);
-        reply.pending.extend_from_slice(b"unexpected");
-        assert!(!reply.push(&mut |_| panic!())?);
-        for guard in ["<tool_call>", "</think>"] {
-            let mut reply = Output::default();
-            reply.pending.extend_from_slice(guard.as_bytes());
-            assert!(!reply.push(&mut |_| panic!())?);
+        let mut reply = Output::new("", &controls);
+        assert!(reply.feed(b"<|channel>", |_| panic!())?);
+        assert!(!reply.feed(b"unexpected", |_| panic!())?);
+        for guard in ["<tool_call>", "</think>", "<|start|>", "<unk>"] {
+            let mut reply = Output::new("", &controls);
+            assert!(!reply.feed(guard.as_bytes(), |_| panic!())?);
         }
         Ok(())
     }

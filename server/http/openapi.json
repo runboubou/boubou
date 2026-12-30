@@ -1432,7 +1432,7 @@
           },
           "model_pins": {
             "type": "array",
-            "description": "Model pin formats supported on this host. An empty array means built-ins only.",
+            "description": "Model pin formats supported on this host. An empty array means built-ins only. A format does not guarantee support for every reader or device. Check the exact selection before sending content.",
             "uniqueItems": true,
             "items": {
               "type": "string",

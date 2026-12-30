@@ -143,7 +143,11 @@ pub fn isolated_host() -> anyhow::Result<Option<std::path::PathBuf>> {
                 .status()?
                 .success()
         );
-        let output = process::Command::new(test)
+        let mut command = process::Command::new(test);
+        // The isolated fixtures have CPU readers, even on a CUDA build host.
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        command.env("CUDA_VISIBLE_DEVICES", "");
+        let output = command
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("HOME", &dir)
             .env("XDG_DATA_HOME", &dir)
@@ -277,7 +281,7 @@ pub fn gguf() -> crate::models::pin::Manifest {
     use crate::models::pin::{Manifest, Origin, Part};
     Manifest {
         reader: "gguf".into(),
-        variant: "llama:131072:2048:16:32:8:64:64:128256:15:1:1".into(),
+        variant: "llama:131072:2048:16:32:8:64:64:128256:15:1:1:0".into(),
         sources: vec![Origin {
             repo: "test/export".into(),
             revision: "a".repeat(40),

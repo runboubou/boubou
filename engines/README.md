@@ -70,6 +70,10 @@ temporary directory. It does not change the system toolkit or install a driver. 
 omit both `--cuda` flags and the Cargo feature. Keep the host and workers from the same build together.
 Run `./workers/tree/boubou.exe pull <model>` for [each requested model](../server/README.md#prepare-models) before using `serve`.
 
+## External models
+
+Before reading a pinned file, [the worker](worker.rs) checks inherited handles and applies [process isolation](isolate.rs). The [macOS](isolate/macos.rs) and [Linux](isolate/linux.rs) policies restrict file access, network use and child processes. [Runtime](../runtime/workers/launch.rs) selects the worker, verifies its build and manages its lifetime. See [reader and device requirements](../runtime/models/README.md#what-can-run).
+
 ## Add a model
 
 Start with [a Hub trial](../cli/README.md#try-a-hugging-face-model). A compatible export or speaker needs no catalog change. Use the [reader contracts](../runtime/models/README.md) to distinguish an unrecognized filename, a different model layout and an unsupported device. A new decoder, frontend or execution path needs its own implementation and comparison with native inference.
