@@ -21,6 +21,7 @@ use crate::{
 use anyhow::{Context, Result};
 use budget::{Peak, Recovery, Resize, Target};
 pub(crate) use job::Job;
+pub use launch::verify_workers;
 use launch::{Launch, ready};
 pub(crate) use pool::{Lease, Pool};
 use std::{

@@ -17,7 +17,7 @@ fn link_folder(target: &Path, link: &Path) {
     }
 }
 
-const OURS: [&str; 24] = [
+const OURS: [&str; 23] = [
     "serve/key",
     "serve/key.new",
     "serve/connection.json",
@@ -34,8 +34,7 @@ const OURS: [&str; 24] = [
     "setup.log",
     "velopack-setup.exe",
     "BouBou-Setup.exe",
-    "previous/current/boubou-desktop.exe",
-    "old/Update.exe",
+    "release.json",
     "logs/boubou.log",
     "logs/boubou.1.log",
     "logs/boubou.2.log",
@@ -52,7 +51,10 @@ const MODELS: [&str; 3] = [
 
 // Other processes can be waiting on this lock during an uninstall.
 const MODEL_LOCK: [&str; 1] = ["models/install.lock"];
-const OTHERS: [&str; 16] = [
+const OTHERS: [&str; 19] = [
+    "previous/mine.txt",
+    "old/mine.txt",
+    "old/setup.log",
     "api-key",
     "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
     "serve/key.new.new",
@@ -199,8 +201,6 @@ fn an_unmanaged_models_folder_stays_unchanged() {
 fn a_link_goes_and_what_it_leads_to_stays() {
     // In place of each folder that BouBou makes, and inside of those that go as a whole.
     for link in [
-        "previous",
-        "old",
         "logs",
         "serve",
         "serve/127.0.0.1",

@@ -78,7 +78,7 @@ $leaf = $null
         --unsigned-desktop $UnsignedDesktop --no-timestamp-fixture $fixture --no-timestamp-policy $policy
     if ($LASTEXITCODE -ne 0) { throw "Signature tests failed: $LASTEXITCODE" }
     Write-Host 'Signing, packing and verifying a whole Setup'
-    & python -u -B .github/scripts/check_windows_release.py $UnsignedDesktop --workers $Workers --signtool $tool.FullName --signer $policy `
+    & python -u -B .github/scripts/check_windows_release.py --workers $Workers --signtool $tool.FullName --signer $policy `
         --sign "/fd SHA256 /sha1 $($leaf.Thumbprint) /ac $rootFile /tr http://timestamp.acs.microsoft.com /td SHA256"
     if ($LASTEXITCODE -ne 0) { throw "Signed Setup check failed: $LASTEXITCODE" }
 } finally {

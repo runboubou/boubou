@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 import zipfile
 
-from test_windows_installer import APP, Fixture, VERSION, digest, pe_image, stage
+from test_windows_installer import APP, CLI, Fixture, VERSION, digest, pe_image, stage
 import public_files
 
 SETUP = "BouBou-Setup.exe"
@@ -53,7 +53,7 @@ class PublicFiles(unittest.TestCase):
         self.signatures.write_text(json.dumps({"schema_version": 1, "files": [
             {"path": name, "role": role, "sha256": digest(data)} for name, role, data in (
                 (SETUP, "setup", self.setup), (stage.SETUP, "velopack-setup", self.velopack),
-                (APP, "desktop", proof.app))]}))
+                (APP, "desktop", proof.app), (CLI, "cli", proof.cli))]}))
         # The path of the address, so that a web server on `site` answers for it.
         self.site = self.root / "site"
         self.public = self.site / PATH
@@ -149,8 +149,8 @@ class PublicFiles(unittest.TestCase):
     def test_no_other_program_is_public_under_any_name_or_format(self):
         ole = bytes.fromhex("d0cf11e0a1b11ae1") + bytes(504)
         for name, data in (
-            (stage.SETUP, self.velopack), ("notes.txt", self.velopack), ("setup.json", self.velopack),
-            ("other-setup.exe", self.setup), (f"old/{SETUP}", self.setup), ("BouBou", pe_image()),
+            (stage.SETUP, self.velopack), ("boubou.exe", Fixture.cli), ("notes.txt", self.velopack),
+            ("setup.json", self.velopack), ("other-setup.exe", self.setup), (f"old/{SETUP}", self.setup), ("BouBou", pe_image()),
             ("old.sha256", pe_image(x86=True)), ("BouBou.msi", ole), ("msi.txt", ole),
             ("BouBouApp-full.nupkg", self.package), ("BouBouApp-win-Portable.zip", zipped(APP, pe_image())),
             ("portable.json", zipped(APP, pe_image())), ("BouBou.msix", zipped(APP, pe_image())),
@@ -162,7 +162,7 @@ class PublicFiles(unittest.TestCase):
                 path = self.public / name
                 path.parent.mkdir(exist_ok=True)
                 path.write_bytes(data)
-                self.refuse(r"must not be public \((velopack-setup|setup|unapproved file)\)")
+                self.refuse(r"must not be public \((velopack-setup|setup|cli|unapproved file)\)")
                 path.unlink()
         self.check()
         (self.public / "large.txt").write_text("x" * 1000)

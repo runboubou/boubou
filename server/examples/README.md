@@ -7,7 +7,7 @@ node server/examples/client.mjs generate qwen3.5:2b "Explain gravity"
 node server/examples/client.mjs transcribe whisper sample.wav
 ```
 
-Approve missing files in Desktop when asked. On a standalone host, first run `boubou pull qwen3.5:2b` for generation or `boubou pull whisper` for transcription in the service's cache.
+Approve missing files in Desktop when asked. On Linux, open BouBou from Applications before making a request that needs a download. On a standalone host, first run `boubou pull qwen3.5:2b` for generation or `boubou pull whisper` for transcription in the service's cache.
 
 On hosts advertising `bb1` in `model_pins`, create a [record](../../runtime/models/README.md) once and pass its path after `@`. Keep the quotes for PowerShell. A path without `@` is never opened as a record.
 

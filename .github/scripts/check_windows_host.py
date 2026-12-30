@@ -142,42 +142,48 @@ def exercise(exe, cache):
     require(inventory(cache) == before, "offline restart changed model inventory")
 
 
+@contextmanager
+def console():
+    """CTRL_BREAK_EVENT needs a console even on a non-interactive runner."""
+    kernel = ctypes.windll.kernel32
+    allocated = not kernel.GetConsoleProcessList((ctypes.c_ulong * 1)(), 1)
+    if allocated:
+        require(kernel.AllocConsole(), "cannot allocate test console")
+    try:
+        yield
+    finally:
+        if allocated:
+            kernel.FreeConsole()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("workers", type=Path)
     parser.add_argument("--models", action="store_true")
     args = parser.parse_args()
-    kernel = ctypes.windll.kernel32
-    allocated = not kernel.GetConsoleProcessList((ctypes.c_ulong * 1)(), 1)
-    if allocated:
-        require(kernel.AllocConsole(), "cannot allocate test console")
-    try:
-        with TemporaryDirectory(prefix="relocated 语音 ") as folder:
-            base = Path(folder).resolve()
-            exe, cache = base / "private" / "boubou.exe", base / "cache"
-            shutil.copytree(args.workers, exe.parent)
-            shutil.copyfile(args.exe, exe)
-            with service(exe, cache, "speech", offline=True) as client:
-                speech.check_catalog(client, installed=False)
-            with service(exe, cache, None, offline=True) as client:
-                models = api.json_response(client, "GET", "/v1/models", 200)["data"]
-                readers = [(model["id"], binding) for model in models
-                           for binding in model["operations"].get("speech", {}).get("backends", [])
-                           if binding.get("reference_language_codes")]
-                require(readers, "no reference voices available")
-                for model, binding in readers:
-                    reference(client, model, binding)
-                other = subprocess.run([exe, "--cache-dir", cache, "serve", "--port", str(client.port), "--offline"],
-                                       capture_output=True, timeout=15)
-                require(other.returncode == 1, "second server did not reject the occupied port")
-                api.json_response(client, "GET", "/v1/models", 200)
-            require({path.name for path in cache.iterdir()} == {"serve"}, "discovery created model files")
-            if args.models:
-                exercise(exe, cache)
-    finally:
-        if allocated:
-            kernel.FreeConsole()
+    with console(), TemporaryDirectory(prefix="relocated 语音 ") as folder:
+        base = Path(folder).resolve()
+        exe, cache = base / "private" / "boubou.exe", base / "cache"
+        shutil.copytree(args.workers, exe.parent)
+        shutil.copyfile(args.exe, exe)
+        with service(exe, cache, "speech", offline=True) as client:
+            speech.check_catalog(client, installed=False)
+        with service(exe, cache, None, offline=True) as client:
+            models = api.json_response(client, "GET", "/v1/models", 200)["data"]
+            readers = [(model["id"], binding) for model in models
+                       for binding in model["operations"].get("speech", {}).get("backends", [])
+                       if binding.get("reference_language_codes")]
+            require(readers, "no reference voices available")
+            for model, binding in readers:
+                reference(client, model, binding)
+            other = subprocess.run([exe, "--cache-dir", cache, "serve", "--port", str(client.port), "--offline"],
+                                   capture_output=True, timeout=15)
+            require(other.returncode == 1, "second server did not reject the occupied port")
+            api.json_response(client, "GET", "/v1/models", 200)
+        require({path.name for path in cache.iterdir()} == {"serve"}, "discovery created model files")
+        if args.models:
+            exercise(exe, cache)
     print("Windows service checks passed" + (" with real Pocket, Whisper and Parakeet" if args.models else ""))
 
 

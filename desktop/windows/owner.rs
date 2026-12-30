@@ -1,6 +1,7 @@
 //! The one BouBou desktop per user, and what its Setup shares with it.
 
 use super::startup::wide;
+use boubou_runtime::installation;
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -24,8 +25,6 @@ pub(super) const BUSY: isize = 2;
 pub(super) const CHECK: &str = "--setup-check";
 /// Finishes a switch that Setup could not, as after a power cut.
 pub(super) const RECOVER: &str = "--recover";
-/// In the data folder: the version to go back to. It exists only during a switch.
-pub(super) const PREVIOUS: &str = "previous";
 /// In the data folder: the Setup that can finish the switch.
 pub(super) const SETUP: &str = "BouBou-Setup.exe";
 
@@ -37,15 +36,34 @@ pub(super) const RECOVERY: &str = "BouBouRecovery";
 /// Give the previous desktop time to release its workers and exit.
 pub(super) const CLAIM_WAIT: Duration = Duration::from_secs(30);
 
+/// Velopack rewrites these values on each switch. Restore the gated
+/// uninstaller before opening command admission, including on rollback.
+pub(super) fn register_uninstall(exe: &Path) -> io::Result<()> {
+    for (name, silent) in [
+        ("UninstallString", ""),
+        ("QuietUninstallString", " --silent"),
+    ] {
+        let value = format!("\"{}\" --uninstall{silent}", exe.display());
+        super::startup::write_text(INSTALLED, name, value)?;
+    }
+    Ok(())
+}
+
 /// The desktop's own per-user data, outside the replaceable program folder.
 pub(super) fn data_folder() -> io::Result<PathBuf> {
     boubou_runtime::models::cache::account_root().map_err(io::Error::other)
 }
 
+pub(super) fn known_folder() -> io::Result<PathBuf> {
+    dirs::data_local_dir()
+        .map(|path| path.join("BouBou"))
+        .ok_or(std::io::ErrorKind::NotFound.into())
+}
+
 /// Held for the life of the owner. Windows closes the handle, and so frees the claim, however
 /// the process ends.
 pub(super) struct Owner {
-    _lock: File,
+    pub(super) _lock: File,
 }
 
 /// Why nobody else can own the desktop now.
@@ -56,6 +74,24 @@ pub(super) enum Taken {
     Busy,
     Failed,
 }
+
+/// Keeps commands and other changes to the installation out until it is dropped. It comes before
+/// `Owner::take`, so that a running command never closes the desktop. An elevated program must not
+/// change what belongs to the ordinary user.
+pub(super) fn reserve() -> Result<File, Taken> {
+    let folder = known_folder().map_err(|_| Taken::Failed)?;
+    installation::reserve(&folder).map_err(|error| {
+        if error.raw_os_error() == Some(32) {
+            Taken::Busy
+        } else {
+            Taken::Failed
+        }
+    })
+}
+
+pub(super) const IN_USE: &str =
+    "BouBou is in use. Finish active tasks or stop boubou serve, then try again.";
+pub(super) const REGULAR: &str = "Open BouBou as a regular user and try again.";
 
 impl Owner {
     /// Opens `desktop.lock` without sharing. `None` when another process holds it open.

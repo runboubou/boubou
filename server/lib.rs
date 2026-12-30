@@ -12,7 +12,7 @@ mod setup;
 mod speech;
 mod transcription;
 
-pub use host::{desktop, serve};
+pub use host::{check_startup, desktop, serve};
 pub use http::{Options, SHUTDOWN_WAIT};
 pub use routes::Apis;
 

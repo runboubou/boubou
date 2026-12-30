@@ -132,6 +132,49 @@ fn only_the_desktop_offers_preparation() {
 }
 
 #[test]
+fn discovery_and_routes_follow_the_local_controls() {
+    if boubou_runtime::test_support::isolated_whisper()
+        .unwrap()
+        .is_none()
+    {
+        return;
+    }
+    let cache = cache();
+    let door = desktop(&cache);
+    let link = &door.links.here;
+    let activity = door.desk.upgrade().unwrap().runtime.activity.clone();
+    let choice = json!({"operation": "detection", "model": DETECTOR});
+    for available in [true, false, true] {
+        activity.set_controls_available(available);
+        let offered = capabilities(link);
+        assert_eq!(offered.get("prepare").is_some(), available);
+        assert_eq!(offered.get("check").is_some(), !available);
+        let prepared = request(link, &message(link, &choice.to_string(), ""));
+        let checked = check(link, &choice);
+        if !available {
+            let missing = check(
+                link,
+                &json!({"operation":"transcription","model":"whisper"}),
+            );
+            assert!(missing.starts_with("HTTP/1.1 503 "), "{missing}");
+            assert_eq!(body(&missing)["error"]["code"], "missing_files");
+            assert_eq!(body(&missing)["error"]["param"], "model");
+            assert!(missing.contains("Open BouBou in Applications"));
+            assert!(missing.contains(&format!("boubou pull {RECOGNIZER} --backend whisper.cpp")));
+        }
+        let (taken, refused) = if available {
+            (prepared, checked)
+        } else {
+            (checked, prepared)
+        };
+        assert!(taken.starts_with("HTTP/1.1 200 "), "{taken}");
+        api_refusal(&refused, 404, "not_found");
+    }
+    drop(door);
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn preparation_refuses_content_and_choices_inference_would_refuse() {
     let cache = cache();
     let door = desktop(&cache);
@@ -393,6 +436,15 @@ fn a_local_refusal_and_a_shutdown_each_end_the_stream_with_a_reason() {
         Some(json!({"state": "cancelled", "code": "cancelled"}))
     );
     drop(lock);
+
+    let client = records(waiting(link));
+    eventually(|| control().is_some());
+    activity.set_controls_available(false);
+    assert_eq!(
+        client.last(),
+        Some(json!({"state": "cancelled", "code": "cancelled"}))
+    );
+    activity.set_controls_available(true);
 
     let client = records(waiting(link));
     drop(door);

@@ -1,5 +1,7 @@
 //! The menu renders a host snapshot. It never selects a model or opens a device.
 
+#[path = "../install.rs"]
+pub mod install;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(windows)]
@@ -20,6 +22,10 @@ pub trait App {
     fn back(&mut self) -> bool;
     #[cfg(target_os = "macos")]
     fn shutdown(&mut self) {}
+    #[cfg(target_os = "macos")]
+    fn can_stop(&mut self) -> bool {
+        true
+    }
 }
 
 pub const DOCS: &str = "https://runboubou.com/docs/";
@@ -28,6 +34,7 @@ pub const DOCS: &str = "https://runboubou.com/docs/";
 pub type Id = u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(target_os = "linux", derive(serde::Serialize, serde::Deserialize))]
 pub enum Kind {
     Header,
     Connected,
@@ -43,6 +50,7 @@ pub enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(target_os = "linux", derive(serde::Serialize, serde::Deserialize))]
 pub enum Page {
     #[default]
     Home,
@@ -55,10 +63,19 @@ pub enum Page {
         operation: Id,
     },
     Quit,
-    Notice(&'static str),
+    #[cfg(unix)]
+    Uninstall {
+        keep: bool,
+        shared: bool,
+    },
+    #[cfg(target_os = "macos")]
+    ConfirmPath,
+    #[cfg_attr(target_os = "linux", serde(skip))]
+    Notice(#[cfg_attr(target_os = "linux", serde(skip))] &'static str),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(target_os = "linux", derive(serde::Serialize, serde::Deserialize))]
 pub enum Action {
     Show(Page),
     Login,
@@ -66,8 +83,14 @@ pub enum Action {
     Docs,
     Toggle(Id),
     Remove,
-    Pause { token: Id, operation: Id },
-    Resume { token: Id, operation: Id },
+    Pause {
+        token: Id,
+        operation: Id,
+    },
+    Resume {
+        token: Id,
+        operation: Id,
+    },
     PauseGame,
     ResumeGame,
     Cancel(Id),
@@ -79,13 +102,16 @@ pub enum Action {
     Licenses,
     Voice,
     Setup,
+    #[cfg(target_os = "macos")]
+    AddPath,
+    #[cfg(unix)]
+    Uninstall(bool),
     Quit,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl Action {
     // Focus follows the operation. Only the current token can perform the action.
-    fn same_control(self, other: Self) -> bool {
+    pub fn same_control(self, other: Self) -> bool {
         use Action::{Pause, Resume};
         match (self, other) {
             (
@@ -98,6 +124,7 @@ impl Action {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "linux", derive(serde::Serialize, serde::Deserialize))]
 pub struct Row {
     pub kind: Kind,
     pub title: String,
@@ -520,6 +547,36 @@ impl Menu {
                 ),
                 Row::item("Keep Running", Show(Home)),
                 Row::new(Destructive, "Quit BouBou", "").on(Action::Quit),
+            ],
+            #[cfg(target_os = "macos")]
+            ConfirmPath => vec![
+                header("Add boubou to PATH?"),
+                Row::new(
+                    Text,
+                    "Add ~/.local/bin to ~/.zprofile for new zsh terminals.",
+                    "",
+                ),
+                Row::item("Cancel", Show(Home)),
+                Row::item("Add to PATH", Action::AddPath),
+            ],
+            #[cfg(unix)]
+            Uninstall { keep, shared } => vec![
+                header("Uninstall BouBou?"),
+                Row::new(
+                    Text,
+                    if shared {
+                        "This removes the app for everyone on this Mac. Only your settings and local API credentials will be removed."
+                    } else {
+                        "This removes the app, settings and local API credentials."
+                    },
+                    "",
+                ),
+                Row::new(Check(keep), "Keep downloaded models", "").on(Show(Uninstall {
+                    keep: !keep,
+                    shared,
+                })),
+                Row::item("Cancel", Show(Home)),
+                Row::new(Destructive, "Uninstall", "").on(Action::Uninstall(keep)),
             ],
             Notice(message) => vec![Row::new(Text, message, ""), Row::item("Done", Show(Home))],
         }

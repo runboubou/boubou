@@ -88,8 +88,10 @@ impl Request<'_, '_> {
     }
 
     fn missing_record(&self, client: &mut impl Write, field: &str) -> Result<()> {
-        let message = if self.runtime().is_desktop() {
+        let message = if self.prepares() {
             "The model record is missing or corrupt. Prepare the original pin again."
+        } else if self.runtime().is_desktop() && !self.runtime().activity.controls_available() {
+            "The model record is missing or corrupt. Open BouBou in Applications and prepare the original pin again."
         } else {
             "The model record is missing or corrupt. Use the service account and its BOUBOU_HOME or --cache-dir. Run `boubou pull \"@file\"` with the original record and any requested --backend and --voice."
         };

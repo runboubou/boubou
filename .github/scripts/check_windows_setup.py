@@ -1,7 +1,9 @@
-"""Install, update and recover the Windows desktop with BouBou Setup: it leaves a game alone, goes
-back when a version does not start, and finishes at the next sign-in after it was cut off."""
+"""Install, update and recover the Windows desktop with BouBou Setup: it leaves a game and a running command
+alone, goes back when a version does not start, never installs an older one, and finishes at the next sign-in
+after it was cut off. The programs and `boubou` in a terminal are always those of one version."""
 
 import ctypes
+import ntpath
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +15,9 @@ import winreg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
 import check_windows_desktop as smoke
-from check_windows_installer import APP, LOCAL_APP_DATA, MODELS, PACKAGE, UNINSTALL, known_folder, require, verify_icon
+from check_windows_host import console, service
+from check_windows_installer import (APP, LAUNCHER, LOCAL_APP_DATA, MODELS, PACKAGE, UNINSTALL, USER_PATH, known_folder,
+                                     require, verify_cli, verify_icon, verify_installation)
 import pair
 import stage
 
@@ -24,34 +28,41 @@ kernel32.TerminateJobObject.argtypes = [smoke.wintypes.HANDLE, smoke.wintypes.UI
 
 RECOVERY = "BouBouRecovery"
 # desktop/windows/setup.rs
-DONE, GAME, UNCHANGED, WENT_BACK, REMOVED = 0, 1, 3, 4, 5
+DONE, GAME, BUSY, UNCHANGED, WENT_BACK, REMOVED = 0, 1, 2, 3, 4, 5
 BROKEN = "0.0.12-boubouproof"
 # Existing files must survive an update or rollback.
 PLAYER = ["models/proof", "reports/game-link-1766600000.txt", "cuda-cache/index", *MODELS]
+# Folders of the user, to stay as they are written here.
+FOREIGN_PATH = (r"%USERPROFILE%\bin;C:\Other tools", winreg.REG_EXPAND_SZ)
 
 
 def build(scratch):
-    """The three Setups: versions A and B, and one whose desktop never starts."""
+    """The Setups of versions A and B and of one whose desktop never starts, and the files of A and B by version."""
     _, receipts = pair.build_pair(scratch)
-    pair.verify_pair(scratch, receipts)
+    files = {record["version"]: record["files"] for record in pair.verify_pair(scratch, receipts)}
     broken = scratch / "C"
     broken.mkdir()
-    shutil.copyfile(Path(os.environ["SystemRoot"], "System32/where.exe"), broken / APP)
-    stage.pack(broken / APP, broken, version=BROKEN, tool=scratch / "tool", texts=scratch / "licenses")
-    setups = []
-    for slot in (*pair.SLOTS, "C"):
-        setups.append(scratch / f"BouBou-Setup-{slot}.exe")
-        pair.build_setup(scratch / "src", scratch / "target", pair.VERSIONS[1],
-                         scratch / slot / "pack" / stage.SETUP, setups[-1])
-        verify_icon(setups[-1])
-    return setups
+    programs = stage.programs(scratch / "target" / pair.TARGET / "debug")
+    programs["desktop"] = Path(os.environ["SystemRoot"], "System32/where.exe")
+    stage.pack(programs, broken, version=BROKEN, tool=scratch / "tool", texts=scratch / "licenses")
+    setups = [scratch / f"BouBou-Setup-{slot}.exe" for slot in (*pair.SLOTS, "C")]
+    source = scratch / "src"
+    pair.set_fixture_version(source, *((source / name).read_text(encoding="utf-8")
+                                       for name in ("Cargo.toml", "Cargo.lock")), BROKEN)
+    pair.build_setup(source, scratch / "target", BROKEN, broken / "pack" / stage.SETUP, setups[-1])
+    for setup in setups:
+        verify_icon(setup)
+    return setups, files
 
 
 class Machine:
-    def __init__(self, data):
-        self.data, self.root = data / "BouBou", known_folder(LOCAL_APP_DATA) / PACKAGE
+    def __init__(self, local, files):
+        self.files = files
+        # The installed `boubou` takes no other data folder for its lock, so this is the user's own.
+        self.data, self.root = local / "BouBou", local / PACKAGE
         self.exe, self.previous = self.root / "current" / APP, self.data / "previous"
-        self.env = dict(os.environ, LOCALAPPDATA=str(data))
+        self.terminal = self.data / "bin/boubou.exe"
+        self.env = dict(os.environ, LOCALAPPDATA=str(local))
 
     def installed(self):
         try:
@@ -88,6 +99,14 @@ class Machine:
         require(not self.previous.exists() and smoke.value(smoke.RUN, RECOVERY) is None,
                 f"Setup left an unfinished switch {what}")
         self.untouched(what)
+        verify_installation(self.root, self.files[version])
+        require(stage.digest_file(self.terminal) == stage.digest_file(self.exe.with_name(LAUNCHER)),
+                f"`boubou` is the launcher of another version {what}")
+        verify_cli(self.terminal, version, self.env)
+        path, kind = smoke.value(*USER_PATH)
+        ours = [ntpath.normcase(entry) == ntpath.normcase(self.terminal.parent) for entry in path.split(";")]
+        others = ";".join(entry for entry, own in zip(path.split(";"), ours) if not own)
+        require(sum(ours) == 1 and (others, kind) == FOREIGN_PATH, f"The user's PATH is {path} {what}")
         command, _ = smoke.value(UNINSTALL, "UninstallString")
         require(command.lower() == f'"{self.exe}" --uninstall'.lower(),
                 f"Windows would uninstall BouBou with {command} {what}")
@@ -96,14 +115,19 @@ class Machine:
         for name in PLAYER:
             require((self.data / name).read_bytes() == name.encode(), f"Setup changed {name} {what}")
 
+    def no_terminal(self, what):
+        require(not self.terminal.exists() and smoke.value(*USER_PATH) == FOREIGN_PATH,
+                f"`boubou` or its PATH entry is left {what}")
+
     def quit(self):
         if window := self.owner():
             smoke.user32.PostMessageW(window, smoke.WM_CLOSE, 0, 0)
         smoke.wait(lambda: not self.owner(), "BouBou to quit")
 
-    def cut(self, setup, moment, what):
-        """End Setup and what it started at one moment, as a power cut would. `taskkill /T` misses
-        what starts meanwhile, and Velopack's installer would then go on during the recovery."""
+    def cut(self, setup, moment, there, what):
+        """End Setup and what it started at one moment, as a power cut would, with version `there` in the
+        app folder. `taskkill /T` misses what starts meanwhile, and Velopack's installer would then go on
+        during the recovery."""
         process = subprocess.Popen([setup, "--silent"], env=self.env)
         job = kernel32.CreateJobObjectW(None, None)
         require(kernel32.AssignProcessToJobObject(job, int(process._handle)), "Setup is in no job")
@@ -113,16 +137,22 @@ class Machine:
         require(kernel32.TerminateJobObject(job, 1), f"Setup was not ended {what}")
         process.wait(timeout=20)  # Until then it can still hold the desktop's lock.
         require(self.previous.exists(), f"Setup had already finished {what}")
+        require(self.installed() == there, f"{self.installed()} is there {what}, not {there}")
+        if there:
+            for cli in (self.terminal, self.exe.with_name("boubou-cli.exe")):
+                held = subprocess.run([cli, "--version"], env=self.env, capture_output=True, timeout=25)
+                require(held.returncode and not held.stdout, f"An uncommitted command ran {what}")
         require(smoke.value(smoke.RUN, RECOVERY) is not None, f"Nothing would recover {what}")
         smoke.wait(lambda: not self.owner(), "the ended programs to close")
 
 
-def check(machine, a, b, broken, game_folder):
+def check(machine, a, b, broken, scratch):
     old, new = pair.VERSIONS
     for name in PLAYER:
         proof = machine.data / name
         proof.parent.mkdir(parents=True, exist_ok=True)
         proof.write_bytes(name.encode())
+    smoke.restore(*USER_PATH, FOREIGN_PATH)
 
     machine.setup(broken, REMOVED)
     require(machine.installed() is None and smoke.value(UNINSTALL, "DisplayVersion") is None,
@@ -130,11 +160,13 @@ def check(machine, a, b, broken, game_folder):
     require(not (machine.root.parent / f"velopack/velopack_{PACKAGE}.log").exists(),
             "Setup left a log of Velopack")
     machine.untouched("after a first version that does not start")
+    machine.no_terminal("after a first version that does not start")
     machine.setup(a, DONE)
     machine.settled(old, "after the first install")
     machine.quit()
 
-    game_folder.mkdir(parents=True, exist_ok=True)
+    game_folder = scratch / "game"
+    game_folder.mkdir()
     owner, window = smoke.launch(machine.exe, machine.env, "--game-folder", game_folder)
     with smoke.paused_game(game_folder):
         machine.setup(b, GAME)
@@ -147,53 +179,70 @@ def check(machine, a, b, broken, game_folder):
         require(machine.installed() == old, "--uninstall removed the program during a game")
         machine.untouched("although it was not to be uninstalled during a game")
     time.sleep(6)  # BouBou gives a silent game up after five seconds.
-    machine.setup(b, DONE)
-    require(owner.wait(timeout=5) == 0, "The old version must quit by itself")
-    machine.settled(new, "after an update")
+    # Only the command holds Setup off now, because the desktop would quit.
+    with console(), service(machine.terminal, scratch / "service", None, offline=True):
+        machine.setup(a, DONE)
+        machine.setup(b, BUSY)
+        require(owner.poll() is None and machine.owner() == window and machine.installed() == old,
+                "Setup did not leave a running command alone")
 
     with open(machine.root / "current/sq.version", "rb"):  # Windows moves no folder with an open file.
-        machine.setup(a, UNCHANGED)
-    machine.settled(new, "after a failed rename")
-    machine.setup(broken, WENT_BACK)
-    machine.settled(new, "after a version that does not start")
+        machine.setup(b, UNCHANGED)
+    require(owner.wait(timeout=5) == 0, "The old version must quit by itself")
+    machine.settled(old, "after a failed rename")
 
-    machine.cut(a, machine.previous.exists, "before the new version was there")
+    machine.cut(b, machine.previous.exists, None, "before the new version was there")
     command = smoke.value(smoke.RUN, RECOVERY)[0]
     require(len(command) <= 260, "Windows runs no longer command at sign-in")
     require(subprocess.run(command, env=machine.env, timeout=60).returncode == 0, "Recovery failed")
-    machine.settled(new, "after a cut before the new version was there")
+    machine.settled(old, "after a cut before the new version was there")
 
     # Velopack lists a version last, once its program is complete and has run.
-    machine.cut(a, lambda: smoke.value(UNINSTALL, "DisplayVersion")[0] == old.split("-")[0],
+    machine.cut(b, lambda: smoke.value(UNINSTALL, "DisplayVersion")[0] == new.split("-")[0], new,
                 "after the new version was there")
     # The person opens BouBou before anything else has run.
-    require(smoke.start(machine.exe, machine.env).wait(timeout=20) == 0, "The new version must step aside")
+    require(subprocess.run([machine.exe], env=machine.env, cwd=machine.exe.parent, timeout=20).returncode == 0,
+            "The new version must step aside even when launched in its own directory")
     smoke.wait(lambda: not machine.previous.exists(), "BouBou to finish the switch", 60)
     smoke.wait(lambda: smoke.value(smoke.RUN, RECOVERY) is None, "the recovery to end")
-    machine.settled(new, "after a cut with the new version there", background=False)
+    machine.settled(old, "after a cut with the new version there", background=False)
+
+    machine.setup(b, DONE)
+    machine.settled(new, "after an update")
+    window = machine.owner()
+    machine.setup(a, DONE)
+    machine.settled(new, "after the Setup of an older version")
+    require(machine.owner() == window, "The Setup of an older version restarted BouBou")
+    machine.setup(broken, WENT_BACK)
+    machine.settled(new, "after a version that does not start")
 
     # Cut off after the switch, and BouBou itself started first at the next sign-in.
     window = machine.owner()
     smoke.restore(smoke.RUN, RECOVERY, (command, winreg.REG_SZ))
-    require(subprocess.run([a, "--recover"], env=machine.env, timeout=60).returncode == 0, "Recovery failed")
-    machine.settled(new, "after a cut that came after the switch", background=False)
+    require(subprocess.run([b, "--recover"], env=machine.env, timeout=60).returncode == 0, "Recovery failed")
+    machine.settled(new, "after a cut that came after the switch")
     require(machine.owner() == window, "Recovery restarted BouBou")
     machine.quit()
+
+    removed = subprocess.run([machine.exe, "--uninstall", "--silent"], env=machine.env, timeout=90)
+    require(removed.returncode == 0, f"--uninstall ended with {removed.returncode}")
+    smoke.wait(lambda: not machine.root.exists(), "the uninstall to remove the program", 25)
+    machine.no_terminal("after the uninstall")
 
 
 def main():
     local = known_folder(LOCAL_APP_DATA)
     require(not (local / PACKAGE).exists(), "BouBou is already installed here")
+    require(not (local / "BouBou").exists(), "BouBou already has data here")
     require(not smoke.user32.FindWindowW(smoke.CLASS, None), "BouBou already runs here")
-    settings = [(smoke.RUN, "BouBou"), (smoke.RUN, RECOVERY), (smoke.OWN, smoke.OFFERED)]
+    settings = [(smoke.RUN, "BouBou"), (smoke.RUN, RECOVERY), (smoke.OWN, smoke.OFFERED), USER_PATH]
     saved = [smoke.value(*setting) for setting in settings]
-    # Setup moves the installed version into the data folder, so both are on one volume.
-    with TemporaryDirectory(prefix="bp-", dir=os.environ["RUNNER_TEMP"]) as scratch, \
-            TemporaryDirectory(prefix="boubou-setup-", dir=local, ignore_cleanup_errors=True) as data:
-        setups = build(Path(scratch).resolve())
-        machine = Machine(Path(data))
+    with TemporaryDirectory(prefix="bp-", dir=os.environ["RUNNER_TEMP"]) as scratch:
+        scratch = Path(scratch).resolve()
+        setups, files = build(scratch)
+        machine = Machine(local, files)
         try:
-            check(machine, *setups, Path(data) / "game")
+            check(machine, *setups, scratch)
         finally:
             smoke.end_launched()
             subprocess.run(["taskkill", "/F", "/IM", APP], capture_output=True)
@@ -201,7 +250,9 @@ def main():
                 subprocess.run([update, "--uninstall", "--silent"], env=machine.env, timeout=90)
             for setting, value in zip(settings, saved):
                 smoke.restore(*setting, value)
-    print("BouBou Setup installed, updated, left a game alone, and brought the version before back.")
+            shutil.rmtree(machine.data, ignore_errors=True)
+    print("BouBou Setup installed, updated, left a game and a running command alone, brought the version before"
+          " back, kept a newer one, and kept `boubou` in the terminal at the installed version.")
 
 
 if __name__ == "__main__":

@@ -37,11 +37,11 @@ boubou run kitten-tts:nano-0.8-int8 "Hello"
 boubou run silero-vad:5 speech-16k.wav
 ```
 
-Use a CLI build with `run` and the [matching workers](engines/README.md#build-the-workers). The command downloads missing files and runs the model directly. Speech saves a WAV and prints its path. Use `--offline` to stay local. On Apple silicon and supported x86-64 Linux hosts, [try a compatible Hugging Face export and save the exact version](cli/README.md#try-a-hugging-face-model).
+Use the command bundled with [BouBou](desktop/README.md) or [build the CLI and workers](engines/README.md#build-the-workers) together. The command downloads missing files and runs the model directly. Speech saves a WAV and prints its path. Use `--offline` to stay local. On Apple silicon and supported x86-64 Linux hosts, [try a compatible Hugging Face export and save the exact version](cli/README.md#try-a-hugging-face-model).
 
 ## Connect your app
 
-Open BouBou on a Mac with Apple silicon or on Windows. You can also run `boubou serve` on either platform or x86-64 Linux. Apps in the same OS account share the [local API](server/README.md) and model files.
+Open BouBou from the Mac menu bar, the Windows tray or Applications on Linux. For a standalone service, run `boubou serve`. Apps in the same OS account share the [local API](server/README.md) and model files.
 
 Try the [example client](server/examples/README.md) from the repository root with Node 22.18 or later. It reads the local credentials and checks that the model is ready before sending your prompt.
 

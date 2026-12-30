@@ -1,0 +1,20 @@
+# X-BouBou-Managed=true
+# BouBou rewrites this file. Put changes in a drop-in with `systemctl --user edit boubou`.
+[Unit]
+Description=BouBou local AI
+
+[Service]
+# Starting reports a launcher that cannot run.
+Type=exec
+# %h is the home folder. The launcher stays there through updates and changed XDG settings.
+ExecStart=%h/.local/opt/boubou/boubou --host --login
+StandardInput=null
+# Signal the host alone, so it can finish requests before it stops its workers.
+KillMode=mixed
+TimeoutStopSec=20
+# Quit exits successfully and stays stopped until the next login.
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

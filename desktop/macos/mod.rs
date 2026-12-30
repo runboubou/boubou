@@ -10,6 +10,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod bundle;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod install;
+
 /// Work on its own thread beside the menu, until the app quits.
 pub(crate) struct Background {
     stopped: Arc<AtomicBool>,
@@ -41,7 +46,7 @@ impl Background {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod menu {
-    use super::Background;
+    use super::{Background, install};
     use crate::activity::Navigation;
     use boubou_desktop::{Action, Activity, App, DOCS, Kind, Menu, Page, Row, macos};
     use boubou_game_link::macos::{self as host, Action as Command, Status};
@@ -57,7 +62,7 @@ mod menu {
 
     unsafe extern "C" {
         fn bou_prepare();
-        fn bou_installed() -> bool;
+        fn bou_path_error(text: *const c_char);
         fn bou_paused() -> bool;
         fn bou_pause(paused: bool);
         fn bou_login() -> bool;
@@ -128,6 +133,8 @@ mod menu {
         activity: Host,
         commands: mpsc::Sender<Command>,
         background: Option<Background>,
+        installed: Option<install::Installed>,
+        stopped: bool,
         closed: bool,
     }
 
@@ -140,17 +147,11 @@ mod menu {
                     .unwrap_or_else(PoisonError::into_inner)
                     .publish(value)
             };
-            // SAFETY: these functions read the main bundle and its user defaults.
-            if !unsafe { bou_installed() } {
-                publish(Err(
-                    "Move BouBou to Applications or your own Applications folder, then open it there.",
-                ));
-                return;
-            }
             let Ok(root) = boubou_runtime::models::cache::account_root() else {
                 publish(Err("Cannot locate the model cache."));
                 return;
             };
+            // SAFETY: read application preferences on the main thread.
             if unsafe { bou_paused() } {
                 let _ = self.commands.send(Command::Pause);
                 publish(Ok(Status::Paused));
@@ -198,24 +199,30 @@ mod menu {
                     Row::new(Kind::Item, "Quit BouBou", "⌘Q").on(Action::Quit),
                 ];
             }
-            let menu = snapshot(
+            let mut menu = snapshot(
                 self.activity.snapshot(),
                 &display.display,
                 self.navigation.page,
                 login,
             );
+            if let Some(app) = &self.installed {
+                app.settings(&mut menu);
+            }
             self.navigation.rows(menu, &display.retries)
         }
 
         fn more(&self) -> Vec<Row> {
             // SAFETY: the login item belongs to the AppKit main thread.
-            crate::activity::menu(
+            let mut menu = crate::activity::menu(
                 self.activity.snapshot(),
                 Page::More,
                 unsafe { bou_login() },
                 None,
-            )
-            .rows()
+            );
+            if let Some(app) = &self.installed {
+                app.settings(&mut menu);
+            }
+            menu.rows()
         }
 
         fn activate(&mut self, action: Action) {
@@ -246,6 +253,26 @@ mod menu {
                     Action::Retry(id) => {
                         let _ = self.commands.send(Command::Retry(id));
                     }
+                    Action::AddPath => {
+                        if let Some(app) = &mut self.installed
+                            && let Err(error) = app.add_path()
+                        {
+                            bou_path_error(
+                                CString::new(format!("{error:#}"))
+                                    .unwrap_or_default()
+                                    .as_ptr(),
+                            );
+                        }
+                        self.navigation.back();
+                    }
+                    Action::Uninstall(keep) => {
+                        if let Some(app) = &mut self.installed {
+                            match app.request(&self.activity, keep) {
+                                Ok(()) => self.closed = true,
+                                Err(_) => self.navigation.page = Page::Notice(crate::unix::BUSY),
+                            }
+                        }
+                    }
                     Action::Login => bou_toggle_login(),
                     Action::Docs => bou_open(CString::new(DOCS).unwrap().as_ptr()),
                     Action::Reports => bou_reports(),
@@ -264,19 +291,51 @@ mod menu {
             self.closed
         }
 
+        fn can_stop(&mut self) -> bool {
+            self.activity.maintenance().is_ok_and(|claim| {
+                claim.commit();
+                true
+            })
+        }
+
         fn shutdown(&mut self) {
             if let Some(background) = self.background.take() {
                 let _ = self.commands.send(Command::Quit);
-                background.stop(boubou_server::SHUTDOWN_WAIT);
+                self.stopped = background.stop(boubou_server::SHUTDOWN_WAIT);
             }
         }
     }
 
     pub fn main() -> ExitCode {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let silent = args == ["--install", "--silent"];
+        if args == ["--setup-check"] {
+            return match install::trial() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("BouBou: {e:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        let relaunched = args.first().is_some_and(|arg| arg == "--installed");
+        let installed = match install::Installed::start(silent, relaunched) {
+            Ok(Some(installed)) => installed,
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(e) => {
+                install::report(&e, silent);
+                return if e.is::<crate::unix::Busy>() {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+        };
         // SAFETY: run once before launching any threads.
         unsafe { bou_prepare() };
         let (commands, receive) = mpsc::channel();
         let mut app = Desktop {
+            installed: Some(installed),
             navigation: Navigation::default(),
             display: Arc::new(Mutex::new(State {
                 display: Ok(Status::Standby),
@@ -285,11 +344,18 @@ mod menu {
             activity: Host::default(),
             commands,
             background: None,
+            stopped: false,
             closed: false,
         };
         app.start(receive);
         macos::run(&mut app, false);
         app.shutdown();
+        if let Some(installed) = app.installed.take()
+            && let Err(e) = installed.finish(app.stopped)
+        {
+            install::report(&e, false);
+            return ExitCode::FAILURE;
+        }
         ExitCode::SUCCESS
     }
 
@@ -348,11 +414,13 @@ mod menu {
             .unwrap();
         game.set_connected(true);
         let mut app = Desktop {
+            installed: None,
             navigation: Navigation::default(),
             display: display.clone(),
             activity,
             commands,
             background: None,
+            stopped: false,
             closed: false,
         };
         let publish = |status| display.lock().unwrap().publish(status);

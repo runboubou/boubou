@@ -1,6 +1,16 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=BOUBOU_RELEASE_KEY");
+    if let Some(key) = env::var_os("BOUBOU_RELEASE_KEY") {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        assert!(
+            URL_SAFE_NO_PAD
+                .decode(key.as_encoded_bytes())
+                .is_ok_and(|key| key.len() == 32),
+            "BOUBOU_RELEASE_KEY must be the unpadded Base64url Ed25519 public key"
+        );
+    }
     let system = env::var("CARGO_CFG_TARGET_OS").expect("Cargo sets CARGO_CFG_TARGET_OS");
     if system == "windows" {
         let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));

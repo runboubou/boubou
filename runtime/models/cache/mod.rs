@@ -712,14 +712,12 @@ impl Access<'_> {
     }
 }
 
-#[cfg(any(windows, test, feature = "test-support"))]
 fn managed(root: &Path) -> Result<bool> {
     // Every writer takes this lock before publishing. A matching filename alone is not ownership.
     integrity::safe_destination(root, Path::new("install.lock"))?;
     Ok(root.join("install.lock").try_exists()?)
 }
 
-#[cfg(any(windows, test, feature = "test-support"))]
 fn installed_files(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let mut paths = Model::catalogued()
         .flat_map(|model| model.catalog_assets())
@@ -777,7 +775,6 @@ pub fn installed_bytes(cache: &Path) -> u64 {
 }
 
 /// Never remove user files, credentials, or other applications' snapshots.
-#[cfg(any(windows, test, feature = "test-support"))]
 pub fn remove_models(cache: &Path) -> Result<()> {
     let root = root(cache);
     if managed(&root)? {

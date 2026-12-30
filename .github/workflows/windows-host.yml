@@ -15,6 +15,7 @@ on:
       - 'packaging/build-macos.py'
       - 'packaging/native-notices.lock'
       - 'tests/smoke/**'
+      - 'tests/unit/test_install_commands.py'
       - 'engines/**'
       - '.github/scripts/*windows*'
       - '.github/workflows/*windows*'
@@ -107,7 +108,9 @@ jobs:
         run: |
           . ./.github/scripts/windows_toolchain.ps1
           cargo test --locked --target x86_64-pc-windows-msvc --package boubou-desktop --package boubou-game-link --all-targets
-      - name: Build the host and native workers with the pinned Windows libraries
+      - name: Check a pasted install in Windows PowerShell
+        run: python -B -m unittest tests.unit.test_install_commands.InstallCommands.test_powershell_preserves_a_foreign_command_and_stops_at_withdrawal
+      - name: Build the hosts, launcher and native workers with the pinned Windows libraries
         id: build
         run: |
           . ./.github/scripts/windows_toolchain.ps1
@@ -116,7 +119,7 @@ jobs:
           python -B desktop/packaging/windows/runtime.py receipt workers/tree --unsigned
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:BOUBOU_WINDOWS_WORKERS_SHA256 = (Get-FileHash workers/tree/BUILD.json).Hash.ToLowerInvariant()
-          cargo build --locked --target x86_64-pc-windows-msvc --bin boubou --bin boubou-desktop
+          cargo build --locked --target x86_64-pc-windows-msvc --bin boubou --bin boubou-desktop --bin boubou-launcher
       - name: Verify embedded Windows signatures with pinned CRT fixtures
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.python.outcome == 'success' }}
         timeout-minutes: 4
@@ -131,7 +134,7 @@ jobs:
       - name: Verify unsigned Setup manifest, per-user registration and removal on CI
         timeout-minutes: 15
         run: >
-          python -B .github/scripts/check_windows_installer.py target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe
+          python -B .github/scripts/check_windows_installer.py target/x86_64-pc-windows-msvc/debug
           --workers workers/tree --inventory-output "$env:RUNNER_TEMP/setup-payload-inventory.json"
       - name: Retain the unsigned Setup payload inventory
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -148,7 +151,7 @@ jobs:
 
   setups:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,5 +167,5 @@ jobs:
       - name: Download the crates
         run: cargo fetch --locked --target x86_64-pc-windows-msvc
       - name: Install, update and recover with BouBou Setup
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: python -B .github/scripts/check_windows_setup.py

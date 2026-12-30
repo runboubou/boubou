@@ -6,8 +6,8 @@ BouBou serves text and audio on `127.0.0.1:2682`. Your app chooses the model on 
 
 If generation is unavailable (for example, Windows CUDA without a supported GPU), start with [Whisper transcription](examples/README.md).
 
-- **Desktop on Windows or a Mac with Apple silicon.** Open BouBou. It asks before downloading a model.
-- **Standalone.** [Build the CLI and workers](../engines/README.md#build-the-workers). Download the model, then keep the service running.
+- **Desktop.** Open [BouBou](../desktop/README.md). It asks before downloading a model.
+- **Standalone.** Use the installed command or [build the CLI and workers](../engines/README.md#build-the-workers). Download the model, then keep the service running.
 
   ```sh
   boubou pull qwen3.5:2b
@@ -95,13 +95,13 @@ boubou_api /v1/models/prepare -iN \
   -d '{"operation":"generation","model":"qwen3.5:2b"}'
 ```
 
-On `awaiting_approval`, direct the user to the menu bar or tray. Send content only after the stream ends with `{"state":"prepared"}`. If it ends any other way, wait for the user to try again.
+On `awaiting_approval`, direct the user to the Mac menu bar, the Windows tray or BouBou in Applications on Linux. Send content only after the stream ends with `{"state":"prepared"}`. If it ends any other way, wait for the user to try again.
 
 A new [GGUF text model](../runtime/models/README.md#gguf-text) may need temporary memory for a reader check. A preparation stream can end with `busy` or `insufficient_capacity` even after HTTP 200.
 
 ### Standalone check
 
-Check a selection before sending any content.
+Check a selection before sending any content. A Linux service without a connected panel also advertises `check`. Open BouBou in Applications to enable approvals. Read capabilities again after the panel connects or disconnects, even when the listener stays the same.
 
 ```sh
 boubou_api /v1/models/check -H 'Content-Type: application/json' \

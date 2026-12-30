@@ -67,6 +67,10 @@ impl Operation {
             return Ok(false);
         }
         match next {
+            Transition::Consent(_) if work.detached => {
+                work.cancel();
+                return Err(Cancelled.into());
+            }
             Transition::Consent(bytes) => work.offer(Phase::Consent(bytes), Command::Approve),
             Transition::Retry => (),
             Transition::Complete => work.entry.control = None,

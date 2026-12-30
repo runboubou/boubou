@@ -2,7 +2,7 @@ use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-pub(crate) fn sha256(reader: impl Read) -> Result<String> {
+pub fn sha256(reader: impl Read) -> Result<String> {
     hash(reader, &|| Ok(()))
 }
 

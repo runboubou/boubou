@@ -209,6 +209,10 @@ impl App for Preview {
                 m.page =
                     Page::Notice("Allow microphone access in system settings. Typing still works.")
             }
+            #[cfg(target_os = "macos")]
+            AddPath => {}
+            #[cfg(unix)]
+            Uninstall(_) => {}
             Quit => self.closed = true,
         }
     }

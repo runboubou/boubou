@@ -1,6 +1,6 @@
 name: Windows installer
 
-# Build and verify one signed Setup containing the desktop and native workers from an existing v<version> tag.
+# Build and verify one signed Setup containing the desktop, CLI, launcher and native workers from an existing v<version> tag.
 # It publishes nothing. Start it with `gh workflow run windows-installer.yml --ref v<version>`.
 # Only the three signing jobs can reach the certificate, and they build nothing.
 on:
@@ -73,14 +73,13 @@ jobs:
           echo "No passing run of $workflow for this commit. Start one on it, or wait for it." >&2
           exit 1
 
-  # Bind the host to this run's verified, signed native files.
+  # Bind both hosts to this run's verified, signed native files, in one build with the same receipt and features.
   desktop:
     needs: check-runtime
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 35
     outputs:
       sha256: ${{ steps.build.outputs.sha256 }}
-      licenses: ${{ steps.build.outputs.licenses }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,7 +87,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - name: Build the desktop and collect its license texts
+      - name: Build the desktop, CLI and launcher and collect their license texts
         id: build
         env:
           BOUBOU_WINDOWS_WORKERS_SHA256: ${{ needs.check-runtime.outputs.receipt }}
@@ -97,23 +96,27 @@ jobs:
           test "${#BOUBOU_WINDOWS_WORKERS_SHA256}" -eq 64
           rustup toolchain install stable --profile minimal --target "$TARGET"
           rustup default stable
-          cargo build --locked --release --target "$TARGET" --bin boubou-desktop --features boubou-runtime/cuda
-          mv "target/$TARGET/release/boubou-desktop.exe" .
+          cargo build --locked --release --target "$TARGET" --features boubou-runtime/cuda \
+            --bin boubou-desktop --bin boubou --bin boubou-launcher
+          mv "target/$TARGET/release/"{boubou-desktop,boubou,boubou-launcher}.exe .
           python -B desktop/packaging/windows/licenses.py build licenses
           tar -cf licenses.tar licenses
-          echo "sha256=$(sha256sum boubou-desktop.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "licenses=$(sha256sum licenses.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          sha256sum boubou-desktop.exe boubou.exe boubou-launcher.exe licenses.tar > SHA256SUMS
+          echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-desktop
           path: |
             boubou-desktop.exe
+            boubou.exe
+            boubou-launcher.exe
             licenses.tar
+            SHA256SUMS
           retention-days: 3
           if-no-files-found: error
           overwrite: true
 
-  # Velopack signs the desktop, the updater and the launcher before it packs them, and then its own Setup.
+  # Velopack signs our three programs, the updater and its launcher stub before it packs them, and then its own Setup.
   pack:
     needs: [desktop, sign-runtime, check-runtime]
     environment: windows-signing
@@ -139,7 +142,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-runtime
-      - name: Verify the signed workers against the desktop receipt
+      - name: Verify the signed workers against the receipt of both hosts
         env:
           SIGNED: ${{ needs.sign-runtime.outputs.sha256 }}
           RECEIPT: ${{ needs.check-runtime.outputs.receipt }}
@@ -149,21 +152,20 @@ jobs:
           tar -xf runtime-signed.tar
           python -B desktop/packaging/windows/runtime.py receipt tree --cuda
           echo "$RECEIPT  tree/BUILD.json" | sha256sum -c -
-      - name: Check that this run built the desktop and its license texts
+      - name: Check that this run built the programs and their license texts
         env:
           SHA256: ${{ needs.desktop.outputs.sha256 }}
-          LICENSES: ${{ needs.desktop.outputs.licenses }}
         run: |
           set -euo pipefail
-          echo "$SHA256  input/boubou-desktop.exe" | sha256sum -c -
-          echo "$LICENSES  input/licenses.tar" | sha256sum -c -
+          echo "$SHA256  input/SHA256SUMS" | sha256sum -c -
+          (cd input && sha256sum -c SHA256SUMS)
           python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Sign and pack the desktop
+      - name: Sign and pack the programs
         id: pack
         env:
           ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
@@ -179,7 +181,7 @@ jobs:
               "SharedTokenCacheCredential", "VisualStudioCredential", "VisualStudioCodeCredential",
               "AzurePowerShellCredential", "AzureDeveloperCliCredential", "InteractiveBrowserCredential"]
           }' > metadata.json
-          python -B desktop/packaging/windows/release.py --workers tree pack input/boubou-desktop.exe "$RUNNER_TEMP/licenses" packed \
+          python -B desktop/packaging/windows/release.py --workers tree pack input "$RUNNER_TEMP/licenses" packed \
             --azure metadata.json
           echo "setup=$(sha256sum packed/*-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "package=$(sha256sum packed/*-full.nupkg | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -210,6 +212,7 @@ jobs:
         id: build
         env:
           SHA256: ${{ needs.pack.outputs.setup }}
+          BOUBOU_RELEASE_KEY: ${{ vars.BOUBOU_RELEASE_KEY }}
         run: |
           set -euo pipefail
           velopack=$(echo packed/*-Setup.exe)
@@ -294,7 +297,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-runtime
-      - name: Verify the signed workers against the desktop receipt
+      - name: Verify the signed workers against the receipt of both hosts
         env:
           SIGNED: ${{ needs.sign-runtime.outputs.sha256 }}
           RECEIPT: ${{ needs.check-runtime.outputs.receipt }}
@@ -309,15 +312,17 @@ jobs:
           SETUP: ${{ needs.sign.outputs.sha256 }}
           VELOPACK: ${{ needs.pack.outputs.setup }}
           PACKAGE: ${{ needs.pack.outputs.package }}
-          LICENSES: ${{ needs.desktop.outputs.licenses }}
+          INPUT: ${{ needs.desktop.outputs.sha256 }}
         run: |
           set -euo pipefail
-          echo "$LICENSES  input/licenses.tar" | sha256sum -c -
+          echo "$INPUT  input/SHA256SUMS" | sha256sum -c -
+          (cd input && sha256sum -c SHA256SUMS)
           python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
           echo "$SETUP  setup/BouBou-Setup.exe" | sha256sum -c -
           echo "$VELOPACK  $(echo packed/*-Setup.exe)" | sha256sum -c -
           echo "$PACKAGE  $(echo packed/*-full.nupkg)" | sha256sum -c -
-          python -B desktop/packaging/windows/release.py --workers tree lay-out setup/BouBou-Setup.exe packed "$RUNNER_TEMP/licenses" layout
+          python -B desktop/packaging/windows/release.py --workers tree lay-out setup/BouBou-Setup.exe packed input \
+            "$RUNNER_TEMP/licenses" layout
           python -B desktop/packaging/windows/verify_signatures.py --root layout/tree --policy layout/policy.json \
             --source-commit "$(git rev-parse HEAD)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --output windows-signatures.json

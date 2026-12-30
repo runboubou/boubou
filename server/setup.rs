@@ -1,5 +1,6 @@
 //! Resolve the selection for preparation or a local check.
-//! Desktop streams only this request's progress while awaiting approval or preparing files.
+//! With local controls, Desktop streams only this request's progress while awaiting approval
+//! or preparing files. Otherwise the client can only check.
 //! A check verifies the operator's staged models without writing files or acquiring workers.
 use crate::http::{Refusal, Request, Stream, WAITING, finish, record};
 use anyhow::{Context, Result};
@@ -155,8 +156,15 @@ impl Request<'_, '_> {
                         command += &format!(" --voice \"{}\"", binding.voice());
                     }
                 }
+                let panel = if self.runtime().is_desktop()
+                    && !self.runtime().activity.controls_available()
+                {
+                    "Open BouBou in Applications to approve downloads, then check again. Or use the terminal. "
+                } else {
+                    ""
+                };
                 cause["message"] = format!(
-                    "Use the service account and its BOUBOU_HOME or --cache-dir. Run `{command}`{voice}. Check again."
+                    "{panel}Use the service account and its BOUBOU_HOME or --cache-dir. Run `{command}`{voice}. Check again."
                 ).into();
             }
             return self.send(client, status, json!({"error": cause}));

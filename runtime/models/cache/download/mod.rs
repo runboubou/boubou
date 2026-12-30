@@ -63,7 +63,6 @@ const TICK: Duration = Duration::from_millis(100);
 
 // Deletion needs the whole cache. Ordinary callers only exclude writers
 // of the same digest, even when Desktop and a headless service start together.
-#[cfg(any(windows, test, feature = "test-support"))]
 pub(crate) fn preparation_lock(root: &Path) -> Result<File> {
     lock(&root.join("install.lock"), true, &|| {
         Err(crate::Unavailable::Busy).context("Another BouBou process is preparing models")

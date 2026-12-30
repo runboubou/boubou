@@ -214,13 +214,18 @@ pub fn arguments() -> impl ExactSizeIterator<Item = String> {
     std::env::args().skip(if pinned() { 2 } else { 1 })
 }
 
+/// A startup check loads the executable and its libraries, never a model.
+pub fn probing() -> bool {
+    std::env::args().nth(1).as_deref() == Some("--probe")
+}
+
 pub fn available_threads() -> usize {
     static THREADS: LazyLock<usize> =
         LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
     *THREADS
 }
 
-pub fn main(serve: fn() -> Result<()>) -> ExitCode {
+pub fn main(run: fn() -> Result<()>) -> ExitCode {
     #[cfg(unix)]
     if pinned() && isolate::check_handles().is_err() {
         return ExitCode::FAILURE;
@@ -232,7 +237,15 @@ pub fn main(serve: fn() -> Result<()>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    if serve().is_ok() {
+    let result = if probing() {
+        let identity = concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
+        serve(identity.as_bytes(), 0, |_, _| {
+            anyhow::bail!("Startup check only")
+        })
+    } else {
+        run()
+    };
+    if result.is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

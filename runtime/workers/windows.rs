@@ -190,11 +190,17 @@ impl Server {
         let claim = record.try_clone()?;
         let mut handles = vec![worker.as_raw_handle(), claim.as_raw_handle()];
         handles.extend(files.iter().map(File::as_raw_handle));
+        let release = crate::installation::pin()
+            .map(File::try_clone)
+            .transpose()?;
+        if let Some(file) = &release {
+            handles.push(file.as_raw_handle());
+        }
         if let Some(guard) = &guard {
             guard.check_names()?;
         }
         let info = launch(&command, &work.0, &handles, raw)?;
-        drop((worker, claim, files));
+        drop((worker, claim, files, release));
         // SAFETY: CreateProcessW returned two distinct handles to us.
         let child = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
         let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };

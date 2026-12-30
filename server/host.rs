@@ -18,6 +18,14 @@ use std::{
 /// How long the desktop leaves a taken port alone before it looks again.
 const RETRY: Duration = Duration::from_millis(500);
 
+/// Verify that the installed host can initialize its private TLS service.
+/// The installer supplies an empty temporary directory. Port 2682 can stay in use.
+pub fn check_startup(scratch: &Path) -> Result<()> {
+    let runtime = Arc::new(Runtime::desktop(scratch));
+    let _listener = Door::open(&Options::loopback(0), scratch, runtime)?;
+    Ok(())
+}
+
 /// Serves the default port until `stopped` is set. While another process has the port, such as
 /// `boubou serve`, apps keep using that one and the desktop takes over once it closes.
 pub fn desktop(cache: &Path, runtime: Arc<Runtime>, stopped: &AtomicBool) -> Result<()> {

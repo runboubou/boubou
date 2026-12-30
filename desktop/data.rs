@@ -14,13 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// What Setup leaves if it is cut off, and its log.
-const SETUP: [&str; 5] = [
-    "previous",
-    "old",
+/// Files that Setup leaves: its copies if it is cut off, its log and the last release offer.
+const SETUP: [&str; 4] = [
     "velopack-setup.exe",
     "BouBou-Setup.exe",
     "setup.log",
+    "release.json",
 ];
 /// The log and its old parts, newest first.
 use boubou_game_link::LOG_FILES as LOGS;
@@ -94,9 +93,7 @@ fn remove_with(
         sweep.left.extend(data.exists().then(|| data.to_owned()));
         return sweep.left;
     }
-    for name in SETUP {
-        sweep.remove(&data.join(name));
-    }
+    sweep.clear(data, |name| SETUP.contains(&name));
     sweep.clear(&data.join("logs"), |name| LOGS.contains(&name));
     sweep.shared(data);
 

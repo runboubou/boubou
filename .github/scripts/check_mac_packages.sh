@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build this commit's Mac archive and check it. A pull request loads no model. After the merge, the team's Mac
+# Build this commit's Mac archive and app, then check them. A pull request loads no model. After the merge, the team's Mac
 # also stops spoken replies with each native recognizer.
 #
-#   check_mac_packages.sh build WORK    build and unpack the archive; needs the network
+#   check_mac_packages.sh build WORK    build the archive and an ad-hoc signed app; needs the network
 #   check_mac_packages.sh check WORK    everything that needs no model, offline
 #   check_mac_packages.sh voices WORK   pull the models, then speak, listen and stop replies offline
 set -euo pipefail
@@ -30,6 +30,10 @@ build() {
   shasum -a 256 "$archive" | cut -c 1-64 > "$work/archive-sha"
   python3 -B tests/smoke/smoke_native_cli.py "$archive" --archive-sha256 "$(cat "$work/archive-sha")" \
     --prepare-for-inference "$work/cli"
+  python3 -B desktop/packaging/macos/stage.py "$work/desktop"
+  python3 -m venv "$work/dmg"
+  "$work/dmg/bin/python" -m pip install --only-binary=:all: --require-hashes -r desktop/packaging/macos/requirements.txt
+  "$work/dmg/bin/python" -I -B desktop/packaging/macos/package.py "$work/desktop/BouBou.app" "$work/desktop/image" --ad-hoc
 }
 
 voices() {
@@ -84,12 +88,23 @@ model_files() {
 }
 
 check() {
-  # The archive must not need the folder that built it.
+  # Neither the archive nor the app may need the folder that built it.
   mv target "$work/"
   trap 'mv "$work/target" "$root/"' EXIT
   sw_vers -productVersion
   sysctl hw.model hw.memsize
   python3 -B tests/smoke/smoke_native_cli.py "$work/$archive" --archive-sha256 "$(cat "$work/archive-sha")"
+  # Finder metadata in the final image must not invalidate the app signature.
+  mkdir "$work/mounted"
+  hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$work/mounted" \
+    "$work/desktop/image/BouBou-local.dmg" </dev/null
+  trap 'diskutil eject "$work/mounted" >/dev/null; mv "$work/target" "$root/"' EXIT
+  test "$(readlink "$work/mounted/Applications")" = /Applications
+  codesign --verify --deep --strict "$work/mounted/BouBou.app"
+  python3 -B -m unittest tests.unit.test_install_commands.InstallCommands.test_mac_checks_mounts_and_detaches_the_image
+  local programs="$work/mounted/BouBou.app/Contents/MacOS"
+  test "$("$programs/boubou-cli" --version)" = "boubou $version"
+  "$programs/BouBou" --setup-check
 }
 
 "$1" "${@:3}"

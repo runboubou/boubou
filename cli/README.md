@@ -10,7 +10,7 @@ boubou run earshot:1.2 speech-16k.wav --offline
 
 `boubou run MODEL [INPUT] [--backend ID] [--voice NAME] [--offline] [-o PATH]`
 
-Use a CLI build that includes `run` and keep the [matching workers](../engines/README.md#build-the-workers) beside it. Choose a model from `boubou list` or try a compatible Hub export. The model determines the task. Use `--backend` to require a specific backend. Use `--cache-dir PATH` or set `BOUBOU_HOME` to choose the cache. The first run can download files. Pass `--offline` to require a local copy.
+The [app installer](../desktop/README.md) includes the CLI and its workers. For a source build, [keep them together](../engines/README.md#build-the-workers). Choose a model from `boubou list` or try a compatible Hub export. The model determines the task. Use `--backend` to require a specific backend. Use `--cache-dir PATH` or set `BOUBOU_HOME` to choose the cache. The first run can download files. Pass `--offline` to require a local copy.
 
 | Task | Input | Standard output |
 | --- | --- | --- |
