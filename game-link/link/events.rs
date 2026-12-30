@@ -158,6 +158,9 @@ impl Binding {
                 let mut session = self.setup.as_ref().unwrap().models.fields();
                 description.write_parameters(&mut session);
                 self.ready = Some(session);
+                if let Some(operation) = &self.operation {
+                    operation.set_phase(Phase::Idle);
+                }
                 if !self.out.configure(&self.load, &self.host, self.state()) {
                     self.ready = None;
                     self.setup = Err(json!({"code":"invalid_request","field":"config"}));

@@ -208,7 +208,7 @@ impl Page {
             return page;
         }
         let unfinished = setup.filter(|&setup| setup != Setup::Ready);
-        if let (None, Some(setup)) = (state, unfinished) {
+        if let (None | Some(State::Preparing), Some(setup)) = (state, unfinished) {
             page.heading = heading(setup);
             page.detail = "You can keep using your computer.".into();
             page.bar = Bar::Busy;

@@ -563,6 +563,7 @@ fn only_transient_initial_settings_failures_offer_a_manual_retry() {
             };
             assert_eq!(prompt.messages[0]["content"], "Be brief.");
             assert!(game.connected_app().is_none());
+            assert_eq!(only(&activity).phase, Phase::Loading);
             (player, job)
         };
         let (mut player, job) = open(&mut group);
@@ -591,6 +592,7 @@ fn only_transient_initial_settings_failures_offer_a_manual_retry() {
             let game = group.active().unwrap();
             game.tick_with(&mut player, false).unwrap();
             assert_eq!(game.connected_app(), Some("reader"));
+            assert_eq!(only(&activity).phase, Phase::Idle);
             assert!(group.retries().is_empty());
         } else {
             answer(&folder, "L", "failed");

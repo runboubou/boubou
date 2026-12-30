@@ -18,7 +18,7 @@ use app::{App, Button};
 use boubou_runtime::platform::random_hex as token;
 use boubou_runtime::{
     Unavailable,
-    activity::{Activity, Operation, Source},
+    activity::{Activity, Operation, Phase, Source},
     models::catalog::Selection,
     realtime::{
         Command, Event, Heard, Interrupt, Item, Output, Response, Session, Status, Target, Update,
@@ -279,6 +279,9 @@ impl Game {
             && b.connection == Connection::Idle
         {
             b.connection = Connection::Starting;
+            if let Some(operation) = &b.operation {
+                operation.set_phase(Phase::Loading);
+            }
             self.offer_desktop_voice(available);
         }
     }

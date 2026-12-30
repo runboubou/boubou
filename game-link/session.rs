@@ -297,7 +297,6 @@ pub fn run(
                                 game.activate(|app| direct && keys.available(app));
                                 input = Some(keys);
                             }
-                            operation.set_phase(Phase::Idle);
                             live = Some(Live {
                                 session,
                                 operation,
