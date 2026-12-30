@@ -263,12 +263,13 @@ fn a_pinned_reader_gets_no_writable_charge() -> Result<()> {
     let probe = dir.path().join("reader");
     std::fs::write(
         &probe,
-        "#!/bin/sh\nif [ -e /dev/fd/5 ]; then echo exposed; else echo private; fi >&4\n",
+        "#!/bin/sh\nif [ -e /dev/fd/5 ]; then echo exposed; else echo private; fi >&4\nread -r _ <&4\n",
     )?;
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700))?;
     let mut command = Server::command(probe);
     command.arg("--bb1").env(FILES, "");
-    let charge = tempfile::tempfile()?;
+    let charge = File::create_new(dir.path().join("record"))?;
+    fs2::FileExt::try_lock_exclusive(&charge)?;
     crate::workers::budget::attach(&mut command, &charge)?;
     let worker = Server::native(command, charge)?;
     worker
@@ -277,5 +278,32 @@ fn a_pinned_reader_gets_no_writable_charge() -> Result<()> {
     let mut line = String::new();
     BufReader::new(worker.stream()).read_line(&mut line)?;
     assert_eq!(line, "private\n");
+    #[cfg(target_os = "linux")]
+    {
+        use crate::{platform, workers::budget::IDENTITY};
+        let mut worker = worker;
+        let record = worker.reservation();
+        let process = platform::process(record, IDENTITY).unwrap();
+        if let Some(group) = platform::group(process.pid) {
+            assert_eq!(launched(process.pid), Some(group.clone()));
+            if std::path::Path::new(&format!("/proc/{0}/task/{0}/children", process.pid)).exists() {
+                assert_eq!(process.verified_group(), Some(group));
+            }
+        }
+        let mut copy = tempfile::tempfile()?;
+        io::copy(&mut &*record, &mut copy)?;
+        assert!(
+            platform::process(&copy, IDENTITY)
+                .unwrap()
+                .verified_group()
+                .is_none()
+        );
+        // Changing just the birth tick must invalidate even the right lock.
+        std::os::unix::fs::FileExt::write_all_at(record, &0u64.to_ne_bytes(), IDENTITY + 8)?;
+        assert!(platform::process(record, IDENTITY).is_none());
+        worker.stop()?;
+        assert_eq!(launched(process.pid), None);
+        assert_eq!(process.verified_group(), None);
+    }
     Ok(())
 }

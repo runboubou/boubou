@@ -1,5 +1,7 @@
 //! Crash-released reservations across all hosts running as the same user.
-use super::{Pool, pool::Candidate};
+#[cfg(target_os = "linux")]
+mod groups;
+use super::{Pool, Server, pool::Candidate};
 use crate::{
     Unavailable,
     models::catalog::{Model, Selection},
@@ -131,9 +133,13 @@ impl Peak {
     }
 
     pub(super) fn check_capacity(&self) -> Result<(), Unavailable> {
+        self.check_capacity_at(platform::memory())
+    }
+
+    pub(super) fn check_capacity_at(&self, total: Option<u64>) -> Result<(), Unavailable> {
         #[cfg(target_os = "linux")]
         self.check_process_limit()?;
-        self.check_host_memory(platform::memory(), None)?;
+        self.check_host_memory(total, None)?;
         #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
         if self.vram.is_some() {
             let card = platform::device().ok();
@@ -194,13 +200,48 @@ pub(super) enum Recovery<'a> {
     Reclaim(&'a Pool),
 }
 
+// A replacement uses the launcher's limits even when it retains a slot.
+// A running reader may belong to a different Linux service by now.
+#[derive(Default)]
+pub(super) struct Target {
+    resize: Option<u64>,
+    #[cfg(target_os = "linux")]
+    readers: Vec<u32>,
+}
+
+impl Target {
+    pub(super) fn launch(slot: Option<&File>) -> Result<Self> {
+        Ok(Self {
+            resize: slot.map(record_id).transpose()?,
+            #[cfg(target_os = "linux")]
+            readers: Vec::new(),
+        })
+    }
+
+    pub(super) fn worker(_worker: &Server) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            readers: vec![_worker.pid()],
+            resize: None,
+        }
+    }
+
+    pub(super) fn session(_workers: &[(Model, Server)]) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            readers: _workers.iter().map(|(_, worker)| worker.pid()).collect(),
+            resize: None,
+        }
+    }
+}
+
 pub(super) fn check(
     peak: Peak,
-    resize: Option<&File>,
+    target: Target,
     recovery: Option<Recovery<'_>>,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    admit(&mut [], peak, resize, recovery, active).map(drop)
+    admit(&mut [], peak, target, recovery, active).map(drop)
 }
 
 /// Attach all reservations under one lock, before starting any worker.
@@ -210,7 +251,14 @@ pub(super) fn reserve_all(
     active: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<File>> {
     let peak = commands.iter().map(|(_, peak)| *peak).sum();
-    Ok(admit(commands, peak, None, pool.map(Recovery::Reclaim), active)?.1)
+    Ok(admit(
+        commands,
+        peak,
+        Target::default(),
+        pool.map(Recovery::Reclaim),
+        active,
+    )?
+    .1)
 }
 
 #[cfg(unix)]
@@ -222,34 +270,42 @@ pub(super) fn attach(command: &mut Command, record: &File) -> Result<()> {
     Ok(())
 }
 
-pub(super) enum Resize {
-    Live(u64),
-    AfterVoiceExit { slot: u64, next: u64 },
+pub(super) enum Resize<'a> {
+    // The worker supplies both the reader and its record.
+    Live(&'a Server, u64),
+    AfterVoiceExit {
+        record: &'a File,
+        slot: u64,
+        next: u64,
+    },
 }
 
 /// The lease is the only writer. Admit and publish under one lock so a
 /// competing cold launch cannot claim the same capacity.
 pub(super) fn resize(
-    record: &File,
     model: &Model,
-    change: Resize,
+    change: Resize<'_>,
     pool: Option<&Pool>,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<u64> {
-    let previous = read_peak(record)?;
-    let (peak, charge) = match change {
-        // Do not release a live decoder's cache until it confirms the shrink.
-        Resize::Live(peak) => (peak, previous.max(peak)),
+    let (record, peak, mut target) = match change {
+        Resize::Live(worker, peak) => (worker.reservation(), peak, Target::worker(worker)),
         // The old voice has exited. Only the session floor and the new voice matter.
-        Resize::AfterVoiceExit { slot, next } => {
-            let peak = slot.max(next);
-            (peak, peak)
+        Resize::AfterVoiceExit { record, slot, next } => {
+            (record, slot.max(next), Target::default())
         }
     };
+    let previous = read_peak(record)?;
+    // Do not release a live decoder's cache until it confirms the shrink.
+    let charge = match change {
+        Resize::Live(..) => previous.max(peak),
+        Resize::AfterVoiceExit { .. } => peak,
+    };
+    target.resize = Some(record_id(record)?);
     let _guard = admit(
         &mut [],
         Peak::new(model, peak),
-        Some(record),
+        target,
         pool.map(Recovery::Reclaim),
         active,
     )?;
@@ -343,18 +399,38 @@ pub(super) fn shrink(record: &File, bytes: u64) -> Result<()> {
     write_peak(record, bytes)
 }
 
+struct Readings<'a> {
+    host: &'a dyn Fn(u64) -> Option<(u64, u64)>,
+    #[cfg(target_os = "linux")]
+    limits: &'a dyn Fn() -> Option<Vec<platform::Limit>>,
+}
+
 fn admit(
     commands: &mut [(&mut Command, Peak)],
     peak: Peak,
-    resize: Option<&File>,
+    target: Target,
     recovery: Option<Recovery<'_>>,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<(File, Vec<File>)> {
     #[cfg(target_os = "linux")]
     peak.check_process_limit()?;
-    claim(&folder()?, commands, peak, resize, recovery, active, |_| {
-        Some((platform::memory()?, platform::available()?))
-    })
+    let readings = Readings {
+        #[cfg(target_os = "linux")]
+        host: &|_| platform::host_memory(),
+        #[cfg(target_os = "linux")]
+        limits: &|| platform::limits(&target.readers, true),
+        #[cfg(not(target_os = "linux"))]
+        host: &|_| Some((platform::memory()?, platform::available()?)),
+    };
+    claim(
+        &folder()?,
+        commands,
+        peak,
+        &target,
+        recovery,
+        active,
+        readings,
+    )
 }
 
 fn options() -> OpenOptions {
@@ -410,7 +486,7 @@ fn held(error: &std::io::Error) -> bool {
     error.raw_os_error() == code
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Reserved {
     used: u64,
     growth: u64,
@@ -513,12 +589,12 @@ fn claim(
     folder: &Path,
     commands: &mut [(&mut Command, Peak)],
     peak: Peak,
-    resize: Option<&File>,
+    target: &Target,
     recovery: Option<Recovery<'_>>,
     active: &dyn Fn() -> Result<()>,
-    memory: impl Fn(u64) -> Option<(u64, u64)>,
+    readings: Readings<'_>,
 ) -> Result<(File, Vec<File>)> {
-    let resizing = resize.map(record_id).transpose()?;
+    let resizing = target.resize;
     #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
     let device = if peak.vram.is_some() {
         let card = platform::device().ok();
@@ -541,6 +617,8 @@ fn claim(
         let mut previous: Option<u64> = None;
         let mut demand = peak;
         let mut ram = Reserved::default();
+        #[cfg(target_os = "linux")]
+        let mut groups = Vec::new();
         #[cfg(windows)]
         let mut commit = Reserved::default();
         #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
@@ -548,14 +626,12 @@ fn claim(
         let (mut free, mut next) = scan(folder, commands.len(), |record| {
             let id = record_id(&record)?;
             let bytes = read_peak(&record)?;
+            #[cfg(any(windows, target_os = "linux"))]
+            let process = platform::process(&record, IDENTITY);
             #[cfg(target_os = "linux")]
-            let process = platform::process(record.as_raw_fd(), PEAK_WIDTH as i64);
-            #[cfg(target_os = "linux")]
-            let resident = process.map_or(0, |(_, bytes)| bytes);
+            let resident = process.map_or(0, |p| p.resident);
             #[cfg(target_os = "macos")]
             let resident = platform::resident(record.as_raw_fd(), PEAK_WIDTH as i64);
-            #[cfg(windows)]
-            let process = platform::process(&record, IDENTITY);
             #[cfg(windows)]
             let (resident, private) = process.as_ref().map_or((0, 0), platform::resident);
             // A CPU-only host also shares RAM with installed GPU builds.
@@ -576,6 +652,13 @@ fn claim(
                 host
             };
             ram.add(charge, resident);
+            #[cfg(target_os = "linux")]
+            groups.push(groups::Charge {
+                record: id,
+                bytes: charge,
+                reader: process,
+                target,
+            });
             #[cfg(windows)]
             commit.add(charge, private);
             let cost = Peak {
@@ -593,7 +676,7 @@ fn claim(
                 if matches {
                     cost.vram = Some(bytes);
                     #[cfg(target_os = "linux")]
-                    let used = process.map_or(0, |(pid, _)| card.resident(pid));
+                    let used = process.map_or(0, |p| card.resident(p.pid));
                     #[cfg(windows)]
                     let used = process.as_ref().map_or(0, |p| card.resident(p));
                     let size = if target {
@@ -613,7 +696,7 @@ fn claim(
         let allowance = |idle| windows_reserve(peak.ram, ram.used.saturating_sub(idle), previous);
         #[cfg(not(windows))]
         let allowance = |_: u64| 0;
-        let host = memory(allowance(0))
+        let host = (readings.host)(allowance(0))
             .ok_or(Unavailable::Measurement("Cannot measure system memory."))?;
         #[cfg(windows)]
         let committed = platform::commit()
@@ -630,7 +713,10 @@ fn claim(
         if let Some((total, _)) = video {
             peak.check_video_memory(total)?;
         }
-        let fits = |idle: Peak| -> Result<()> {
+        #[cfg(target_os = "linux")]
+        let tight = groups::tight(target, &groups, peak, &ram, demand.ram, readings.limits)?;
+        let fits = |candidates: &[Candidate]| -> Result<()> {
+            let idle: Peak = candidates.iter().map(|c| charges[&c.record]).sum();
             #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
             if let Some(video) = video {
                 vram.check(demand.vram.unwrap_or(0), idle.vram.unwrap_or(0), 0, video)
@@ -638,11 +724,15 @@ fn claim(
             }
             let reserve = allowance(idle.ram);
             ram.check(demand.ram, idle.ram, reserve, host)?;
+            #[cfg(target_os = "linux")]
+            for group in &tight {
+                group.check(candidates)?;
+            }
             #[cfg(windows)]
             commit.check(demand.ram, idle.ram, reserve, committed)?;
             Ok(())
         };
-        if let Err(shortage) = fits(Peak::default()) {
+        if let Err(shortage) = fits(&[]) {
             let Some(Recovery::Preview(pool) | Recovery::Reclaim(pool)) = recovery else {
                 return Err(shortage);
             };
@@ -656,7 +746,7 @@ fn claim(
             // only workers still idle in this pool and charged in this scan.
             let mut candidates = pool.candidates();
             candidates.retain(|item| prior.contains(item) && charges.contains_key(&item.record));
-            fits(candidates.iter().map(|item| charges[&item.record]).sum())?;
+            fits(&candidates)?;
             if matches!(recovery, Some(Recovery::Preview(_))) {
                 return Ok((admission, Vec::new()));
             }
@@ -664,7 +754,16 @@ fn claim(
             let (index, _) = candidates
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| !device_only || charges[&c.record].vram.is_some())
+                .filter(|(_, c)| {
+                    if device_only {
+                        return charges[&c.record].vram.is_some();
+                    }
+                    #[cfg(target_os = "linux")]
+                    if !tight.is_empty() {
+                        return tight.iter().any(|g| g.includes(c.record));
+                    }
+                    true
+                })
                 .min_by_key(|(_, c)| c.since)
                 .ok_or(Unavailable::Capacity)?;
             drop(free);

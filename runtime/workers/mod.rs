@@ -19,7 +19,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result};
-use budget::{Peak, Recovery, Resize};
+use budget::{Peak, Recovery, Resize, Target};
 pub(crate) use job::Job;
 use launch::{Launch, ready};
 pub(crate) use pool::{Lease, Pool};
@@ -73,7 +73,7 @@ impl Executor {
         choices.check_capacity()?;
         budget::check(
             choices.peak(),
-            None,
+            Target::default(),
             Some(Recovery::Preview(&self.pool)),
             check,
         )
@@ -127,6 +127,7 @@ impl Executor {
             let worker = command.start(record).with_context(|| model.clone())?;
             workers.push((model, worker));
         }
+        let target = Target::session(&workers);
         for (model, worker) in workers {
             pool.acquire_ready(
                 &model,
@@ -140,7 +141,7 @@ impl Executor {
         }
         budget::check(
             choices.models().map(|m| Peak::new(&m, 0)).sum(),
-            None,
+            target,
             Some(Recovery::Reclaim(&self.pool)),
             check,
         )
@@ -178,7 +179,12 @@ impl Executor {
             || {
                 if self.standalone.is_none() {
                     if self.mode == Mode::Online {
-                        budget::check(needed, None, Some(Recovery::Preview(&self.pool)), check)?;
+                        budget::check(
+                            needed,
+                            Target::default(),
+                            Some(Recovery::Preview(&self.pool)),
+                            check,
+                        )?;
                     } else {
                         needed.check_capacity()?;
                     }
@@ -188,7 +194,7 @@ impl Executor {
                 if matches!(model, Model::Speech(_)) {
                     budget::check(
                         needed,
-                        slot.map(|(_, file)| file),
+                        Target::launch(slot.map(|(_, file)| file))?,
                         self.idle_pool().as_deref().map(Recovery::Preview),
                         check,
                     )?;
@@ -200,10 +206,11 @@ impl Executor {
                 let idle = self.idle_pool();
                 let record = if let Some((initial, record)) = slot {
                     let change = Resize::AfterVoiceExit {
+                        record,
                         slot: initial.peak(),
                         next: peak,
                     };
-                    budget::resize(record, model, change, idle.as_deref(), check)?;
+                    budget::resize(model, change, idle.as_deref(), check)?;
                     #[cfg(unix)]
                     budget::attach(&mut launch.command, record)?;
                     record.try_clone()?
@@ -227,7 +234,7 @@ impl Executor {
         let lease = self.acquire(model, model.peak(), check)?;
         if let Err(error) = budget::check(
             Peak::new(model, 0),
-            None,
+            Target::worker(lease.worker()),
             self.idle_pool().as_deref().map(Recovery::Reclaim),
             check,
         )
@@ -248,11 +255,9 @@ impl Executor {
     ) -> Result<Job<'_>> {
         let peak = model.peak_for(context);
         let lease = self.acquire(model, peak, check)?;
-        let record = lease.worker().reservation();
         let previous = match budget::resize(
-            record,
             model,
-            Resize::Live(peak),
+            Resize::Live(lease.worker(), peak),
             self.idle_pool().as_deref(),
             check,
         ) {
@@ -272,4 +277,29 @@ impl Executor {
             (previous != peak).then_some((previous, peak)),
         )
     }
+}
+
+#[cfg(test)]
+fn reserved_reader(model: &Model, bytes: u64) -> Result<Server> {
+    let mut command = Server::command(std::env::current_exe()?);
+    command
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("BOUBOU_TEST_READER", "1");
+    let record = budget::reserve_all(
+        &mut [(&mut command, Peak::new(model, bytes))],
+        None,
+        &|| Ok(()),
+    )?
+    .pop()
+    .unwrap();
+    let worker = Server::native(
+        command,
+        record,
+        #[cfg(windows)]
+        Vec::new(),
+        #[cfg(windows)]
+        None,
+    )?;
+    ready_reader(&worker, &|| Ok(()))?;
+    Ok(worker)
 }

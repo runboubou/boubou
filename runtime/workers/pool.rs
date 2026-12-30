@@ -319,10 +319,8 @@ impl Pool {
     // replacement is pinned, but new requests must fit alongside this claim.
     fn claim(&self, model: &Model, bytes: u64) -> Result<Option<(Server, Instant)>> {
         self.reap();
-        let capacity = self
-            .capacity
-            .or_else(crate::platform::memory)
-            .ok_or(Unavailable::Measurement("Cannot measure total memory."))?;
+        #[cfg(not(target_os = "linux"))]
+        let capacity = self.capacity.or_else(crate::platform::memory);
         let mut entries = self.entries.lock().unwrap();
         let existing = entries
             .get_key_value(model)
@@ -334,15 +332,30 @@ impl Pool {
                     .find(|(id, e)| e.idle.is_some() && self.matches(id, model))
             });
         let mut busy = entries.iter().filter(|(_, e)| e.idle.is_none());
-        let full = capacity.saturating_sub(self.charged(busy.clone())) < bytes;
+        // Pending launches already own local capacity but may not yet
+        // have ledger entries. Keep their claims even on a warm hit.
+        #[cfg(target_os = "linux")]
+        let reader = existing
+            .and_then(|(_, e)| e.idle.as_ref())
+            .filter(|(s, _)| !s.finished())
+            .map(|(s, _)| s.pid());
+        #[cfg(target_os = "linux")]
+        let capacity = self
+            .capacity
+            .or_else(|| crate::platform::memory_for(reader.as_slice()));
+        let full = capacity
+            .ok_or(Unavailable::Measurement("Cannot measure total memory."))?
+            .saturating_sub(self.charged(busy.clone()))
+            < bytes;
         let occupied = existing.is_some_and(|(_, e)| e.idle.is_none())
             || (self.speech_slot(model).is_some() || full)
                 && busy.any(|(id, _)| same_binding(id, model));
         if occupied || full {
             drop(entries);
             if self.capacity.is_none() {
-                // A known constraint takes precedence over a transient local refusal.
-                model.check_capacity()?;
+                // Classify against the same ceiling, even when a warm
+                // reader is in a different group from its launcher.
+                budget::Peak::new(model, model.peak()).check_capacity_at(capacity)?;
             }
             bail!(if occupied {
                 Unavailable::Busy
@@ -889,9 +902,12 @@ mod tests {
         pool.claim(&SPEECH, 1)?;
         let mut held = Some(record);
         pool.defer(&SPEECH, Box::new(move || held.take().is_some()));
-        budget::check(claim, None, Some(budget::Recovery::Preview(&pool)), &|| {
-            Ok(())
-        })?;
+        budget::check(
+            claim,
+            budget::Target::default(),
+            Some(budget::Recovery::Preview(&pool)),
+            &|| Ok(()),
+        )?;
         assert!(pool.entries.lock().unwrap().is_empty());
         Ok(())
     }
@@ -956,6 +972,28 @@ mod tests {
             }
             assert_eq!(request(model).to_string(), "started");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_warm_call_respects_a_pending_standalone_launch() -> Result<()> {
+        use crate::test_support;
+        if test_support::responding_to_speech()? {
+            return Ok(());
+        }
+        let pool = Pool::default();
+        pool.acquire(&SPEECH, 1, test_support::loaded_reader)?
+            .release();
+        let capacity = crate::platform::memory().unwrap();
+        pool.claim(&OTHER, capacity)?;
+        assert!(matches!(
+            pool.claim(&SPEECH, 1).err().unwrap().downcast_ref(),
+            Some(Unavailable::Capacity)
+        ));
+        pool.forget(&OTHER);
+        pool.acquire(&SPEECH, 1, || panic!("already warm"))?
+            .release();
+        Ok(())
     }
 
     #[test]

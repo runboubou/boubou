@@ -635,6 +635,12 @@ jobs can run alongside live sessions when memory permits. They share
 verified files and keep separate workers. Standalone requests read the
 current memory limit, so raising it needs no restart.
 
+On Linux, every worker sharing the reservation directory counts toward
+host RAM. Each finite cgroup v2 limit covers its own subtree. BouBou
+checks the service before launch and the running worker on reuse or
+context growth. If it cannot verify where a peer runs, it keeps the
+peer's reservation in the calculation.
+
 Before output starts, a busy worker or lock returns `409 busy`. Missing
 offline assets return `503 missing_files`. Insufficient memory returns
 `503 insufficient_capacity`, except that setup reports an over-budget

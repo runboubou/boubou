@@ -265,36 +265,20 @@ mod tests {
         use crate::{
             models::catalog::Model,
             test_support,
-            workers::{Pool, Server, budget::Peak, launch::ready_reader},
+            workers::{Pool, reserved_reader},
         };
         if test_support::responding_to_speech()? || test_support::passed_alone() {
             return Ok(());
         }
         let model = Model::Speech(crate::models::catalog::POCKET);
-        let mut command = Server::command(std::env::current_exe()?);
-        command
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env("BOUBOU_TEST_READER", "1");
-        let record =
-            budget::reserve_all(&mut [(&mut command, Peak::new(&model, 40))], None, &|| {
-                Ok(())
-            })?
-            .pop()
-            .unwrap();
-        let reader = record.try_clone()?;
+        let worker = reserved_reader(&model, 40)?;
+        let reader = worker.reservation().try_clone()?;
         let pool = Pool::new(1);
-        pool.acquire(&model, 1, || {
-            let worker = Server::native(command, record)?;
-            ready_reader(&worker, &|| Ok(()))?;
-            Ok(worker)
-        })?
-        .release();
+        pool.acquire(&model, 1, || Ok(worker))?.release();
         let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
         let grow = |lease: &Lease<'_>, size| {
-            let change = budget::Resize::Live(size);
-            budget::resize(lease.worker().reservation(), &model, change, None, &|| {
-                Ok(())
-            })
+            let change = budget::Resize::Live(lease.worker(), size);
+            budget::resize(&model, change, None, &|| Ok(()))
         };
         let old = grow(&lease, 80)?;
         let start = Job::start(

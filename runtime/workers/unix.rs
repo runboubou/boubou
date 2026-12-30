@@ -1,5 +1,7 @@
 //! Process groups for isolated inference workers.
 use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "linux")]
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 use std::{
     fs::File,
     io,
@@ -87,6 +89,16 @@ fn withhold_leaks(command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
+// Only an own reader observed in a group at launch can earn resident
+// credit there when excluding a peer. A PID stays ours until we reap it.
+#[cfg(target_os = "linux")]
+static LAUNCHED: Mutex<BTreeMap<u32, PathBuf>> = Mutex::new(BTreeMap::new());
+
+#[cfg(target_os = "linux")]
+pub(super) fn launched(pid: u32) -> Option<PathBuf> {
+    LAUNCHED.lock().ok()?.get(&pid).cloned()
+}
+
 pub struct Server {
     stream: UnixStream,
     reservation: File,
@@ -133,6 +145,8 @@ exec "$@" </dev/null
         if command.get_envs().any(|(key, _)| key == FILES) {
             withhold_leaks(&mut command)?;
         }
+        #[cfg(target_os = "linux")]
+        let before = crate::platform::group(std::process::id());
         let child = command
             .process_group(0)
             .stdin(Stdio::piped())
@@ -140,14 +154,27 @@ exec "$@" </dev/null
             .stderr(Stdio::null())
             .spawn()
             .context("Cannot start the inference worker")?;
-        Ok(Self {
+        let server = Self {
             stream: host,
             reservation,
             #[cfg(target_os = "macos")]
             scratch: None,
             child,
             stopped: false,
-        })
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(group) = before
+            && crate::platform::group(server.pid()).as_ref() == Some(&group)
+            && let Ok(mut readers) = LAUNCHED.lock()
+        {
+            readers.insert(server.pid(), group);
+        }
+        Ok(server)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     pub(super) fn stream(&self) -> &UnixStream {
@@ -188,6 +215,10 @@ exec "$@" </dev/null
     /// Signal the whole group once, including descendants of a dead leader.
     pub(super) fn stop(&mut self) -> Result<()> {
         if !self.stopped {
+            #[cfg(target_os = "linux")]
+            if let Ok(mut readers) = LAUNCHED.lock() {
+                readers.remove(&self.pid());
+            }
             let group = self.child.id() as libc::pid_t;
             unsafe { libc::kill(-group, libc::SIGTERM) };
             let deadline = Instant::now() + Duration::from_millis(100);
