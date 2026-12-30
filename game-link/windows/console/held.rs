@@ -514,7 +514,7 @@ impl<H: Hands> Held<H> {
         if let Outcome::Recording(recording) = outcome
             && recording.samples() >= TAP
         {
-            if talk.send_recording(recording, press)? == Delivery::Written {
+            if talk.send_recording(recording)? == Delivery::Written {
                 log::released(self.released);
             } else {
                 trace_unsent("Revoked", self.hands.losses());

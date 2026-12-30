@@ -34,6 +34,26 @@ fn queued_speech_waits_for_capture_and_playback_refuses_an_overlapping_hold() {
 }
 
 #[test]
+fn deferred_speech_without_a_speaker_does_not_block_the_next_press() {
+    let mut c = Client::open(json!({"stt":STT,"tts":TTS,"interrupt_response":false}));
+    c.player.silent = true;
+    c.arm();
+    c.hold(1, 20);
+    c.send(json!({"seq":2,"type":"reply","response":{"conversation":"none","say":"Hello."}}));
+    let (voice, Work::Speak(..)) = c.player.job() else {
+        panic!()
+    };
+    voice.send(ResultPart::Pcm(vec![1; 1024]));
+    c.step();
+    c.write(&[c.report(3, 230, 320)]);
+    c.transcribe("Wait.");
+    let edge = c.sample.unwrap().before + Duration::from_millis(290);
+    c.game.claim_talk_key(Some(edge), edge, None).unwrap();
+    assert!(c.game.accept_press(&mut c.player).unwrap());
+    assert!(voice.cancelled());
+}
+
+#[test]
 fn queued_audio_submitted_during_capture_waits_for_release() {
     for interrupt in [true, false] {
         let mut c = Client::open(json!({"stt":STT,"tts":TTS,"interrupt_response":interrupt}));

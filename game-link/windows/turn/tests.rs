@@ -107,8 +107,8 @@ fn first_audio_is_timed_once_from_the_latest_release() {
             ..FakeSink::default()
         };
         let start = Instant::now();
-        let mut play = |request, ms| {
-            log::audio(request, true);
+        let mut play = |request, alone, ms| {
+            log::audio(request, alone);
             queue.push("a", vec![1000; 4800]);
             queue.finish();
             for offset in [ms, ms + 100] {
@@ -119,10 +119,12 @@ fn first_audio_is_timed_once_from_the_latest_release() {
             assert_eq!(queue.take_due().len(), 1);
         };
         log::released(Some(start));
-        play(1, 100);
+        play(1, true, 0);
+        log::answering(1);
+        play(1, false, 150);
         log::answering(2);
-        play(2, 300);
-        play(3, 700);
+        play(2, true, 300);
+        play(3, true, 700);
     });
     assert_eq!(events, ["first_audio_ms=400"]);
 }

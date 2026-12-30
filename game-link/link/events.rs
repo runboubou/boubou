@@ -15,6 +15,9 @@ impl Binding {
     pub(super) fn flush_audio(&mut self, host: &mut impl Host) -> Result<()> {
         if let Some(chunk) = self.requests.deferred.take() {
             host.play(&chunk.item, chunk.pcm, chunk.rate)?;
+            // Resolve a missing speaker before matching another press this tick.
+            let reports = host.check()?;
+            self.playback(host, reports, false)?;
         }
         Ok(())
     }

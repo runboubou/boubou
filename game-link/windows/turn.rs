@@ -130,12 +130,12 @@ pub(in crate::windows) trait Holds {
         }
     }
 
-    fn send_recording(&mut self, recording: Recording<'_>, current: Press) -> Result<Delivery> {
+    fn send_recording(&mut self, recording: Recording<'_>) -> Result<Delivery> {
         let (press, samples) = recording.into_audio();
         let Some(permit) = self.permit().take_if(|expected| expected.press() == press) else {
             return Ok(Delivery::Discarded);
         };
-        if current != press || permit.revoked() {
+        if permit.revoked() {
             return Ok(Delivery::Discarded);
         }
         // A fast microphone clock can yield slightly more than 30 seconds of PCM.
