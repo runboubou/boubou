@@ -197,7 +197,7 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     let required =
         |name: &str| field(name)?.with_context(|| format!("Missing GGUF {prefix}{name}"));
     ensure!(
-        field("expert_count")?.unwrap_or(0) == 0,
+        field("expert_count")?.unwrap_or(0) <= 1,
         "Mixture-of-experts GGUFs need a different memory estimate"
     );
     ensure!(
@@ -285,38 +285,27 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     } else {
         0
     };
-    let feed_forward = dimensions("feed_forward_length")?;
-    if let Some(ff) = &feed_forward {
+    if let Some(ff) = dimensions("feed_forward_length")? {
         // Two 128-token F32 intermediate buffers can each require 64 MiB.
         ensure!(
-            ff.iter()
-                .all(|&n| n <= 131_072 && (n != 0 || recurrent != 0)),
+            ff.iter().all(|&n| n <= 131_072),
             "Invalid GGUF feed-forward width"
         );
     }
     let heads = dimensions("attention.head_count")?.context("Missing GGUF attention heads")?;
     let kv = dimensions("attention.head_count_kv")?;
     let kv = kv.as_ref().unwrap_or(&heads);
-    // The two maxima may come from different layers. llama.cpp infers
-    // default K and V widths from layer zero before applying overrides.
+    // Blocks may share tensors, or skip attention or FFN entirely. The
+    // native probe checks the graph. Bound the cache by the layer maxima.
     ensure!(
-        heads.iter().zip(kv).enumerate().all(|(i, (&h, &k))| {
-            if h == 0 {
-                return false;
-            }
-            let tensor = |name| weights.contains_key(&format!("blk.{i}.{name}.weight"));
-            let attention = k != 0 && (tensor("attn_q") || tensor("attn_qkv"));
-            let state = recurrent > 0 && (tensor("shortconv.conv") || tensor("ssm_conv1d"));
-            // Hybrids can have standalone feed-forward layers.
-            let dense = k == 0
-                && recurrent > 0
-                && feed_forward.as_ref().is_some_and(|ff| ff[i] > 0)
-                && tensor("ffn_up");
-            (k == 0 || h.is_multiple_of(k)) && (attention || state || dense)
-        }),
+        heads
+            .iter()
+            .zip(kv)
+            .all(|(&h, &k)| k == 0 || (h > 0 && h.is_multiple_of(k))),
         "Invalid GGUF grouped attention"
     );
-    let size = width / heads[0];
+    // llama.cpp infers default K and V widths from layer zero.
+    let size = width.checked_div(heads[0]).unwrap_or(0);
     // Sliding-window layers can use their own head widths. Budget every
     // layer at the larger width, even where llama.cpp stores fewer slots.
     let head_size = |field_name: &str| -> Result<u32> {
@@ -514,13 +503,27 @@ mod tests {
                 );
             })
         };
+        let shared = scan(|m| {
+            m.insert("new-model.block_count".into(), number(3));
+            m.insert("new-model.expert_count".into(), number(1));
+            m.insert(
+                "new-model.attention.head_count".into(),
+                array(UINT32, &[4, 0, 4]),
+            );
+            m.insert(
+                "new-model.feed_forward_length".into(),
+                array(UINT32, &[512, 512, 0]),
+            );
+        })?;
+        assert_eq!((shared.layers, shared.kv_heads), (3, 4));
         let model = read(&[4, 2])?;
         assert_eq!(
             (model.heads, model.kv_heads, model.key, model.value),
             (6, 4, 64, 64)
         );
         assert_eq!(Layout::parse(&model.variant())?, model);
-        for invalid in [&[4][..], &[4, 0], &[3, 2], &[4, 2, 2]] {
+        assert_eq!(read(&[4, 0])?.kv_heads, 4);
+        for invalid in [&[4][..], &[0, 0], &[3, 2], &[4, 2, 2]] {
             assert!(read(invalid).is_err());
         }
         Ok(())

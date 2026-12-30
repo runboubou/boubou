@@ -161,12 +161,15 @@ impl Template {
                     .to_owned(),
             });
         }
-        // Settings-only counts need a turn even for alternating templates.
-        if history.is_empty() {
-            messages.push(Message {
-                role: "user",
-                content: String::new(),
-            });
+        let empty_user = || Message {
+            role: "user",
+            content: String::new(),
+        };
+        // Settings-only counts and folded instructions need a user turn.
+        if history.is_empty()
+            || (system.is_some() && !self.system && messages[0].role == "assistant")
+        {
+            messages.insert(0, empty_user());
         }
         if let Some(mut content) = system {
             if self.system {
@@ -178,7 +181,6 @@ impl Template {
                     },
                 );
             } else {
-                ensure!(messages[0].role == "user", "Expected first user turn");
                 content.push('\n');
                 content.push_str(&messages[0].content);
                 messages[0].content = content;
@@ -202,23 +204,36 @@ impl Template {
             }
         }
         let result = self.render(&messages);
-        // An interruption can leave consecutive user items. Preserve distinct
-        // messages whenever the template accepts them, otherwise join only
-        // adjacent items from the same speaker and try the template once.
-        if let Err(error) = &result
-            && let Some(error) = error.downcast_ref::<Error>()
-            && error.kind() == ErrorKind::InvalidOperation
-        {
+        // An app can open with a spoken line or leave consecutive turns
+        // after cancellation. Retry a rejected history once in alternating
+        // form. The synthetic turns never enter the stored conversation.
+        if let Err(error) = &result {
             let count = messages.len();
-            messages.dedup_by(|next, prev| {
-                if next.role != prev.role {
-                    return false;
-                }
-                prev.content.push_str("\n\n");
-                prev.content.push_str(&next.content);
-                true
-            });
-            if messages.len() < count {
+            // Only join adjacent messages on an explicit template refusal.
+            // A template that silently omitted an earlier turn must fail.
+            if error
+                .downcast_ref::<Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::InvalidOperation)
+            {
+                messages.dedup_by(|next, prev| {
+                    if next.role != prev.role {
+                        return false;
+                    }
+                    prev.content.push_str("\n\n");
+                    prev.content.push_str(&next.content);
+                    true
+                });
+            }
+            let first = usize::from(messages[0].role == "system");
+            let leading = messages[first].role == "assistant";
+            let trailing = messages.last().unwrap().role == "assistant";
+            if leading {
+                messages.insert(first, empty_user());
+            }
+            if trailing {
+                messages.push(empty_user());
+            }
+            if leading || trailing || messages.len() != count {
                 return self.render(&messages);
             }
         }
@@ -600,6 +615,41 @@ mod tests {
         assert_eq!(
             flexible.prepare(&request)?.0,
             "system:Be brief.|user:First.|user:Stopped.|user:Next.|assistant:Reply.|user:Last.|"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_app_can_open_with_a_line_before_the_first_question() -> Result<()> {
+        let mut request = prompt(vec![
+            json!({"role":"system","content":"Be brief."}),
+            json!({"role":"assistant","content":"Welcome."}),
+            json!({"role":"user","content":"Where?"}),
+        ]);
+        let strict = template(concat!(
+            "{% for m in messages %}",
+            "{% if (m.role == 'user') != (loop.index0 % 2 == 0) or messages[-1].role != 'user' %}",
+            "{{ raise_exception('alternate') }}{% endif %}{{ m.role }}:{{ m.content }}|{% endfor %}",
+        ))?;
+        assert_eq!(
+            strict.prepare(&request)?.0,
+            "user:Be brief.\n|assistant:Welcome.|user:Where?|"
+        );
+        request.messages.pop();
+        assert_eq!(
+            strict.prepare(&request)?.0,
+            "user:Be brief.\n|assistant:Welcome.|user:|"
+        );
+        let flexible =
+            template("{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}")?;
+        assert_eq!(
+            flexible.prepare(&request)?.0,
+            "system:Be brief.|assistant:Welcome.|"
+        );
+        request.messages.remove(0);
+        assert_eq!(
+            strict.prepare(&request)?.0,
+            "user:|assistant:Welcome.|user:|"
         );
         Ok(())
     }
