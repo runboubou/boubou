@@ -1,23 +1,65 @@
 //! Resolve a public Hub selection before Runtime downloads and inspects the model.
-use super::{Manifest, Origin, Part, valid_path, valid_repo, valid_revision};
+use super::{Manifest, Origin, Part, Record, valid_path, valid_repo, valid_revision};
+use crate::models::cache::{self, records};
 use anyhow::{Context, Result, ensure};
 use reqwest::{StatusCode, blocking::Client, redirect};
 use source::{Get, Repo, Source};
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 mod export;
 mod source;
 
-/// One exact, revision-pinned answer to an ambiguous request.
+/// A Hub request or a concrete answer offered by the picker.
 #[derive(Debug)]
 pub struct Choice {
     pub source: String,
     /// Values for `--voice`, in order.
     pub voices: Vec<String>,
+}
+
+/// A single Hub request and its local selection at the start of this command.
+pub struct Local {
+    request: Choice,
+    root: PathBuf,
+    key: String,
+    previous: Option<Vec<u8>>,
+}
+
+impl Local {
+    pub fn open(cache: &Path, request: Choice) -> Result<Self> {
+        let root = cache::root(cache);
+        let key = request.key()?;
+        let previous = records::target(&root, &key)?;
+        Ok(Self {
+            request,
+            root,
+            key,
+            previous,
+        })
+    }
+
+    pub fn request(&self) -> &Choice {
+        &self.request
+    }
+
+    pub fn saved(&self) -> Result<Option<Record>> {
+        let Some(bytes) = &self.previous else {
+            return Ok(None);
+        };
+        let record = records::named(&self.root, &self.key, bytes)?;
+        self.request.validate(&record.manifest()?)?;
+        Ok(Some(record))
+    }
+
+    /// Publish only after Runtime has verified and stored the record.
+    pub fn remember(&self, id: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        records::remember(&self.root, &self.key, self.previous.as_deref(), id, check)
+    }
 }
 
 /// The request needs a correction. Network failures and malformed Hub data are other errors.
@@ -72,12 +114,7 @@ pub fn resolve(
     Ok(manifest)
 }
 
-fn resolve_with(
-    source: &str,
-    voices: &[String],
-    choose: &mut Choose<'_>,
-    get: &Get<'_>,
-) -> Result<Manifest> {
+fn speakers(voices: &[String]) -> Result<Vec<(&str, &str)>> {
     let mut labels = HashSet::new();
     let mut speakers = Vec::new();
     for entry in voices {
@@ -86,8 +123,22 @@ fn resolve_with(
             super::valid_label(label) && labels.insert(label),
             Invalid("Use distinct, nonempty voice labels without control characters.".into())
         );
+        ensure!(
+            !id.trim().is_empty() && !id.starts_with("http://"),
+            Invalid("Use --voice with a speaker name or Label=hf.co/owner/repo/file.".into())
+        );
         speakers.push((label, id));
     }
+    Ok(speakers)
+}
+
+fn resolve_with(
+    source: &str,
+    voices: &[String],
+    choose: &mut Choose<'_>,
+    get: &Get<'_>,
+) -> Result<Manifest> {
+    let speakers = speakers(voices)?;
     let mut manifest = if source == "phonon:31m-en" {
         super::phonon()
     } else {
@@ -168,25 +219,34 @@ fn kokoro(
         .collect()
 }
 
+const PHONON_VOICE: &str = "Use --voice LABEL=hf.co/owner/repo/voices/ID.safetensors with Phonon.";
+
+fn voice_source(label: &str, name: &str) -> Result<Source> {
+    ensure!(label != name, Invalid(PHONON_VOICE.into()));
+    let source = Source::parse(name)?;
+    ensure!(
+        source.path.starts_with("voices/")
+            && source.path.ends_with(".safetensors")
+            && source.matches(&source.path),
+        Invalid(PHONON_VOICE.into())
+    );
+    Ok(source)
+}
+
 fn phonon_voices(manifest: &mut Manifest, voices: &[(&str, &str)], get: &Get<'_>) -> Result<()> {
-    const USAGE: &str = "Use --voice LABEL=hf.co/owner/repo/voices/ID.safetensors with Phonon.";
     let mut sources = Vec::new();
     for &(label, name) in voices {
-        ensure!(label != name, Invalid(USAGE.into()));
-        let source = Source::parse(name)?;
+        let source = voice_source(label, name)?;
         ensure!(
-            !source.repo.eq_ignore_ascii_case(&manifest.sources[0].repo)
-                && source.path.starts_with("voices/")
-                && source.path.ends_with(".safetensors")
-                && source.matches(&source.path),
-            Invalid(USAGE.into())
+            !source.repo.eq_ignore_ascii_case(&manifest.sources[0].repo),
+            Invalid("Use a separate repository for Phonon voices.".into())
         );
         sources.push(source);
         manifest.voices.push(label.to_owned());
     }
     let (first, rest) = sources
         .split_first_mut()
-        .ok_or_else(|| Invalid(USAGE.into()))?;
+        .ok_or_else(|| Invalid(PHONON_VOICE.into()))?;
     for other in rest {
         first.same_commit(other)?;
     }

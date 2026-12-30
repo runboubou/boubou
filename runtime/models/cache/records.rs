@@ -4,11 +4,12 @@ use crate::{
     InferenceError,
     models::{
         catalog::Model,
-        pin::{MAX_RECORD, Record, valid_id},
+        pin::{MAX_RECORD, Record, lower_hex, valid_id},
     },
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{ErrorKind, Read, Write},
@@ -18,6 +19,8 @@ use std::{
 };
 
 const MAX_TOTAL: u64 = 16 << 20;
+const ID_LEN: usize = 47;
+const REF_LEN: usize = ID_LEN + 32; // bd1. ID and a checksum binding it to the name.
 
 /// IDs are case sensitive, but some file systems are not. Name the file by the digest in hex.
 fn location(root: &Path, id: &str) -> Result<PathBuf> {
@@ -61,10 +64,7 @@ pub(crate) fn ids(root: &Path) -> Result<Vec<String>> {
     for entry in dir {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(hex) = name
-            .to_str()
-            .filter(|s| crate::models::pin::lower_hex(s, 64))
-        else {
+        let Some(hex) = name.to_str().filter(|s| lower_hex(s, 64)) else {
             continue;
         };
         if entry.file_type()?.is_file() {
@@ -83,8 +83,91 @@ pub(crate) fn forget(root: &Path, id: &str, check: &dyn Fn() -> Result<()>) -> R
     let path = location(root, id)?;
     ensure!(path.try_exists()?, "This cache has no record for {id}");
     let _lock = download::preparation(root, "records", check)?;
-    check()?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root.join("records"))? {
+        check()?;
+        let entry = entry?;
+        if let Some(key) = entry.file_name().to_str().and_then(name_key)
+            && entry.file_type()?.is_file()
+            && target(root, key)?.as_deref() == Some(&pointer(key, id))
+        {
+            names.push(entry.path());
+        }
+    }
+    // Release names first, so an interruption never leaves one without its record.
+    for name in names {
+        fs::remove_file(name).context("Cannot release a saved name")?;
+    }
     fs::remove_file(path).context("Cannot remove this model record")
+}
+
+pub(super) fn name_key(file: &str) -> Option<&str> {
+    file.strip_suffix(".ref").filter(|key| lower_hex(key, 64))
+}
+
+/// `key` is the SHA-256 of a normalized name, in lowercase hex.
+fn reference(root: &Path, key: &str) -> Result<PathBuf> {
+    let relative = Path::new("records").join(format!("{key}.ref"));
+    integrity::safe_destination(root, &relative)?;
+    Ok(root.join(relative))
+}
+
+fn pointer(key: &str, id: &str) -> Vec<u8> {
+    let check = Sha256::new().chain_update(key).chain_update(id).finalize();
+    [id.as_bytes(), &check].concat()
+}
+
+/// Only an absent name is a cache miss. Keep the original bytes for a conditional write.
+pub(crate) fn target(root: &Path, key: &str) -> Result<Option<Vec<u8>>> {
+    let path = reference(root, key)?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    download::open(&path)?
+        .take(REF_LEN as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+pub(crate) fn named(root: &Path, key: &str, bytes: &[u8]) -> Result<Record> {
+    let id = bytes
+        .get(..ID_LEN)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .filter(|id| valid_id(id) && pointer(key, id) == bytes)
+        .context(InferenceError::MissingFiles)
+        .context("Damaged Hub name")?;
+    load(root, id)
+}
+
+/// Compare under the record lock so a late first use or a slow pull cannot undo an update.
+pub(crate) fn remember(
+    root: &Path,
+    key: &str,
+    previous: Option<&[u8]>,
+    id: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let next = pointer(key, id);
+    if previous == Some(&next) && target(root, key)?.as_ref() == Some(&next) {
+        return Ok(());
+    }
+    let wait = Duration::from_secs(300);
+    let _writer = download::preparation(root, "records", &waiting(wait, check))?;
+    check()?;
+    let current = target(root, key)?;
+    if current.as_ref() == Some(&next) {
+        return Ok(());
+    }
+    ensure!(
+        current.as_deref() == previous,
+        "Another command changed this Hub name. Try again."
+    );
+    load(root, id)?;
+    if current.is_none() {
+        check_total(root, REF_LEN as u64, check)?;
+    }
+    write(&reference(root, key)?, &next, wait, check)
 }
 
 /// A preparation holds off cleanup from the first verification until publication.
@@ -156,26 +239,7 @@ impl<'a> Pending<'a> {
                 continue;
             }
             let path = location(self.root, &record.id)?;
-            let dir = self.root.join("records");
-            fs::create_dir_all(&dir)?;
-            let partial = dir.join("new.part");
-            match fs::remove_file(&partial) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-            let bytes = serde_json::to_vec(&record)?;
-            download::check_space(&dir, bytes.len() as u64)?;
-            let mut options = fs::File::options();
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options.write(true).create_new(true).open(&partial)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            check()?;
-            publish(&partial, &path, &waiting(self.wait, check))?;
-            #[cfg(unix)]
-            fs::File::open(&dir)?.sync_all()?;
+            write(&path, &serde_json::to_vec(&record)?, self.wait, check)?;
         }
         Ok(())
     }
@@ -192,6 +256,10 @@ fn check_room(root: &Path, records: &[Record], check: &dyn Fn() -> Result<()>) -
     if needed == 0 {
         return Ok(());
     }
+    check_total(root, needed, check)
+}
+
+fn check_total(root: &Path, mut needed: u64, check: &dyn Fn() -> Result<()>) -> Result<()> {
     match fs::read_dir(root.join("records")) {
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         entries => {
@@ -214,6 +282,30 @@ fn check_room(root: &Path, records: &[Record], check: &dyn Fn() -> Result<()>) -
             desktop: super::desktop_root().is_ok_and(|dir| dir == root)
         }
     );
+    Ok(())
+}
+
+/// Publish one entry whole. The caller holds the writer lock.
+fn write(path: &Path, bytes: &[u8], wait: Duration, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let dir = path.parent().context("Missing record directory")?;
+    fs::create_dir_all(dir)?;
+    let partial = dir.join("new.part");
+    match fs::remove_file(&partial) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    download::check_space(dir, bytes.len() as u64)?;
+    let mut options = fs::File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.write(true).create_new(true).open(&partial)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    check()?;
+    publish(&partial, path, &waiting(wait, check))?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -297,6 +389,81 @@ mod tests {
         assert_eq!(load(&root, &two.id)?, two);
         assert_eq!(active.manifest()?, one.manifest()?);
         fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn late_writers_cannot_undo_an_update_or_forget() -> Result<()> {
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
+        let cache = root("names");
+        let root = cache.join("qwen");
+        let [name, other] = ["a", "c"].map(|c| c.repeat(64));
+        let (one, two) = (record(1), record(2));
+        let check = || Ok(());
+        let read = || target(&root, &name);
+        let first = read()?;
+        assert!(first.is_none() && !root.exists());
+        assert!(remember(&root, &name, None, &one.id, &check).is_err());
+
+        save(&root, &one, &check)?;
+        save(&root, &two, &check)?;
+        remember(&root, &name, None, &one.id, &check)?;
+        remember(&root, &other, None, &one.id, &check)?;
+        let old = read()?.unwrap();
+        let update = |id: &str, check: &dyn Fn() -> Result<()>| {
+            remember(&root, &name, Some(&old), id, check)
+        };
+        let cancelled = || Err(crate::Cancelled.into());
+        assert!(update(&two.id, &cancelled).is_err());
+        assert_eq!(named(&root, &name, &read()?.unwrap())?, one);
+        update(&two.id, &check)?;
+        assert!(update(&one.id, &check).is_err());
+        assert!(remember(&root, &name, first.as_deref(), &one.id, &check).is_err());
+        assert_eq!(named(&root, &name, &read()?.unwrap())?, two);
+        assert_eq!(ids(&root)?.len(), 2);
+
+        forget(&root, &one.id, &check)?;
+        assert!(target(&root, &other)?.is_none());
+        assert_eq!(named(&root, &name, &read()?.unwrap())?, two);
+        forget(&root, &two.id, &check)?;
+        assert!(update(&two.id, &check).is_err());
+        assert!(read()?.is_none());
+
+        let user = root.join("records/notes.ref");
+        fs::write(&user, "keep")?;
+        fs::write(reference(&root, &name)?, b"damaged")?;
+        crate::models::cache::remove_models(&cache)?;
+        assert_eq!(stored(&root), [user]);
+        fs::remove_dir_all(cache)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_or_misdirected_name_can_be_repaired_in_a_full_store() -> Result<()> {
+        let root = root("damaged-name");
+        let first = record(1);
+        let name = "a".repeat(64);
+        let check = || Ok(());
+        save(&root, &first, &check)?;
+        fs::File::create(root.join("records/filler"))?.set_len(MAX_TOTAL)?;
+        let path = reference(&root, &name)?;
+        for damaged in [
+            vec![],
+            vec![0; REF_LEN + 2],
+            pointer("another", &first.id),
+            pointer(&name, &record(2).id),
+        ] {
+            fs::write(&path, damaged)?;
+            let old = target(&root, &name)?.unwrap();
+            assert!(named(&root, &name, &old).is_err());
+            remember(&root, &name, Some(&old), &first.id, &check)?;
+            assert_eq!(named(&root, &name, &target(&root, &name)?.unwrap())?, first);
+        }
+        let error = remember(&root, &"c".repeat(64), None, &first.id, &check).unwrap_err();
+        assert!(error.is::<download::NoSpace>());
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -487,6 +654,16 @@ mod tests {
 
         fs::remove_file(&path)?;
         fs::write(&path, &original)?;
+        let name = "a".repeat(64);
+        fs::write(&outside, &first.id)?;
+        let link = root.join(format!("records/{name}.ref"));
+        symlink(&outside, &link)?;
+        assert!(target(&root, &name).is_err());
+        assert!(remember(&root, &name, None, &first.id, &|| Ok(())).is_err());
+        forget(&root, &first.id, &|| Ok(()))?;
+        assert!(link.symlink_metadata()?.is_symlink());
+        assert_eq!(fs::read(&outside)?, first.id.as_bytes());
+        save(&root, &first, &|| Ok(()))?;
         fs::rename(root.join("records"), root.join("moved"))?;
         symlink("moved", root.join("records"))?;
         assert!(load(&root, &first.id).is_err());

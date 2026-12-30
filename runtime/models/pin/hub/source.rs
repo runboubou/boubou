@@ -1,7 +1,8 @@
-use super::{Invalid, Origin, Part, valid_path, valid_repo, valid_revision};
+use super::{Choice, Invalid, Manifest, Origin, Part, valid_path, valid_repo, valid_revision};
 use crate::digest::{hex, sha256};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 
@@ -103,6 +104,26 @@ impl Source {
         })
     }
 
+    fn normalized(&self) -> Value {
+        json!([
+            self.repo.to_ascii_lowercase(),
+            self.revision,
+            self.path,
+            self.quant
+        ])
+    }
+
+    // Keep the publisher's spelling (other casing may redirect) and require a file,
+    // even if a directory later takes its name.
+    fn file(&self, origin: &Origin, path: &str) -> String {
+        format!(
+            "https://huggingface.co/{}/blob/{}/{}",
+            origin.repo,
+            self.revision.as_deref().unwrap_or("main"),
+            path.replace(' ', "%20")
+        )
+    }
+
     pub fn matches(&self, path: &str) -> bool {
         self.path.is_empty()
             || (self.scope != Scope::Directory && self.path == path)
@@ -164,6 +185,79 @@ impl Source {
             gguf: listing.gguf,
             tags: listing.tags,
         })
+    }
+}
+
+impl Choice {
+    /// Identify equivalent requests. File and directory links to one path share a key,
+    /// so `validate` the saved selection before using it.
+    pub(super) fn key(&self) -> Result<String> {
+        let phonon = self.source == "phonon:31m-en";
+        let model = if phonon {
+            json!(self.source)
+        } else {
+            Source::parse(&self.source)?.normalized()
+        };
+        let voices = super::speakers(&self.voices)?
+            .into_iter()
+            .map(|(label, id)| {
+                let voice = if phonon || id.contains('/') {
+                    super::voice_source(label, id)?.normalized()
+                } else {
+                    json!(id)
+                };
+                Ok((label, voice))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bytes = serde_json::to_vec(&(model, voices))?;
+        Ok(hex(&sha2::Sha256::digest(bytes)))
+    }
+
+    /// A blob and a tree can spell the same path. A speaker source is always an exact file.
+    pub(super) fn validate(&self, saved: &Manifest) -> Result<()> {
+        if self.source != "phonon:31m-en" {
+            let source = Source::parse(&self.source)?;
+            let origin = saved.sources.first().context("Missing Hub origin")?;
+            ensure!(
+                origin.repo.eq_ignore_ascii_case(&source.repo)
+                    && source
+                        .revision
+                        .as_ref()
+                        .is_none_or(|r| *r == origin.revision)
+                    && saved
+                        .files
+                        .iter()
+                        .any(|f| f.source == 0 && source.matches(&f.path)),
+                Invalid(format!(
+                    "{} does not match the saved selection. Choose an exact file or commit.",
+                    self.source
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    /// Request the saved file and speaker again, moving only revisions left open here.
+    pub fn for_update(&self, saved: &Manifest) -> Result<Self> {
+        self.validate(saved)?;
+        let source = if self.source == "phonon:31m-en" {
+            self.source.clone()
+        } else {
+            Source::parse(&self.source)?.file(&saved.sources[0], &saved.files[0].path)
+        };
+        let mut voices = if self.voices.is_empty() {
+            saved.voices.clone()
+        } else {
+            self.voices.clone()
+        };
+        if let Some(origin) = saved.sources.get(1) {
+            for voice in &mut voices {
+                let (label, id) = voice.split_once('=').context("Missing speaker source")?;
+                let speaker = Source::parse(id)?;
+                *voice = format!("{label}={}", speaker.file(origin, &speaker.path));
+            }
+        }
+        Ok(Self { source, voices })
     }
 }
 
