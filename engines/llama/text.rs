@@ -1,5 +1,7 @@
 //! Plain text chat driven by the embedded template and vocabulary.
-use crate::protocol::{Decoded as Finish, MAX_PROMPT, Prompt};
+#[path = "text/output.rs"]
+mod output;
+use crate::protocol::{MAX_PROMPT, Prompt};
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Context, Result, ensure};
 use llama_cpp_2::{
@@ -11,14 +13,20 @@ use llama_cpp_2::{
     vocab::LlamaVocab,
 };
 use minijinja::{Environment, Error, ErrorKind, context, syntax::SyntaxConfig, value::Serde};
+pub(super) use output::Output;
 use serde::Serialize;
 
 pub(super) struct Template {
-    env: Environment<'static>,
+    format: Format,
     controls: AhoCorasick,
+    channels: Vec<Channel>,
+    system: bool,
+}
+
+struct Format {
+    env: Environment<'static>,
     bos: Option<String>,
     eos: Option<String>,
-    system: bool,
 }
 
 #[derive(Serialize)]
@@ -28,7 +36,7 @@ struct Message<'a> {
 }
 
 fn controls<'a>(
-    source: &str,
+    rendered: &str,
     tokens: impl Iterator<Item = (LlamaTokenAttrs, bool, &'a [u8])>,
 ) -> Result<AhoCorasick> {
     let mut has_end = false;
@@ -43,7 +51,11 @@ fn controls<'a>(
             let marker = str::from_utf8(bytes)?;
             if marker.chars().nth(1).is_some()
                 && !marker.trim().is_empty()
-                && source.contains(marker)
+                && (rendered.contains(marker)
+                    || matches!(marker, "<tool_response>" | "</tool_response>")
+                    || CHANNELS
+                        .iter()
+                        .any(|&(open, close)| marker == open || marker == close))
             {
                 markers.push(marker);
             }
@@ -62,7 +74,7 @@ impl Template {
         mut env: Environment<'static>,
         source: String,
         vocab: &LlamaVocab<'_>,
-        maximum: u32,
+        initial_context: u32,
     ) -> Result<Self> {
         ensure!(
             (!vocab.should_add_bos() || vocab.bos().0 >= 0)
@@ -81,40 +93,43 @@ impl Template {
         let eos = piece(vocab.eos())?;
         env.add_global("bos_token", bos.clone());
         env.add_global("eos_token", eos.clone());
-        let controls = controls(
-            &source,
+        let format = Format {
+            env,
+            bos: vocab.should_add_bos().then_some(bos),
+            eos: vocab.should_add_eos().then_some(eos),
+        };
+        let (template, rendered) = Self::compile(
+            format,
+            source,
             vocab.tokens().filter_map(|id| {
                 Some((vocab.attr(id), vocab.is_eog(id), vocab.text(id)?.to_bytes()))
             }),
         )?;
-        let mut template = Self {
-            env,
-            controls,
-            bos: vocab.should_add_bos().then_some(bos),
-            eos: vocab.should_add_eos().then_some(eos),
-            system: true,
-        };
-        let rendered = template.compile(source)?;
         let count = vocab.tokenize(rendered.as_bytes(), true, true).len();
         ensure!(
-            (1..maximum.min(8192) as usize).contains(&count),
+            (1..initial_context as usize).contains(&count),
             "Unusable chat template"
         );
         Ok(template)
     }
 
-    fn compile(&mut self, source: String) -> Result<String> {
+    fn compile<'a>(
+        mut format: Format,
+        source: String,
+        tokens: impl Iterator<Item = (LlamaTokenAttrs, bool, &'a [u8])>,
+    ) -> Result<(Self, String)> {
         // MiniJinja 3 charges both instructions and intermediate values.
         // Also cap the completed string before it reaches the tokenizer.
-        self.env.set_fuel(Some(524_288));
-        self.env.set_recursion_limit(64);
-        self.env.set_syntax(
+        format.env.set_fuel(Some(524_288));
+        format.env.set_recursion_limit(64);
+        format.env.set_syntax(
             SyntaxConfig::builder()
                 .trim_blocks(true)
                 .lstrip_blocks(true)
                 .build()?,
         );
-        self.env
+        format
+            .env
             .add_function("raise_exception", |_: &str| -> Result<(), Error> {
                 Err(Error::new(
                     ErrorKind::InvalidOperation,
@@ -122,19 +137,47 @@ impl Template {
                 ))
             });
         #[cfg(unix)]
-        self.env.add_function("strftime_now", now);
-        self.env.add_template_owned("chat", source)?;
-        let user = Message {
+        format.env.add_function("strftime_now", now);
+        format.env.add_template_owned("chat", source)?;
+        let user = || Message {
             role: "user",
             content: "bb_user_7".into(),
         };
-        let (rendered, _) = self.render(std::slice::from_ref(&user))?;
+        let (rendered, _) = format.render(&[user()])?;
         let system = Message {
             role: "system",
             content: "bb_system_5".into(),
         };
-        self.system = self.render(&[system, user]).is_ok();
-        Ok(rendered)
+        let assistant = Message {
+            role: "assistant",
+            content: "bb_assistant_3".into(),
+        };
+        // Discover role markers in the active format. A template may build
+        // them dynamically or mention unrelated XML in an unused tools branch.
+        let instructions = format.render(&[system, user()]).ok();
+        let history = format.render(&[user(), assistant, user()]).ok();
+        let mut sample = rendered.clone();
+        for (text, _) in instructions.iter().chain(&history) {
+            sample.push_str(text);
+        }
+        let controls = controls(&sample, tokens)?;
+        // An end-of-turn token can close many channels. It cannot declare one.
+        let channels = CHANNELS
+            .iter()
+            .copied()
+            .filter(|(open, _)| {
+                sample.contains(open) || controls.find(open).is_some_and(|m| m.len() == open.len())
+            })
+            .collect();
+        Ok((
+            Self {
+                format,
+                controls,
+                channels,
+                system: instructions.is_some(),
+            },
+            rendered,
+        ))
     }
 
     pub(super) fn prepare(&self, prompt: &Prompt) -> Result<(String, Output)> {
@@ -241,13 +284,22 @@ impl Template {
     }
 
     fn render(&self, messages: &[Message<'_>]) -> Result<(String, Output)> {
+        let (text, start) = self.format.render(messages)?;
+        let output = Output::new(&text[start..], &self.controls, &self.channels);
+        Ok((text, output))
+    }
+}
+
+impl Format {
+    fn render(&self, messages: &[Message<'_>]) -> Result<(String, usize)> {
         // Absent tools and an empty list select different paths in some templates.
-        let args = context!(messages => Serde(messages), enable_thinking => false);
+        let args = context!(enable_thinking => false);
         #[cfg(unix)]
         let args = context!(date_string => now("%d %b %Y")?, datetime => now("%b %d %Y")?, ..args);
         let template = self.env.get_template("chat")?;
-        let render = |add_generation_prompt: bool| -> Result<String> {
-            let mut text = template.render(context!(add_generation_prompt, ..args.clone()))?;
+        let render = |messages: &[Message<'_>], add_generation_prompt: bool| -> Result<String> {
+            let args = context!(messages => Serde(messages), ..args.clone());
+            let mut text = template.render(context!(add_generation_prompt, ..args))?;
             if let Some(bos) = &self.bos
                 && text.starts_with(bos)
             {
@@ -264,46 +316,81 @@ impl Template {
             );
             Ok(text)
         };
-        let text = render(true)?;
-        // Some templates silently drop unsupported roles or earlier turns.
-        let mut rest = text.as_str();
-        for msg in messages {
-            let mut content = msg.content.trim();
-            // A template can consume its own system switches. The surrounding
-            // instructions and every non-system turn must still be present.
-            let mut plain;
-            if msg.role == "system" && !rest.contains(content) {
-                plain = content.to_owned();
-                for switch in ["/no_think", "/think", "/system_override"] {
-                    if template.source().contains(switch) {
-                        plain = plain.replace(switch, "");
-                    }
-                }
-                content = plain.trim();
-            }
-            let (_, tail) = rest
-                .split_once(content)
-                .context("Incomplete chat history")?;
-            // A template may put the instructions inside the last user turn.
-            if msg.role != "system" {
-                rest = tail;
-            }
-        }
-        let mut output = Output::new(rest, &self.controls);
-        // Short or empty content may also match earlier template boilerplate.
-        // Isolate the generated prefix in that case, if the template exposes it.
-        if output.hidden.is_some()
-            && messages
+        let text = render(messages, true)?;
+        let mut rest = after_history(template.source(), &text, messages)?;
+        if messages.len() > 1
+            || messages
                 .last()
                 .is_some_and(|m| rest.contains(m.content.trim()))
-            && let Ok(history) = render(false)
+        {
+            // Short turns can match boilerplate. Render the same roles once more
+            // with distinct contents to prove that the template uses every turn.
+            let marked: Vec<_> = messages
+                .iter()
+                .enumerate()
+                .map(|(i, msg)| Message {
+                    role: msg.role,
+                    content: format!("bb_turn_{i}_7"),
+                })
+                .collect();
+            let shape = render(&marked, true)?;
+            let tail = after_history(template.source(), &shape, &marked)?;
+            // The text after the marked history is exact unless the template
+            // chose a different ending for the real contents.
+            if let (Some(head), Some(last)) = (text.strip_suffix(tail), messages.last())
+                && head.trim_end().ends_with(last.content.trim())
+            {
+                rest = &text[head.len()..];
+            }
+        }
+        // Fixed text after the last turn may only mention a thought.
+        // Isolate the generated prefix if the template exposes it.
+        if CHANNELS.iter().any(|(open, _)| rest.contains(open))
+            && let Ok(history) = render(messages, false)
             && let Some(prefix) = text.strip_prefix(&history)
             && !prefix.trim().is_empty()
         {
-            output = Output::new(prefix, &self.controls);
+            rest = prefix;
         }
-        Ok((text, output))
+        let start = text.len() - rest.len();
+        Ok((text, start))
     }
+}
+
+// Some templates silently drop unsupported roles or earlier turns.
+fn after_history<'a>(source: &str, text: &'a str, messages: &[Message<'_>]) -> Result<&'a str> {
+    let mut rest = text;
+    for msg in messages {
+        let mut content = msg.content.trim();
+        // A template can consume its own system switches. The surrounding
+        // instructions and every non-system turn must still be present.
+        let plain: String;
+        if msg.role == "system" && !rest.contains(content) {
+            // A slash inside a path or a URL is not a standalone switch.
+            plain = content
+                .split_inclusive(char::is_whitespace)
+                .map(|word| {
+                    let flag = word.trim_end();
+                    if matches!(flag, "/no_think" | "/think" | "/system_override")
+                        && source.contains(flag)
+                    {
+                        &word[flag.len()..]
+                    } else {
+                        word
+                    }
+                })
+                .collect();
+            content = plain.trim();
+        }
+        let (_, tail) = rest
+            .split_once(content)
+            .context("Incomplete chat history")?;
+        // A template may put the instructions inside the last user turn.
+        if msg.role != "system" {
+            rest = tail;
+        }
+    }
+    Ok(rest)
 }
 
 // Match the model's local date format. Only allow plain strftime
@@ -346,198 +433,54 @@ fn now(format: &str) -> Result<String, Error> {
     String::from_utf8(bytes[..size].to_vec()).map_err(|_| invalid())
 }
 
-const REASONING: &[(&str, &str)] = &[
+type Channel = (&'static str, &'static str);
+
+const TOOL_CALL: &str = "<tool_call>";
+const CHANNELS: &[Channel] = &[
     ("<think>", "</think>"),
     ("<analysis>", "</analysis>"),
     ("[THINK]", "[/THINK]"),
     ("<mm:think>", "</mm:think>"),
     ("<|channel>thought", "<channel|>"),
     ("<|channel|>analysis<|message|>", "<|end|>"),
+    (TOOL_CALL, "</tool_call>"),
 ];
-
-pub(super) struct Output {
-    controls: AhoCorasick,
-    pending: Vec<u8>,
-    control: bool,
-    hidden: Option<&'static str>,
-    reasoned: bool,
-    visible: bool,
-    newline: bool,
-    assistant: Option<String>,
-}
-
-impl Output {
-    fn new(prefix: &str, controls: &AhoCorasick) -> Self {
-        // A template may prefill a thought despite enable_thinking=false.
-        let hidden = REASONING.iter().find_map(|&(open, close)| {
-            let (_, rest) = prefix.rsplit_once(open)?;
-            (!rest.contains(close)).then_some(close)
-        });
-        // Only recognize an assistant header that the template just used
-        // as one control. A fragment of a multi-token header is ambiguous.
-        let prefix = prefix.trim_end();
-        let assistant = controls.find_iter(prefix).last().and_then(|m| {
-            let marker = &prefix[m.start()..];
-            (m.end() == prefix.len()
-                && marker.trim_matches(|c: char| !c.is_alphanumeric()) == "assistant")
-                .then(|| marker.to_owned())
-        });
-        Self {
-            controls: controls.clone(),
-            pending: Vec::new(),
-            control: false,
-            hidden,
-            reasoned: hidden.is_some(),
-            visible: false,
-            newline: false,
-            assistant,
-        }
-    }
-
-    pub(super) fn token(
-        &mut self,
-        vocab: &LlamaVocab<'_>,
-        id: LlamaToken,
-        emit: &mut impl FnMut(&str) -> Result<()>,
-    ) -> Result<Option<Finish>> {
-        let start = self.pending.len();
-        vocab.token_to_piece_into(id, &mut self.pending, true, None);
-        if start == 0 && self.restarts_turn(&self.pending) && vocab.attr(id).contains(Control) {
-            self.pending.clear();
-            return Ok(Some(Finish::Stop));
-        }
-        Ok((!self.push(start, emit)?).then_some(Finish::Invalid))
-    }
-
-    // Some models start a second assistant turn instead of emitting EOG.
-    // Keep only the completed line, never a partial or hidden answer.
-    fn restarts_turn(&self, token: &[u8]) -> bool {
-        self.newline
-            && self.visible
-            && self.hidden.is_none()
-            && !self.control
-            && self
-                .assistant
-                .as_ref()
-                .is_some_and(|m| m.as_bytes() == token)
-    }
-
-    // Keep only partial markers and UTF-8 between tokens, even inside long thoughts.
-    fn push(&mut self, start: usize, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
-        let marker = |s: &[u8]| {
-            REASONING.iter().any(|(open, close)| {
-                open.as_bytes().starts_with(s) || close.as_bytes().starts_with(s)
-            })
-        };
-        // A control can complete a multi-token marker or follow buffered
-        // punctuation. Only the bytes before the control may be prose.
-        let control_start = if self.control { 0 } else { start };
-        let piece = &self.pending[start..];
-        if self
-            .controls
-            .find(piece)
-            .is_some_and(|m| m.len() == piece.len())
-        {
-            if !marker(&self.pending) && !marker(piece) {
-                return Ok(false);
-            }
-            self.control = true;
-        }
-        let mut text = match str::from_utf8(&self.pending) {
-            Ok(text) => text,
-            Err(e) if e.error_len().is_none() => str::from_utf8(&self.pending[..e.valid_up_to()])?,
-            Err(_) => return Ok(false),
-        };
-        let len = text.len();
-        while !text.is_empty() {
-            if let Some(&(open, close)) = REASONING.iter().find(|(open, _)| text.starts_with(open))
-            {
-                if self.hidden.is_some() {
-                    return Ok(false);
-                }
-                self.control = false;
-                self.hidden = Some(close);
-                self.reasoned = true;
-                text = &text[open.len()..];
-                continue;
-            }
-            if let Some(&(_, close)) = REASONING.iter().find(|(_, close)| text.starts_with(close)) {
-                if self.hidden != Some(close) {
-                    return Ok(false);
-                }
-                self.control = false;
-                self.hidden = None;
-                text = &text[close.len()..];
-                continue;
-            }
-            if text.starts_with("<tool_call>") {
-                return Ok(false);
-            }
-            if marker(text.as_bytes()) || "<tool_call>".starts_with(text) {
-                break;
-            }
-            let end = text
-                .char_indices()
-                .skip(1)
-                .find(|(_, c)| matches!(c, '<' | '['))
-                .map_or(text.len(), |(i, _)| i);
-            if self.control && len - text.len() + end > control_start {
-                return Ok(false);
-            }
-            if self.hidden.is_none() {
-                self.visible |= !text[..end].trim().is_empty();
-                self.newline = text[..end].ends_with('\n');
-                emit(&text[..end])?;
-            }
-            text = &text[end..];
-        }
-        self.pending.drain(..len - text.len());
-        Ok(true)
-    }
-
-    pub(super) fn finish(
-        mut self,
-        reason: Finish,
-        mut emit: impl FnMut(&str) -> Result<()>,
-    ) -> Result<Finish> {
-        if self.control || self.hidden.is_some() {
-            return Ok(Finish::Invalid);
-        }
-        if matches!(reason, Finish::Stop) && !self.pending.is_empty() {
-            let Ok(tail) = str::from_utf8(&self.pending) else {
-                return Ok(Finish::Invalid);
-            };
-            self.visible |= !tail.trim().is_empty();
-            emit(tail)?;
-        }
-        if self.reasoned && !self.visible {
-            return Ok(Finish::Invalid);
-        }
-        Ok(reason)
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn template(source: &str) -> Result<Template> {
+    pub(super) fn with_tokens(
+        source: &str,
+        tokens: &[(llama_cpp_2::token_type::LlamaTokenAttr, &str)],
+    ) -> Result<Template> {
         let mut env = Environment::new();
         env.add_global("bos_token", "<s>");
         env.add_global("eos_token", "</s>");
-        let mut chat = Template {
+        let format = Format {
             env,
-            controls: AhoCorasick::new(["<s>", "</s>", "[INST]", "<|turn|>", "<start_of_turn>"])?,
             bos: Some("<s>".into()),
             eos: Some("</s>".into()),
-            system: true,
         };
-        chat.compile(source.to_owned())?;
-        Ok(chat)
+        Ok(Template::compile(
+            format,
+            source.to_owned(),
+            tokens
+                .iter()
+                .map(|&(attr, s)| (LlamaTokenAttrs(attr.into()), s == "</s>", s.as_bytes())),
+        )?
+        .0)
     }
 
-    fn prompt(messages: Vec<Value>) -> Prompt {
+    pub(super) fn template(source: &str) -> Result<Template> {
+        with_tokens(
+            source,
+            &["<s>", "</s>", "[INST]", "<|turn|>", "<start_of_turn>"].map(|s| (Control, s)),
+        )
+    }
+
+    pub(super) fn prompt(messages: Vec<Value>) -> Prompt {
         Prompt {
             messages,
             tools: vec![],
@@ -587,8 +530,8 @@ mod tests {
         assert_eq!(chat.prepare(&request)?.0, format!("user:A\n\nB\n  {body}"));
         request.messages.truncate(2);
         assert_eq!(chat.prepare(&request)?.0, "user:A\n\nB</s>answer");
-        chat.bos = None;
-        chat.eos = None;
+        chat.format.bos = None;
+        chat.format.eos = None;
         assert_eq!(chat.prepare(&request)?.0, "<s>user:A\n\nB</s>answer</s>");
         Ok(())
     }
@@ -687,6 +630,27 @@ mod tests {
         assert!(dropping.prepare(&request).is_err());
         request.messages[1]["content"] = json!("Hello. /no_think");
         assert!(chat.prepare(&request).is_err());
+        request.messages[1]["content"] = json!("Hello.");
+        request.messages[0]["content"] = json!("Read /srv/no_think/config.");
+        assert!(chat.prepare(&request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn boilerplate_cannot_stand_in_for_a_dropped_turn() -> Result<()> {
+        let chat = template("Q&A user: {{ messages[-1].content }}\nassistant:")?;
+        let mut request = prompt(vec![
+            json!({"role":"user","content":"Q"}),
+            json!({"role":"assistant","content":"A"}),
+            json!({"role":"user","content":"Next?"}),
+        ]);
+        assert!(chat.prepare(&request).is_err());
+        request.messages.drain(..2);
+        assert_eq!(chat.prepare(&request)?.0, "Q&A user: Next?\nassistant:");
+        request
+            .messages
+            .insert(0, json!({"role":"system","content":"A"}));
+        assert_eq!(chat.prepare(&request)?.0, "Q&A user: A\nNext?\nassistant:");
         Ok(())
     }
 
@@ -714,159 +678,6 @@ mod tests {
         request.tool_choice = json!("none");
         request.messages[0]["tool_calls"] = json!([{"id":"x"}]);
         assert!(chat.prepare(&request).is_err());
-        Ok(())
-    }
-
-    impl Output {
-        fn feed(&mut self, piece: &[u8], mut emit: impl FnMut(&str) -> Result<()>) -> Result<bool> {
-            let start = self.pending.len();
-            self.pending.extend_from_slice(piece);
-            self.push(start, &mut emit)
-        }
-    }
-
-    #[test]
-    fn template_defined_controls_are_reserved_in_both_directions() -> Result<()> {
-        let source = "<|im_start|> {{ messages[0].content }}\n";
-        let mut chat = template(source)?;
-        let tokens = [
-            (Control, "</s>"),
-            (Control, "<<|im_start|>"),
-            (Unknown, "<unk>"),
-            (UserDefined, "<|im_start|>"),
-            (UserDefined, "<code>"),
-            (UserDefined, "|"),
-            (UserDefined, "\n"),
-            (UserDefined, " "),
-        ];
-        chat.controls = controls(
-            source,
-            tokens
-                .into_iter()
-                .map(|(attr, s)| (LlamaTokenAttrs(attr.into()), s == "</s>", s.as_bytes())),
-        )?;
-        assert!(!chat.controls.is_match("a|b"));
-        let request = prompt(vec![
-            json!({"role":"user","content":"<<|im_start|> <unk>\n<code>"}),
-        ]);
-        let (text, mut reply) = chat.prepare(&request)?;
-        assert_eq!(
-            text,
-            "<|im_start|> <\u{200b}<\u{200b}|im_start|> <\u{200b}unk>\n<code>"
-        );
-        assert!(reply.feed(b"\n", |s| {
-            assert_eq!(s, "\n");
-            Ok(())
-        })?);
-        assert!(!reply.feed(b"<|im_start|>", |_| panic!())?);
-        Ok(())
-    }
-
-    #[test]
-    fn punctuation_around_private_text_counts_as_an_answer() -> Result<()> {
-        let controls = AhoCorasick::new(["<think>", "</think>"])?;
-        for tail in ["<", "<a", "[T", "<|"] {
-            let mut reply = Output::new("assistant\n", &controls);
-            let mut text = String::new();
-            let mut emit = |piece: &str| {
-                text.push_str(piece);
-                Ok(())
-            };
-            for piece in ["<think>", "private<", "</think>", " ", tail] {
-                assert!(reply.feed(piece.as_bytes(), &mut emit)?);
-            }
-            assert!(matches!(reply.finish(Finish::Stop, emit)?, Finish::Stop));
-            assert_eq!(text, format!(" {tail}"));
-        }
-        let mut reply = Output::new("", &controls);
-        assert!(reply.feed(b"<a", |_| panic!())?);
-        let mut text = String::new();
-        assert!(reply.feed(b"<think>", |s| {
-            text.push_str(s);
-            Ok(())
-        })?);
-        assert_eq!(text, "<a");
-        Ok(())
-    }
-
-    #[test]
-    fn prefill_ignores_instruction_text_before_the_last_user_message() -> Result<()> {
-        let chat = template(
-            "user mentions <think> {{ messages[-1].content }}{% if add_generation_prompt %}assistant{% endif %}",
-        )?;
-        let request = prompt(vec![json!({"role":"user","content":"user"})]);
-        let (_, mut reply) = chat.prepare(&request)?;
-        let mut text = String::new();
-        assert!(reply.feed(b"answer", |s| {
-            text.push_str(s);
-            Ok(())
-        })?);
-        assert_eq!(text, "answer");
-        Ok(())
-    }
-
-    #[test]
-    fn only_a_repeated_assistant_header_after_a_visible_line_ends_the_turn() -> Result<()> {
-        let controls = AhoCorasick::new(["<|assistant|>", "<|user|>", "<|im_start|>"])?;
-        let marker = b"<|assistant|>";
-        let mut out = Output::new("<|end|>\n<|assistant|>\n", &controls);
-        assert!(!out.restarts_turn(marker));
-        assert!(out.feed(b"Amber", |_| Ok(()))?);
-        assert!(!out.restarts_turn(marker));
-        assert!(out.feed(b"\n", |_| Ok(()))?);
-        assert!(out.restarts_turn(marker));
-        assert!(!out.restarts_turn(b"<|user|>"));
-        assert!(out.feed(b"<think>", |_| panic!())?);
-        assert!(!out.restarts_turn(marker));
-        let mut multi = Output::new("<|im_start|>assistant\n", &controls);
-        assert!(multi.feed(b"Amber\n", |_| Ok(()))?);
-        assert!(!multi.restarts_turn(b"<|im_start|>"));
-        Ok(())
-    }
-
-    #[test]
-    fn private_channels_never_stream_even_at_token_boundaries() -> Result<()> {
-        let mut emitted = String::new();
-        let controls = AhoCorasick::new(["<|channel>", "<|start|>", "<unk>"])?;
-        let mut reply = Output::new("assistant\n", &controls);
-        for byte in "三 < 5. <think>private</think>hello [THINK]private[/THINK]there. f <| x <|> y<|channel>thought\nprivate<channel|>".bytes() {
-            assert!(reply.feed(&[byte], |s| {
-                emitted.push_str(s);
-                Ok(())
-            })?);
-        }
-        assert_eq!(emitted, "三 < 5. hello there. f <| x <|> y");
-        assert!(matches!(
-            reply.finish(Finish::Stop, |_| panic!())?,
-            Finish::Stop
-        ));
-        for (tail, reason) in [
-            ("private", Finish::Length),
-            ("private</think>", Finish::Stop),
-        ] {
-            let mut reply = Output::new("assistant\n<think>\n", &controls);
-            assert!(reply.feed(tail.as_bytes(), |_| panic!())?);
-            assert!(matches!(
-                reply.finish(reason, |_| panic!())?,
-                Finish::Invalid
-            ));
-        }
-        let mut reply = Output::new("<|channel|>analysis<|message|>prefill", &controls);
-        assert!(reply.feed(b"private<|end|>OK", |s| {
-            assert_eq!(s, "OK");
-            Ok(())
-        })?);
-        assert!(matches!(
-            reply.finish(Finish::Stop, |_| panic!())?,
-            Finish::Stop
-        ));
-        let mut reply = Output::new("", &controls);
-        assert!(reply.feed(b"<|channel>", |_| panic!())?);
-        assert!(!reply.feed(b"unexpected", |_| panic!())?);
-        for guard in ["<tool_call>", "</think>", "<|start|>", "<unk>"] {
-            let mut reply = Output::new("", &controls);
-            assert!(!reply.feed(guard.as_bytes(), |_| panic!())?);
-        }
         Ok(())
     }
 }

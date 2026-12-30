@@ -89,7 +89,9 @@ pub(super) fn preparation(
 
 fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<File> {
     fs::create_dir_all(path.parent().context("Missing cache parent")?)?;
-    let file = writable(path)?;
+    // An existing shared installation lock only needs read access. Keep
+    // excluding removal while a cached file is inspected and published.
+    let file = managed_file(path, exclusive || !path.try_exists()?)?;
     loop {
         let result = if exclusive {
             FileExt::try_lock_exclusive(&file)
@@ -109,7 +111,7 @@ fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<
 
 // Validate the open handle before truncation, even after waiting for a
 // competing writer or a network response.
-fn writable(path: &Path) -> Result<File> {
+fn managed_file(path: &Path, write: bool) -> Result<File> {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
@@ -125,10 +127,10 @@ fn writable(path: &Path) -> Result<File> {
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options
-        .create(true)
+        .create(write)
         .truncate(false)
         .read(true)
-        .write(true)
+        .write(write)
         .open(path)?;
     #[cfg(windows)]
     crate::platform::files::validate(&file)?;
@@ -136,17 +138,14 @@ fn writable(path: &Path) -> Result<File> {
     {
         use std::os::unix::fs::MetadataExt;
         let meta = file.metadata()?;
-        ensure!(
-            meta.is_file() && meta.nlink() == 1,
-            "Invalid writable cache entry"
-        );
+        ensure!(meta.is_file() && meta.nlink() == 1, "Invalid cache entry");
     }
     Ok(file)
 }
 
 fn resume(path: &Path, offset: u64) -> Result<File> {
     use std::io::SeekFrom;
-    let mut file = writable(path)?;
+    let mut file = managed_file(path, true)?;
     if offset == 0 {
         file.set_len(0)?;
     } else {
@@ -214,7 +213,7 @@ pub(super) fn fetch_observed(
     spec: &Download<'_>,
     dir: &Path,
     network: Option<u64>,
-    cached: Option<File>,
+    cached: Option<&mut dyn Read>,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<File> {
     let destination = dir.join(spec.file);
@@ -826,7 +825,9 @@ mod tests {
                     &spec,
                     target,
                     None,
-                    verified(&source.join("weights"), &spec, &|| Ok(()))?,
+                    verified(&source.join("weights"), &spec, &|| Ok(()))?
+                        .as_mut()
+                        .map(|file| file as &mut dyn Read),
                     &|_| Ok(()),
                 )
             };

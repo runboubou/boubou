@@ -56,7 +56,7 @@ impl Runtime {
     pub(crate) fn open_with(
         &self,
         selection: Selection,
-        verified: &Verified<'_>,
+        verified: &Verified,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Session> {
         ensure!(selection.models().next().is_some(), "Select a model");

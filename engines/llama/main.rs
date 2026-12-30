@@ -58,7 +58,7 @@ fn main() -> std::process::ExitCode {
         } else {
             Reader::Catalog(billions)
         };
-        let model = model::Model::load(&path, maximum, cuda, reader);
+        let model = model::Model::load(&path, maximum, initial, cuda, reader);
         if matches!(reader, Reader::Probe { .. }) {
             let status = if model.is_ok() {
                 protocol::PROBE_READY

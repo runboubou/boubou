@@ -189,6 +189,17 @@ impl Serve {
     }
 }
 
+pub fn chat_capability(model: &Model) -> Option<&'static str> {
+    let Model::Generation(binding) = model else {
+        return None;
+    };
+    Some(if binding.supports_tools() {
+        "text and function calls"
+    } else {
+        "text only"
+    })
+}
+
 pub fn pull(mut selection: Selection, cache: &Path, offline: bool) -> Result<()> {
     let runtime = Runtime::new(cache, offline);
     let check = run::interruptible()?;
@@ -273,12 +284,7 @@ pub fn doctor(mut selection: Selection, cache: &Path) -> Result<()> {
             model.backend()
         )?;
     }
-    if let Ok(Model::Generation(binding)) = &model {
-        let chat = if binding.text_only() {
-            "text only"
-        } else {
-            "text and function calls"
-        };
+    if let Some(chat) = model.as_ref().ok().and_then(chat_capability) {
         writeln!(report, "Chat: {chat}")?;
     }
     write(report.into_bytes())?;

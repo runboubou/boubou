@@ -1,42 +1,27 @@
 use super::*;
 use boubou_runtime::realtime::{Command, Output, Response, Session, Status};
 
-pub(super) struct First {
-    interactive: bool,
-    reply: Response,
-}
-
-pub(super) fn first(
-    selection: &Selection,
+pub(super) fn chat(
+    selection: Selection,
     input: Option<OsString>,
+    out: &mut Emit<'_>,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Option<First>> {
+    open: impl FnOnce(Selection) -> Result<(Selection, Session)>,
+) -> Result<()> {
     let interactive = input.is_none() && io::stdin().is_terminal();
-    let reply = if interactive {
+    let mut reply = if interactive {
         selection.check_capacity()?;
-        let Some(reply) = prompt(selection, check)? else {
-            return Ok(None);
+        let Some(reply) = prompt(&selection, check)? else {
+            return Ok(());
         };
         reply
     } else {
         let text = text(input, generation::MAX_PROMPT, check)?;
         let reply = turn(&text, false)?;
-        ensure!(reply.fits_user_turn(selection)?, Usage::new(TOO_LONG));
+        ensure!(reply.fits_user_turn(&selection)?, Usage::new(TOO_LONG));
         reply
     };
-    Ok(Some(First { interactive, reply }))
-}
-
-pub(super) fn chat(
-    selection: &Selection,
-    session: Session,
-    First {
-        interactive,
-        mut reply,
-    }: First,
-    out: &mut Emit<'_>,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
+    let (selection, session) = open(selection)?;
     loop {
         let notice = answer(&session, reply, interactive, out, check).inspect_err(|error| {
             if error.is::<boubou_runtime::Cancelled>() {
@@ -49,7 +34,7 @@ pub(super) fn chat(
         if !interactive {
             return Ok(());
         }
-        let Some(next) = prompt(selection, check)? else {
+        let Some(next) = prompt(&selection, check)? else {
             return Ok(());
         };
         reply = next;
@@ -150,7 +135,7 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn pinned_chat_keeps_the_export_and_budget_through_the_first_turn() -> Result<()> {
+    fn pinned_chat_opens_the_selected_export_with_its_default_budget() -> Result<()> {
         use boubou_runtime::models::pin::{Manifest, Origin, Part};
         let record = Manifest {
             reader: "qwen35".into(),
@@ -173,14 +158,17 @@ mod tests {
             panic!("Expected generation")
         };
         let budget = llm.defaults;
-        let selection = Selection::from(llm);
-        let input = first(&selection, Some("hello".into()), &|| Ok(()))?.unwrap();
-        assert_eq!(selection.fields()["llm"], record.id);
-        assert_eq!(selection.context_tokens(), budget.total);
-        let (session, _worker) = controlled(selection.clone());
-        let result = chat(&selection, session, input, &mut |_| panic!(), &|| {
-            Err(boubou_runtime::Cancelled.into())
-        });
+        let result = chat(
+            Selection::from(llm),
+            Some("hello".into()),
+            &mut |_| panic!(),
+            &|| Ok(()),
+            |selected| {
+                assert_eq!(selected.fields()["llm"], record.id);
+                assert_eq!(selected.context_tokens(), budget.total);
+                Err(boubou_runtime::Cancelled.into())
+            },
+        );
         assert!(result.unwrap_err().is::<boubou_runtime::Cancelled>());
         Ok(())
     }

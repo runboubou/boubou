@@ -12,6 +12,10 @@ use std::{
 mod decoder;
 pub use decoder::Layout;
 
+// The engine and the host must agree on the maximum prefill batch when
+// sizing attention, feed-forward and output buffers.
+pub const BATCH_TOKENS: u32 = 128;
+
 // llama_ftype (general.file_type) names, indexed by file ID. Empty slots
 // are retired. This describes a recipe, not the type of every tensor.
 #[rustfmt::skip]

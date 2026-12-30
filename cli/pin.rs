@@ -5,7 +5,7 @@ use boubou_runtime::{
     InferenceError, Runtime,
     models::pin::{
         self, Manifest, Part, Record,
-        hub::{Choice, Local},
+        hub::{Candidate, Choice, Local},
     },
 };
 use std::{
@@ -124,7 +124,13 @@ pub fn hub_name(cache: &Path, source: &str, voice: Option<&str>) -> Result<Optio
     Local::open(cache, choice).map(Some).map_err(usage)
 }
 
-fn usage(error: anyhow::Error) -> anyhow::Error {
+pub fn usage(error: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        error.downcast_ref(),
+        Some(boubou_runtime::models::catalog::Unsupported::Backend)
+    ) {
+        return Usage::new("Unsupported backend for this model.").into();
+    }
     match error.downcast::<pin::hub::Invalid>() {
         Ok(invalid) => Usage::dynamic(invalid.to_string()).into(),
         Err(error) => error,
@@ -209,25 +215,13 @@ fn prepare(
     backend: Option<&str>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Record> {
-    let mut manifest = resolve_hub(command, request, true, check)?;
-    let selected = summary(&manifest);
-    if manifest.reader == "gguf" {
-        ensure!(
-            backend.is_none_or(|value| value == "llama.cpp"),
-            "Unsupported backend for this model"
-        );
-        runtime.prepare_gguf(&mut manifest, check, |_| {
-            stderr(selected)?;
-            Ok(pin::GgufAction::<()>::Pin)
-        })?;
-        return manifest.record();
+    let selected = resolve_hub(command, request, backend, true, check)?;
+    stderr(summary(selected.manifest()))?;
+    let prepared = runtime.prepare_hub(&selected, check)?;
+    if let Some(chat) = crate::models::chat_capability(prepared.model()) {
+        stderr(format!("Chat: {chat}\n"))?;
     }
-    let record = manifest.record()?;
-    let model = record.model(backend, None)?;
-    stderr(selected)?;
-    model.check_capacity()?;
-    runtime.prepare_bundle(&model, check)?;
-    Ok(record)
+    Ok(prepared.record())
 }
 
 fn stored_record(runtime: &Runtime, cache: &Path, id: &str) -> Result<Record> {
@@ -270,9 +264,10 @@ pub fn local_record(
 pub fn resolve_hub(
     command: &str,
     choice: &Choice,
+    backend: Option<&str>,
     allow_prompt: bool,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Manifest> {
+) -> Result<Candidate> {
     let Choice { source, voices } = choice;
     let interactive = allow_prompt
         && io::stdin().is_terminal()
@@ -288,7 +283,7 @@ pub fn resolve_hub(
             check,
         )
     };
-    pin::hub::resolve(source, voices, &mut choose, check).map_err(usage)
+    pin::hub::resolve(source, voices, backend, &mut choose, check).map_err(usage)
 }
 
 fn choose_from(

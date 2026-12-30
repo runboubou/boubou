@@ -4,7 +4,10 @@ mod qwen35;
 #[path = "text.rs"]
 mod text;
 
-use crate::protocol::{Decoded as Finish, Prompt};
+use crate::{
+    gguf::BATCH_TOKENS,
+    protocol::{Decoded as Finish, Prompt},
+};
 use anyhow::{Context, Result, ensure};
 use llama_cpp_2::{
     context::{LlamaContext, params::LlamaContextParams},
@@ -50,7 +53,13 @@ pub(super) struct Generator<'a> {
 }
 
 impl Model {
-    pub(super) fn load(path: &Path, maximum: u32, cuda: bool, reader: Reader) -> Result<Self> {
+    pub(super) fn load(
+        path: &Path,
+        maximum: u32,
+        initial: u32,
+        cuda: bool,
+        reader: Reader,
+    ) -> Result<Self> {
         let probe = matches!(reader, Reader::Probe { .. });
         let mut backend = LlamaBackend::init()?;
         backend.void_logs();
@@ -86,7 +95,7 @@ impl Model {
         );
 
         ensure!(
-            weights.n_ctx_train() == maximum,
+            weights.n_ctx_train() == maximum && (1..=maximum).contains(&initial),
             "Incompatible model context"
         );
         let mut env = Environment::new();
@@ -98,7 +107,7 @@ impl Model {
                     check_decoder(&mut weights, hybrid, layers)?;
                 }
                 Template::Text(crate::alloc::bounded(|| {
-                    text::Template::new(env, source, &weights.vocab(), maximum)
+                    text::Template::new(env, source, &weights.vocab(), initial)
                 })?)
             }
             Reader::Catalog(_) | Reader::Qwen => {
@@ -224,7 +233,7 @@ impl<'a> Generator<'a> {
             let options = LlamaContextParams::default()
                 .with_n_ctx(NonZeroU32::new(limit))
                 // Bound non-interruptible prefill independently of the context size.
-                .with_n_batch(128);
+                .with_n_batch(BATCH_TOKENS);
             let options = match self.model.cpu_threads {
                 Some(n) => options.with_n_threads(n).with_n_threads_batch(n),
                 None => options,

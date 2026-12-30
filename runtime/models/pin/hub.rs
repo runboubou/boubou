@@ -1,6 +1,9 @@
 //! Resolve a public Hub selection before Runtime downloads and inspects the model.
 use super::{Manifest, Origin, Part, Record, valid_path, valid_repo, valid_revision};
-use crate::models::cache::{self, records};
+use crate::models::{
+    cache::{self, records},
+    catalog::{self, Model},
+};
 use anyhow::{Context, Result, ensure};
 use reqwest::{StatusCode, blocking::Client, redirect};
 use source::{Get, Repo, Source};
@@ -83,19 +86,84 @@ pub(super) fn gguf_quant(path: &str) -> Option<u32> {
 
 type Choose<'a> = dyn FnMut(&[Choice]) -> Result<usize> + 'a;
 
+/// Input and resource limits for a Hub selection. Some readers need the
+/// verified weights before they have an identity or can open a session.
+pub struct Candidate {
+    manifest: Manifest,
+    preview: Model,
+    // Only small Git-backed GGUF weights lack a SHA-256 in the listing.
+    git: Option<String>,
+}
+
+impl Candidate {
+    pub(crate) fn new(
+        manifest: Manifest,
+        git: Option<String>,
+        backend: Option<&str>,
+    ) -> Result<Self> {
+        let preview = if manifest.reader == "gguf" {
+            if git.is_none() {
+                manifest.validate("generation", super::GGUF)?;
+            }
+            let binding = catalog::gguf(backend, manifest.files[0].size, None)?;
+            super::require_isolation(binding.cuda)?;
+            Model::Generation(binding)
+        } else {
+            manifest.binding(backend)?
+        };
+        Ok(Self {
+            manifest,
+            preview,
+            git,
+        })
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Use the prepared record for identity and inference.
+    pub fn preview(&self) -> &Model {
+        &self.preview
+    }
+
+    pub(crate) fn weights(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Manifest, Option<Vec<u8>>)> {
+        let mut manifest = self.manifest.clone();
+        let bytes = if let Some(id) = &self.git {
+            let bytes = manifest.files[0].read_git(&manifest.sources[0], id, &client(check)?)?;
+            check()?;
+            manifest.validate("generation", super::GGUF)?;
+            Some(bytes)
+        } else {
+            None
+        };
+        Ok((manifest, bytes))
+    }
+}
+
 /// Offer choices on ambiguity. The caller owns their display, quoting and all terminal I/O.
 pub fn resolve(
     source: &str,
     voices: &[String],
+    backend: Option<&str>,
     choose: &mut Choose<'_>,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Manifest> {
+) -> Result<Candidate> {
+    let (manifest, git) = select(source, voices, choose, &client(check)?)?;
+    check()?;
+    Candidate::new(manifest, git, backend)
+}
+
+fn client(check: &dyn Fn() -> Result<()>) -> Result<impl Fn(&str, u64) -> Result<Vec<u8>> + '_> {
     check()?;
     let client = Client::builder()
         .redirect(redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
-    let manifest = resolve_with(source, voices, choose, &|path, limit| {
+    Ok(move |path: &str, limit: u64| {
         check()?;
         let request = client.get(format!("https://huggingface.co/{path}"));
         crate::models::cache::abandonable(
@@ -116,9 +184,7 @@ pub fn resolve(
             },
             check,
         )
-    })?;
-    check()?;
-    Ok(manifest)
+    })
 }
 
 fn speakers(voices: &[String]) -> Result<Vec<(&str, &str)>> {
@@ -139,13 +205,14 @@ fn speakers(voices: &[String]) -> Result<Vec<(&str, &str)>> {
     Ok(speakers)
 }
 
-fn resolve_with(
+fn select(
     source: &str,
     voices: &[String],
     choose: &mut Choose<'_>,
     get: &Get<'_>,
-) -> Result<Manifest> {
+) -> Result<(Manifest, Option<String>)> {
     let speakers = speakers(voices)?;
+    let mut git = None;
     let mut manifest = if source == "phonon:31m-en" {
         super::phonon()
     } else {
@@ -160,11 +227,18 @@ fn resolve_with(
                 export.files.push(("voice", path));
             }
         }
-        let files = export
-            .files
-            .iter()
-            .map(|(role, path)| repo.part(0, role, path, get))
-            .collect::<Result<_>>()?;
+        let files = if export.reader == "gguf" {
+            let (role, path) = &export.files[0];
+            let (part, id) = repo.metadata(0, role, path)?;
+            git = id.map(str::to_owned);
+            vec![part]
+        } else {
+            export
+                .files
+                .iter()
+                .map(|(role, path)| repo.part(0, role, path, get))
+                .collect::<Result<_>>()?
+        };
         Manifest {
             reader: export.reader.into(),
             variant: export.variant.into(),
@@ -184,7 +258,7 @@ fn resolve_with(
             .all(|f| files.insert((f.source, &f.path))),
         Invalid("Select each voice only once.".into())
     );
-    Ok(manifest)
+    Ok((manifest, git))
 }
 
 fn kokoro(
@@ -258,20 +332,19 @@ fn phonon_voices(manifest: &mut Manifest, voices: &[(&str, &str)], get: &Get<'_>
         first.same_commit(other)?;
     }
     let repo = first.open(get)?;
-    let index = repo.git("voices.jsonl", get)?;
+    let (mut index, git) = repo.metadata(1, "index", "voices.jsonl")?;
+    let bytes = index.read_git(
+        &repo.origin,
+        git.context("Expected a Git voice index.")?,
+        get,
+    )?;
     let speakers = sources
         .iter()
         .map(|s| repo.part(1, "voice", &s.path, get))
         .collect::<Result<Vec<_>>>()?;
-    check_phonon_index(&index, &speakers)?;
+    check_phonon_index(&bytes, &speakers)?;
     manifest.sources.push(repo.origin);
-    manifest.files.push(Part {
-        source: 1,
-        role: "index".into(),
-        path: "voices.jsonl".into(),
-        size: index.len() as u64,
-        sha256: crate::digest::sha256(&index[..])?,
-    });
+    manifest.files.push(index);
     manifest.files.extend(speakers);
     Ok(())
 }

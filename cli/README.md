@@ -33,7 +33,7 @@ boubou run hf.co/unsloth/gemma-3-1b-it-GGUF:Q5_K_M "What makes rainbows?"
 boubou run https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny-q8_0.bin sample.wav
 ```
 
-For text chat, try a single-file GGUF with a built-in chat template. The family can be absent from `boubou list`. BouBou checks the selected file with the installed llama.cpp worker. No model settings are required. After pinning, use `boubou doctor @writer.json` to see whether the model also supports function calls.
+For text chat, try a single-file GGUF with a built-in chat template. The family can be absent from `boubou list`. BouBou checks the selected file with the installed llama.cpp worker. No model settings are required. After an online `pull`, check the reported chat capabilities. An update can change them. Use `boubou doctor @writer.json` to check an exact version locally.
 
 Use a public repo, file or folder on Hugging Face. Paste its HTTPS page or type `hf.co/owner/repo[@commit][/path]`. For a fixed revision, use the full 40-character commit.
 

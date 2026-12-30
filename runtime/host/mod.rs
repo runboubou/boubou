@@ -8,6 +8,7 @@ use crate::{
     workers::{Executor, Mode},
 };
 use anyhow::Result;
+pub use prepare::Prepared;
 use std::{
     path::Path,
     sync::{Arc, Mutex, Weak},
@@ -92,7 +93,7 @@ impl Runtime {
     pub(crate) fn session_workers(
         &self,
         choices: &Selection,
-        verified: &Verified<'_>,
+        verified: &Verified,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Arc<Executor>> {
         let workers = Arc::new(self.executor.session(choices, verified, check)?);

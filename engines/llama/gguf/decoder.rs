@@ -282,9 +282,10 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
         0
     };
     if let Some(ff) = dimensions("feed_forward_length")? {
-        // Two 128-token F32 intermediate buffers can each require 64 MiB.
+        // Allow at most 64 MiB for each F32 feed-forward intermediate.
+        const MAX_FF: u32 = (64 << 20) / (4 * super::BATCH_TOKENS);
         ensure!(
-            ff.iter().all(|&n| n <= 131_072),
+            ff.iter().all(|&n| n <= MAX_FF),
             "Invalid GGUF feed-forward width"
         );
     }
@@ -343,24 +344,23 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     // general.file_type identifies the export recipe. Row widths and
     // per-tensor overrides can replace every nominal block in a mixed export.
     let floats = |kind| matches!(kind, F32 | 1 | 30);
-    let has_matrix = |kind| {
+    // Embeddings and output weights often use a different precision.
+    // They cannot by themselves show the precision of the decoder blocks.
+    let has_block = |kind| {
         weights
-            .values()
-            .any(|t| t.shape.len() >= 2 && t.kind == kind)
+            .iter()
+            .any(|(name, t)| name.starts_with("blk.") && t.shape.len() >= 2 && t.kind == kind)
     };
     let storage = match layout.quant {
         0 => weights.values().all(|t| t.kind == F32),
         1 | 32 => {
-            has_matrix(if layout.quant == 1 { 1 } else { 30 })
+            has_block(if layout.quant == 1 { 1 } else { 30 })
                 && weights.values().all(|t| floats(t.kind))
         }
-        7 => has_matrix(Q8_0) && weights.values().all(|t| floats(t.kind) || t.kind == Q8_0),
-        18 => {
-            (has_matrix(Q6_K) || has_matrix(Q8_0))
-                && weights
-                    .values()
-                    .all(|t| floats(t.kind) || matches!(t.kind, Q6_K | Q8_0))
-        }
+        // Even mostly-Q8_0 exports can use a different storage type for
+        // individual matrices. Q6_K may fall back to Q8_0 for narrow rows.
+        7 => has_block(Q8_0),
+        18 => has_block(Q6_K) || has_block(Q8_0),
         _ => weights
             .values()
             .any(|t| t.shape.len() >= 2 && !floats(t.kind)),
@@ -604,6 +604,28 @@ mod tests {
         })?;
         assert_eq!((model.quant, model.stage, model.tied), (10, 36864, 544));
         assert_eq!(Layout::parse(&model.variant())?, model);
+        Ok(())
+    }
+
+    #[test]
+    fn a_quantized_embedding_can_override_the_file_recipe() -> Result<()> {
+        for (recipe, kind, embedding) in [(7, Q8_0, Q6_K), (18, Q6_K, Q4_K)] {
+            let layout = scan_with(
+                |m| {
+                    m.insert("general.file_type".into(), number(recipe));
+                },
+                |weights| {
+                    for (name, tensor) in weights {
+                        tensor.kind = if name == "token_embd.weight" {
+                            embedding
+                        } else {
+                            kind
+                        };
+                    }
+                },
+            )?;
+            assert_eq!(layout.quant, recipe);
+        }
         Ok(())
     }
 

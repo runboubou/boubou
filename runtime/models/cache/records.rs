@@ -189,10 +189,7 @@ impl<'a> Pending<'a> {
         let mut records: Vec<Record> = Vec::new();
         for pin in models.iter().filter_map(Model::pin) {
             if !records.iter().any(|r| r.id == pin.id) {
-                records.push(Record {
-                    id: pin.id.clone(),
-                    pin: pin.encoded.clone(),
-                });
+                records.push(pin.record());
             }
         }
         Self::new(root, records, wait, check)

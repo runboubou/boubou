@@ -174,7 +174,7 @@ impl Peak {
             #[cfg(target_os = "linux")]
             // A new GGUF has no pin until its bytes have been checked.
             largest_reader: if model.pin().is_some()
-                || matches!(model, Model::Generation(llm) if llm.text_only()) {
+                || model.preview_only() {
                 bytes
             } else {
                 0

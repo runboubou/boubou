@@ -347,6 +347,7 @@ mod tests {
         let model = Model::load(
             Path::new(&path),
             262_144,
+            8192,
             std::env::var_os("BOUBOU_TEST_CUDA").is_some(),
             super::super::Reader::Catalog(4),
         )?;

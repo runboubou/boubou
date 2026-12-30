@@ -4,7 +4,7 @@ pub mod hub;
 pub(super) mod inspect;
 mod resolve;
 pub use inspect::Incompatible;
-pub(super) use inspect::gguf::Layout;
+pub(super) use inspect::gguf::{BATCH_TOKENS, Layout};
 
 use super::catalog::{self, Asset, Model, Pin, Speaker, Unsupported};
 use anyhow::{Context, Result, bail, ensure};
@@ -164,6 +164,15 @@ fn identity(pin: &str) -> String {
     format!("bd1.{}", B64.encode(Sha256::digest(pin.as_bytes())))
 }
 
+impl Pin {
+    pub(crate) fn record(&self) -> Record {
+        Record {
+            id: self.id.clone(),
+            pin: self.encoded.clone(),
+        }
+    }
+}
+
 impl Record {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() <= MAX_RECORD, "Model record exceeds 64 KiB");
@@ -183,6 +192,10 @@ impl Record {
     }
 
     pub fn manifest(&self) -> Result<Manifest> {
+        Ok(self.checked()?.0)
+    }
+
+    fn checked(&self) -> Result<(Manifest, Profile)> {
         ensure!(self.pin.len() <= MAX_PIN, "Model record exceeds 64 KiB");
         ensure!(
             identity(&self.pin) == self.id,
@@ -198,16 +211,13 @@ impl Record {
             serde_json::to_vec(&manifest)? == bytes,
             "Noncanonical model pin"
         );
-        manifest.profile()?;
-        Ok(manifest)
+        let profile = manifest.profile()?;
+        Ok((manifest, profile))
     }
 
     pub fn model(&self, backend: Option<&str>, voice: Option<&str>) -> Result<Model> {
-        let model = self.manifest()?.bind(self, backend).map_err(|e| match e {
-            Unsupported::Hardware(reason) => anyhow::anyhow!(reason),
-            Unsupported::Backend => anyhow::anyhow!("Unsupported backend for this model"),
-            _ => anyhow::anyhow!("Unsupported model"),
-        })?;
+        let (manifest, profile) = self.checked()?;
+        let model = manifest.bind(self, profile, backend)?;
         match (model, voice) {
             (model, None) => Ok(model),
             (Model::Speech(s), Some(label)) => s
@@ -234,6 +244,10 @@ const GGUF: &[(&str, u64)] = &[("weights", 64 << 30)];
 impl Manifest {
     pub fn record(&self) -> Result<Record> {
         self.profile()?;
+        self.encode()
+    }
+
+    fn encode(&self) -> Result<Record> {
         let pin = format!("bb1.{}", B64.encode(serde_json::to_vec(self)?));
         ensure!(pin.len() <= MAX_PIN, "Model record exceeds 64 KiB");
         Ok(Record {
@@ -300,11 +314,11 @@ impl Manifest {
         let layout = if self.reader == "gguf" {
             let file = &self.files[0];
             let layout = Layout::parse(&self.variant).context(Incompatible)?;
-            ensure!(
-                layout.stage <= file.size
-                    && hub::gguf_quant(&file.path).is_none_or(|kind| kind == layout.quant),
-                Incompatible
-            );
+            ensure!(layout.stage <= file.size, Incompatible);
+            if hub::gguf_quant(&file.path).is_some_and(|kind| kind != layout.quant) {
+                return Err(Incompatible)
+                    .context("The GGUF quantization does not match the selected file");
+            }
             Some(layout)
         } else {
             None
@@ -416,7 +430,7 @@ impl Manifest {
         Ok(())
     }
 
-    fn asset(&self, part: &Part) -> Asset<String> {
+    pub(crate) fn asset(&self, part: &Part) -> Asset<String> {
         let origin = &self.sources[part.source];
         Asset {
             path: format!(
@@ -428,8 +442,18 @@ impl Manifest {
         }
     }
 
-    fn bind(&self, record: &Record, backend: Option<&str>) -> Result<Model, Unsupported> {
-        let profile = self.profile().map_err(|_| Unsupported::Model)?;
+    fn binding(&self, backend: Option<&str>) -> Result<Model> {
+        let profile = self.profile()?;
+        self.bind(&self.encode()?, profile, backend)
+            .map_err(Into::into)
+    }
+
+    fn bind(
+        &self,
+        record: &Record,
+        profile: Profile,
+        backend: Option<&str>,
+    ) -> Result<Model, Unsupported> {
         let model = if let Some(layout) = &profile.layout {
             Model::Generation(catalog::gguf(backend, self.files[0].size, Some(layout))?)
         } else {
@@ -456,77 +480,20 @@ impl Manifest {
             speakers,
         }))
     }
-}
 
-/// Choose what to do after checking a Hub selection. Open carries the
-/// caller's pending input back to it without sending it to the probe.
-pub enum GgufAction<T> {
-    Cancel,
-    Pin,
-    Open(T),
-}
-
-impl crate::Runtime {
-    /// Check local input before transferring any weights. Only an immediate
-    /// open returns a session and reuses the verified handle from this call.
-    pub fn prepare_gguf<T>(
-        &self,
-        manifest: &mut Manifest,
-        check: &dyn Fn() -> Result<()>,
-        confirm: impl FnOnce(&catalog::Selection) -> Result<GgufAction<T>>,
-    ) -> Result<Option<(catalog::Selection, crate::realtime::Session, T)>> {
-        use crate::workers::{Executor, Mode};
-        ensure!(
-            self.executor.mode == Mode::Online && manifest.reader == "gguf",
-            "Expected an online GGUF selection"
-        );
-        manifest.validate("generation", GGUF)?;
-        let part = manifest.files[0].clone();
-        let preflight = catalog::gguf(None, part.size, None).map_err(|reason| match reason {
-            Unsupported::Hardware(message) => anyhow::anyhow!(message),
-            _ => anyhow::anyhow!("Unsupported backend for this model"),
-        })?;
-        require_isolation(preflight.cuda)?;
-        let selection = catalog::Selection::from(preflight.clone());
-        let action = confirm(&selection)?;
-        if matches!(action, GgufAction::Cancel) {
-            return Ok(None);
+    /// Check the exact file once before selecting its reader.
+    pub(crate) fn identify(mut self, file: &mut std::fs::File, backend: &str) -> Result<Model> {
+        let path = &self.files[0].path;
+        let (layout, qualified) =
+            inspect::gguf::identify(file, quant(path).ok()).context(Incompatible)?;
+        // Keep old IDs and typed calls only for qualified Qwen exports.
+        if let Some(size) = qualified {
+            self.reader = "qwen35".into();
+            self.variant = size.into();
+        } else {
+            self.variant = layout.variant();
         }
-        selection.check_capacity()?;
-        Executor::check_runner(&Model::Generation(preflight), check)?;
-        let asset = manifest.asset(&part);
-        let (model, verified) = self.executor.files.author(
-            asset.borrowed(),
-            |file| {
-                let (layout, qualified) =
-                    inspect::gguf::identify(file, quant(&part.path).ok()).context(Incompatible)?;
-                ensure!(
-                    hub::gguf_quant(&part.path).is_none_or(|kind| kind == layout.quant),
-                    "The GGUF quantization does not match the selected file"
-                );
-                // Keep old IDs and typed calls only for qualified Qwen exports.
-                if let Some(size) = qualified {
-                    manifest.reader = "qwen35".into();
-                    manifest.variant = size.into();
-                } else {
-                    manifest.variant = layout.variant();
-                }
-                let model = manifest.record()?.model(None, None)?;
-                model.check_capacity()?;
-                Ok(model)
-            },
-            &|model, file| self.executor.probe(model, file, check),
-            check,
-        )?;
-        let GgufAction::Open(input) = action else {
-            return Ok(None);
-        };
-        let Model::Generation(llm) = model else {
-            unreachable!()
-        };
-        let selection = catalog::Selection::from(llm);
-        let session = self.open_with(selection.clone(), &verified, check)?;
-        Ok(Some((selection, session, input)))
+        self.binding(Some(backend))
     }
 }
 
@@ -588,11 +555,10 @@ pub(crate) fn whisper_export(path: &str) -> Option<(&'static str, u32)> {
 // Legacy qwen35 pins bind one of three suffixes even if a publisher
 // includes its own label. Hub discovery is stricter about default choices.
 pub(crate) fn quant(path: &str) -> Result<u32> {
-    let upper = path.to_ascii_uppercase();
     for (suffix, kind) in [("Q4_K_M.GGUF", 15), ("Q5_K_M.GGUF", 17), ("Q8_0.GGUF", 7)] {
-        if upper
-            .strip_suffix(suffix)
-            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(['/', '-', '.', '_']))
+        if let Some((prefix, tail)) = path.split_at_checked(path.len().saturating_sub(suffix.len()))
+            && tail.eq_ignore_ascii_case(suffix)
+            && (prefix.is_empty() || prefix.ends_with(['/', '-', '.', '_']))
         {
             return Ok(kind);
         }

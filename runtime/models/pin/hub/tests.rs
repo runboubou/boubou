@@ -16,6 +16,15 @@ fn listing(paths: &[&str]) -> Value {
     json!({"id":"org/Export","sha":REV,"private":false,"gated":false,"siblings":files})
 }
 
+fn resolve_with(
+    source: &str,
+    voices: &[String],
+    choose: &mut Choose<'_>,
+    get: &Get<'_>,
+) -> Result<Manifest> {
+    Ok(select(source, voices, choose, get)?.0)
+}
+
 fn no_choice(options: &[Choice]) -> Result<usize> {
     panic!("Unexpected choices: {options:?}")
 }
@@ -115,6 +124,8 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
         "My Tune/model-UD-Q4_K_M.gguf",
         "My Tune/mmproj-Q4_K_M.gguf",
         "My Tune/model.imatrix.gguf",
+        "adapter/merged-Q4_K_M.gguf",
+        "fine-tune/merged-adapter-Q4_K_M.gguf",
         "My Tune/model-Q4_K_M-imatrix.gguf",
         "My Tune/model-Q4_K_M-00001-of-00002.gguf",
         "My Tune/model-Q4_K_M.gguf",
@@ -133,6 +144,15 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
     let update = choice("hf.co/org/Export/My Tune/", &[]).for_update(&model)?;
     assert_eq!(model, select(&update.source)?);
     assert!(select("https://huggingface.co/org/Export/blob/main/My%20Tune").is_err());
+    for path in [
+        "adapter/merged-Q4_K_M.gguf",
+        "fine-tune/merged-adapter-Q4_K_M.gguf",
+    ] {
+        assert_eq!(
+            select(&format!("hf.co/org/Export/{path}"))?.files[0].path,
+            path
+        );
+    }
     // Some exports describe their calibration after the quantization label.
     let calibrated = "My Tune/model-Q4_K_M-imatrix.gguf";
     assert_eq!(
@@ -537,5 +557,59 @@ fn updates_keep_the_selected_file_when_a_new_default_appears() -> Result<()> {
         assert!(error.is::<Invalid>(), "{link}: {error}");
     }
 
+    Ok(())
+}
+
+#[test]
+fn git_gguf_waits_for_preflight_and_reuses_the_verified_body() -> Result<()> {
+    let mut metadata = listing(&["tiny.gguf"]);
+    metadata["siblings"][0] = json!({
+        "rfilename":"tiny.gguf", "size":10, "blobId":"6d11709f721a890b00847327a4d4de74c46b6bc8"
+    });
+    let listed = |listing: &Value| {
+        select("hf.co/org/Export", &[], &mut no_choice, &|url, _| {
+            assert!(
+                url.starts_with("api/"),
+                "transferred weights during selection"
+            );
+            Ok(serde_json::to_vec(listing)?)
+        })
+    };
+    let (mut manifest, git) = listed(&metadata)?;
+    metadata["siblings"][0]["size"] = json!((4 << 20) + 1);
+    assert!(listed(&metadata).is_err());
+    let mut lfs = listing(&["tiny.gguf"]);
+    lfs["siblings"][0]["size"] = json!(u64::MAX);
+    lfs["siblings"][0]["lfs"]["size"] = json!(u64::MAX);
+    let (bad, kind) = listed(&lfs)?;
+    assert!(Candidate::new(bad, kind, None).is_err());
+    let temp = tempfile::tempdir()?;
+    assert!(manifest.record().is_err());
+    let id = git.as_deref().unwrap();
+    let origin = &manifest.sources[0];
+    let part = &mut manifest.files[0];
+    assert!(
+        part.read_git(origin, id, &|_, _| Ok(b"Vocabulary".to_vec()))
+            .is_err()
+    );
+    let data = part.read_git(origin, id, &|url, size| {
+        assert_eq!(url, format!("org/Export/raw/{REV}/tiny.gguf"));
+        assert_eq!(size, 10);
+        Ok(b"vocabulary".to_vec())
+    })?;
+    let inventory = cache::Inventory::new(temp.path());
+    let asset = manifest.asset(&manifest.files[0]);
+    let result = inventory.author(
+        asset.borrowed(),
+        Some(&data),
+        |file| {
+            assert_eq!(std::io::read_to_string(file)?, "vocabulary");
+            anyhow::bail!(super::super::Incompatible)
+        },
+        &|_, _| panic!("invalid file reached the worker"),
+        &|| Ok(()),
+    );
+    assert!(result.err().unwrap().is::<super::super::Incompatible>());
+    assert!(records::ids(&inventory.root)?.is_empty());
     Ok(())
 }

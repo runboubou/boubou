@@ -102,8 +102,8 @@ impl<'a> Export<'a> {
         let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         if matches!(tokens[..], [.., part, "of", count] if number(part) && number(count))
             || tokens.iter().any(|t| {
-                matches!(*t, "mmproj" | "projector" | "adapter")
-                    || (*t == "imatrix" && label.is_empty() && !exact)
+                matches!(*t, "mmproj" | "projector")
+                    || (!exact && (*t == "adapter" || (*t == "imatrix" && label.is_empty())))
             })
         {
             return None;

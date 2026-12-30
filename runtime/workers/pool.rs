@@ -5,7 +5,7 @@ use crate::{
     Unavailable,
     models::{
         catalog::{Model, Synth},
-        pin::{quant, whisper_export},
+        pin::whisper_export,
     },
 };
 use anyhow::{Result, bail};
@@ -90,14 +90,7 @@ fn same_startup(a: &Model, b: &Model) -> bool {
                     == b.pin().map(|p| whisper_export(&p.files[0].path))
         }
         (Model::Generation(a), Model::Generation(b)) => {
-            a.text_only() == b.text_only()
-                && (a.text_only()
-                    || a.pin().map(|p| quant(&p.files[0].path).ok())
-                        == b.pin().map(|p| quant(&p.files[0].path).ok()))
-                && a.billions == b.billions
-                && a.context_tokens == b.context_tokens
-                && a.defaults.total == b.defaults.total
-                && a.cuda == b.cuda
+            matches!((a.startup(), b.startup()), (Ok(x), Ok(y)) if x == y)
         }
         (Model::Detector(a), Model::Detector(b)) => a.turn_completion == b.turn_completion,
         (Model::Reference(a), Model::Reference(b)) => a.reader == b.reader,

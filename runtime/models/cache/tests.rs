@@ -22,16 +22,21 @@ fn a_new_text_record_needs_an_explicit_isolated_probe_result() -> Result<()> {
     let mut pending = manifest.clone();
     pending.variant.clear();
     let online = crate::Runtime::new(&dir, false);
+    assert!(pin::hub::Candidate::new(pending.clone(), None, Some("other")).is_err());
+    let choice = pin::hub::Candidate::new(pending, None, Some("llama.cpp"))?;
+    assert!(choice.manifest().record().is_err());
+    assert!(!host.can_reuse(choice.preview()));
+    assert!(host.prepare(choice.preview(), &|| Ok(())).is_err());
+    assert!(host.verify(choice.preview(), &|| Ok(())).is_err());
     assert!(
         online
-            .prepare_gguf(
-                &mut pending,
-                &|| panic!("cancelled before checking the worker or transferring weights"),
-                |_| Ok(pin::GgufAction::<()>::Cancel),
-            )?
-            .is_none()
+            .prepare_hub(&choice, &|| Err(Cancelled.into()))
+            .err()
+            .unwrap()
+            .is::<Cancelled>()
     );
-    assert!(pending.variant.is_empty());
+    assert!(host.prepare_hub(&choice, &|| panic!("offline")).is_err());
+    assert!(!inventory.root.exists());
     let digest = &manifest.files[0].sha256;
     let variant = &manifest.variant;
     let path = inventory.root.join("blobs").join(digest);
@@ -93,17 +98,38 @@ read -r line <&4
     ));
     prepare("gguf/1 ready\n", &|| Ok(()))?;
     assert_eq!(records::load(&inventory.root, &record.id)?, record);
-    // A verified local selection does not need another probe.
+    // A verified local selection does not need another probe or write.
+    use std::os::unix::fs::PermissionsExt;
+    let lock = inventory.root.join("install.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o400))?;
     let check = || Ok(());
-    let (selected, verified) = inventory.author(
-        model.assets()[0],
-        |_| Ok(model.clone()),
-        &|_, _| panic!("unexpected probe"),
-        &check,
-    )?;
+    let cached = || {
+        inventory.author(
+            model.assets()[0],
+            None,
+            |_| Ok(model.clone()),
+            &|_, _| panic!("unexpected probe"),
+            &check,
+        )
+    };
+    cached()?;
+    fs::remove_file(&lock)?;
+    let mode = fs::metadata(&inventory.root)?.permissions();
+    fs::set_permissions(&inventory.root, fs::Permissions::from_mode(0o500))?;
+    let result = cached();
     // Only this launch keeps the verified file. Removing the path must not
     // bypass inspection of the deliberately invalid GGUF fixture.
     fs::remove_file(path)?;
+    if !lock.exists() {
+        // A missing file on an unwritable volume needs a writable cache.
+        let missing = cached().err().unwrap();
+        assert_eq!(
+            missing.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    fs::set_permissions(&inventory.root, mode)?;
+    let (selected, verified) = result?;
     let Model::Generation(llm) = selected else {
         unreachable!()
     };
@@ -242,7 +268,7 @@ fn preparation_rechecks_a_larger_download_and_stays_cancellable() -> Result<()> 
             &Verified::default(),
             Duration::MAX,
             check,
-            &|asset| Ok(Some(grant.limit(asset.sha256))),
+            Access::Approved(grant),
         )
     };
     let error = transfer(&approved, &|| Ok(())).unwrap_err();

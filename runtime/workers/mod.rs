@@ -84,7 +84,7 @@ impl Executor {
     pub(crate) fn session(
         &self,
         choices: &Selection,
-        verified: &Verified<'_>,
+        verified: &Verified,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let peak = choices.required_memory();

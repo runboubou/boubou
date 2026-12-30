@@ -323,37 +323,22 @@ impl Repo {
         format!("hf.co/{}@{}/{path}", self.origin.repo, self.origin.revision)
     }
 
-    pub fn git(&self, path: &str, get: &Get<'_>) -> Result<Vec<u8>> {
-        let file = self
-            .files
-            .get(path)
-            .ok_or_else(|| Invalid(format!("Missing {path}.")))?;
-        let size = file.size;
-        ensure!(
-            file.lfs.is_none() && size <= 4 << 20 && valid_revision(&file.id),
-            "Invalid or oversized Git object for {path}."
-        );
-        let url = format!("{}/raw/{}/{path}", self.origin.repo, self.origin.revision);
-        let bytes = get(&url, size).with_context(|| format!("Cannot read {path}."))?;
-        let id = Sha1::new()
-            .chain_update(format!("blob {size}\0"))
-            .chain_update(&bytes)
-            .finalize();
-        ensure!(
-            bytes.len() as u64 == size && hex(&id) == file.id,
-            "Git verification failed for {path}."
-        );
-        Ok(bytes)
+    pub fn part(&self, source: usize, role: &str, path: &str, get: &Get<'_>) -> Result<Part> {
+        let (mut part, git) = self.metadata(source, role, path)?;
+        if let Some(id) = git {
+            part.read_git(&self.origin, id, get)?;
+        }
+        Ok(part)
     }
 
-    pub fn part(&self, source: usize, role: &str, path: &str, get: &Get<'_>) -> Result<Part> {
+    pub fn metadata(&self, source: usize, role: &str, path: &str) -> Result<(Part, Option<&str>)> {
         let file = self
             .files
             .get(path)
             .ok_or_else(|| Invalid(format!("Missing {role} file {path}.")))?;
         let size = file.size;
         ensure!(size > 0, "Empty {role} file {path}.");
-        let sha256 = if let Some(lfs) = &file.lfs {
+        let (sha256, git) = if let Some(lfs) = &file.lfs {
             ensure!(
                 lfs.size == size
                     && lfs.sha256.len() == 64
@@ -363,16 +348,46 @@ impl Repo {
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
                 "Invalid Git LFS metadata for {path}."
             );
-            lfs.sha256.clone()
+            (lfs.sha256.clone(), None)
         } else {
-            sha256(&self.git(path, get)?[..])?
+            ensure!(
+                size <= 4 << 20 && valid_revision(&file.id),
+                "Invalid or oversized Git object for {path}."
+            );
+            (String::new(), Some(file.id.as_str()))
         };
-        Ok(Part {
-            role: role.into(),
-            source,
-            path: path.into(),
-            size,
-            sha256,
-        })
+        Ok((
+            Part {
+                role: role.into(),
+                source,
+                path: path.into(),
+                size,
+                sha256,
+            },
+            git,
+        ))
+    }
+}
+
+impl Part {
+    pub(super) fn read_git(
+        &mut self,
+        origin: &Origin,
+        expected: &str,
+        get: &Get<'_>,
+    ) -> Result<Vec<u8>> {
+        let (path, size) = (&self.path, self.size);
+        let url = format!("{}/raw/{}/{path}", origin.repo, origin.revision);
+        let bytes = get(&url, size).with_context(|| format!("Cannot read {path}."))?;
+        let id = Sha1::new()
+            .chain_update(format!("blob {size}\0"))
+            .chain_update(&bytes)
+            .finalize();
+        ensure!(
+            bytes.len() as u64 == size && hex(&id) == expected,
+            "Git verification failed for {path}."
+        );
+        self.sha256 = sha256(&bytes[..])?;
+        Ok(bytes)
     }
 }

@@ -867,6 +867,7 @@ fn background_timeout_races_cancellation_in_both_queues_and_during_count() {
 fn invalid_records_and_unsupported_tools_leave_background_generation_running() {
     let llm = boubou_runtime::test_support::gguf().record().unwrap().pin;
     let mut c = Client::open(json!({"llm":llm}));
+    let before = c.step()["state"]["position"].clone();
     let previous = json!({"type":"message","role":"user","id":"saved",
         "content":[{"type":"input_text","text":"Earlier."}]});
     c.send(json!({"seq":1,"type":"record","item":previous}));
@@ -901,6 +902,11 @@ fn invalid_records_and_unsupported_tools_leave_background_generation_running() {
             json!({"type":"reply","response":{"user_text":"Which?","tools":offer}}),
             "tools",
         ),
+        (
+            8,
+            json!({"type":"record","item":previous,"after":before}),
+            "after",
+        ),
     ] {
         request["seq"] = seq.into();
         let mail = c.send(request);
@@ -911,7 +917,9 @@ fn invalid_records_and_unsupported_tools_leave_background_generation_running() {
         let refused = record(&mail, seq, "done");
         assert_eq!(refused["admitted"], false);
         assert_eq!(refused["field"], field);
-        if field == "item" {
+        if field == "after" {
+            assert_eq!(refused["code"], "stale_position");
+        } else if field == "item" {
             assert_eq!(refused["code"], "invalid_conversation_item");
         }
     }

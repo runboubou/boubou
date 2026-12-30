@@ -135,7 +135,7 @@ fn gguf_preflight_binds_the_selected_recipe_and_padded_context() -> Result<()> {
     let Model::Generation(llm) = &model else {
         panic!()
     };
-    assert!(llm.text_only());
+    assert!(!llm.supports_tools());
     assert_eq!(llm.defaults.total, 8192);
     assert_eq!(model.peak_for(8193), model.peak_for(8448));
     assert_eq!(

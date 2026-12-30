@@ -34,7 +34,7 @@ pub(crate) fn validate_tools(
     tools: &[Value],
     choice: &Value,
 ) -> std::result::Result<(), &'static str> {
-    if model.text_only() && !tools.is_empty() {
+    if !model.supports_tools() && !tools.is_empty() {
         return Err("tools");
     }
     let mut names = HashSet::new();
@@ -317,7 +317,7 @@ impl Runtime {
         validate_messages(&prompt.messages)?;
         // Every valid group of calls has an output.
         ensure!(
-            !binding.text_only() || prompt.messages.iter().all(|m| m["role"] != "tool"),
+            binding.supports_tools() || prompt.messages.iter().all(|m| m["role"] != "tool"),
             "This model does not support function calls"
         );
         let finish = self.executor.generate(binding, prompt, emit, check)?;

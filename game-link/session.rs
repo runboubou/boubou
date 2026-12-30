@@ -422,23 +422,20 @@ fn prepare_files(
         anyhow::ensure!(!operation.cancelled(), boubou_runtime::Cancelled);
         Ok(())
     };
+    if local_only && (!runtime.is_desktop() || !available_locally(runtime, &models)) {
+        return Ok(Waiting::Busy);
+    }
+    let models: Vec<_> = models.models().collect();
     if !local_only {
-        let models: Vec<_> = models.models().collect();
         runtime.prepare_for(&models, operation, &check)?;
         return Ok(Waiting::FilesReady);
     }
-    if !runtime.is_desktop() || !available_locally(runtime, &models) {
-        return Ok(Waiting::Busy);
-    }
-    for model in models.models() {
-        match operation.run(|| runtime.prepare(&model, &check)) {
-            Err(e) if matches!(e.downcast_ref(), Some(InferenceError::MissingFiles)) => {
-                return Ok(Waiting::Busy);
-            }
-            result => result?,
+    match operation.run(|| runtime.prepare_models(&models, &check)) {
+        Err(e) if matches!(e.downcast_ref(), Some(InferenceError::MissingFiles)) => {
+            Ok(Waiting::Busy)
         }
+        result => result.map(|()| Waiting::FilesReady),
     }
-    Ok(Waiting::FilesReady)
 }
 
 /// Try the local-only session path first for likely hits. Presence is just

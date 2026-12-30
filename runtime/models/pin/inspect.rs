@@ -9,7 +9,7 @@ pub(super) mod phonon;
 #[path = "../../../engines/whisper/ggml.rs"]
 mod whisper;
 
-use super::{Asset, Pin, Record, hub};
+use super::{Asset, Pin, hub};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
@@ -31,11 +31,7 @@ pub(crate) fn files(
     files: &mut [(Asset<&str>, File)],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    let manifest = Record {
-        id: pin.id.clone(),
-        pin: pin.encoded.clone(),
-    }
-    .manifest()?;
+    let manifest = pin.record().manifest()?;
     let mut bytes = |i: usize| -> Result<Vec<u8>> {
         let (asset, file) = &mut files[i];
         let size = usize::try_from(asset.size)?;

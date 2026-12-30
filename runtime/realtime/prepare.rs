@@ -116,9 +116,7 @@ impl Session {
     /// Check a record before consuming input or displacing background work.
     /// The queue can change before submission, so check again when applying it.
     pub fn validate_record(&self, item: &Item, after: Option<&str>) -> Result<(), InvalidSetting> {
-        let state = self.0.borrow();
-        state.validate_item(item)?;
-        state.check_position(after)
+        self.0.borrow().validate_item(item, after)
     }
 
     /// Validate settings and capabilities before interrupting a prior reply.
@@ -238,12 +236,13 @@ impl State {
         self.emit(request, Output::Updated(self.describe()));
     }
 
-    fn validate_item(&self, item: &Item) -> Result<(), InvalidSetting> {
+    fn validate_item(&self, item: &Item, after: Option<&str>) -> Result<(), InvalidSetting> {
         let model = self
             .models
             .llm
             .as_ref()
             .ok_or(InvalidSetting::new("invalid_request", "llm"))?;
+        self.check_position(after)?;
         if item.is_system()
             || !item.supported_by(model)
             || self.history.contains(&item.id)
@@ -266,7 +265,7 @@ impl State {
         bytes: usize,
         prior: Option<&Settings>,
     ) {
-        if let Err(error) = self.validate_item(&item) {
+        if let Err(error) = self.validate_item(&item, after.as_deref()) {
             self.refuse(request, error.code, error.field);
         } else {
             self.prepare(

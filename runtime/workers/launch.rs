@@ -7,7 +7,7 @@ use crate::{
     activity::{Phase, phase},
     models::{
         cache::{Access, Verified},
-        catalog::{Asset, Bound, Decoder, Model, Reader, Speech, Synth},
+        catalog::{Asset, Bound, Decoder, Generator, LanguageModel, Model, Reader, Speech, Synth},
         pin::Incompatible,
     },
     protocol::{candle, llama, onnx, pocket, whisper},
@@ -139,6 +139,73 @@ fn executable(model: &Model) -> Result<PathBuf> {
     Ok(exe)
 }
 
+// Only startup settings participate in reuse. The pool compares file
+// digests and sizes separately. Probes never enter the pool.
+#[derive(PartialEq, Eq)]
+pub(super) struct GenerationStart<'a> {
+    billions: u32,
+    maximum: u32,
+    initial: u32,
+    cuda: bool,
+    reader: GenerationReader<'a>,
+}
+
+#[derive(PartialEq, Eq)]
+enum GenerationReader<'a> {
+    Builtin,
+    Text(&'a str),
+    Qwen35(&'a str, u32),
+}
+
+impl Bound<LanguageModel> {
+    pub(super) fn startup(&self) -> Result<GenerationStart<'_>> {
+        let reader = match (self.reader, self.pin()) {
+            (Generator::Qwen35, None) => GenerationReader::Builtin,
+            (Generator::Qwen35, Some(pin)) => GenerationReader::Qwen35(
+                &pin.variant,
+                crate::models::pin::quant(&pin.files[0].path)?,
+            ),
+            (Generator::Gguf, Some(pin)) => GenerationReader::Text(&pin.variant),
+            (Generator::Gguf, None) => bail!("Prepare this selection before opening it"),
+        };
+        Ok(GenerationStart {
+            billions: self.billions,
+            maximum: self.context_tokens,
+            initial: self.defaults.total,
+            cuda: self.cuda,
+            reader,
+        })
+    }
+}
+
+impl GenerationStart<'_> {
+    fn apply(self, command: &mut Command, probe: bool) {
+        let Self {
+            billions,
+            maximum,
+            initial,
+            cuda,
+            reader,
+        } = self;
+        command
+            .arg(billions.to_string())
+            .arg(maximum.to_string())
+            .arg(initial.to_string())
+            .arg(cuda.to_string());
+        match reader {
+            GenerationReader::Builtin => {}
+            GenerationReader::Text(variant) => {
+                command
+                    .arg(if probe { "probe" } else { "text" })
+                    .arg(variant);
+            }
+            GenerationReader::Qwen35(variant, quant) => {
+                command.arg(variant).arg(quant.to_string());
+            }
+        }
+    }
+}
+
 pub(super) struct Launch {
     #[cfg(target_os = "macos")]
     scratch: Option<tempfile::TempDir>,
@@ -155,33 +222,7 @@ impl Launch {
         probe: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        phase(Phase::Verifying);
-        check()?;
-        if model.pin().is_some() {
-            crate::models::pin::require_isolation(model.uses_vram())?;
-        }
-        let exe = executable(model)?;
-        #[cfg(unix)]
-        if exe
-            .parent()
-            .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
-        {
-            verify_signature(
-                exe.ancestors()
-                    .nth(3)
-                    .context("Missing application bundle")?,
-            )?;
-        } else {
-            let receipt = exe.with_file_name("BUILD.json");
-            if receipt.try_exists()? || exe.with_file_name("SHA256SUMS").try_exists()? {
-                let build: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
-                ensure!(
-                    build[format!("{}_sha256", model.worker())]
-                        == crate::digest::sha256(File::open(&exe)?)?,
-                    "The inference worker does not match this build."
-                );
-            }
-        }
+        let exe = Executor::check_executable(model, check)?;
         let mut command = Server::command(exe);
         command.env_clear();
         if model.pin().is_some() {
@@ -212,24 +253,7 @@ impl Launch {
                     _ => (),
                 }
             }
-            Model::Generation(b) => {
-                command
-                    .arg(b.billions.to_string())
-                    .arg(b.context_tokens.to_string())
-                    .arg(b.defaults.total.to_string())
-                    .arg(b.cuda.to_string());
-                if let Some(pin) = b.pin() {
-                    if b.text_only() {
-                        command
-                            .arg(if probe { "probe" } else { "text" })
-                            .arg(&pin.variant);
-                    } else {
-                        command
-                            .arg(&pin.variant)
-                            .arg(crate::models::pin::quant(&pin.files[0].path)?.to_string());
-                    }
-                }
-            }
+            Model::Generation(b) => b.startup()?.apply(&mut command, probe),
             Model::Detector(b) => {
                 command.arg(if b.turn_completion {
                     "smart-turn"
@@ -362,6 +386,40 @@ impl Executor {
         executable(&model).is_err() || !self.files.can_reuse(&model, self.mode != Mode::Online)
     }
 
+    pub(crate) fn check_executable(
+        model: &Model,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<PathBuf> {
+        phase(Phase::Verifying);
+        check()?;
+        if model.pin().is_some() {
+            crate::models::pin::require_isolation(model.uses_vram())?;
+        }
+        let exe = executable(model)?;
+        #[cfg(unix)]
+        if exe
+            .parent()
+            .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+        {
+            verify_signature(
+                exe.ancestors()
+                    .nth(3)
+                    .context("Missing application bundle")?,
+            )?;
+        } else {
+            let receipt = exe.with_file_name("BUILD.json");
+            if receipt.try_exists()? || exe.with_file_name("SHA256SUMS").try_exists()? {
+                let build: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
+                ensure!(
+                    build[format!("{}_sha256", model.worker())]
+                        == crate::digest::sha256(File::open(&exe)?)?,
+                    "The inference worker does not match this build."
+                );
+            }
+        }
+        Ok(exe)
+    }
+
     pub(crate) fn check_runner(model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return check();
@@ -464,7 +522,7 @@ impl Executor {
         model: &Model,
         launch: &mut Launch,
         needed: Peak,
-        ready: &Verified<'_>,
+        ready: &Verified,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         // A content request must not wait for another consumer's download.
