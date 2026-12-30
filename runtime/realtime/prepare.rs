@@ -398,6 +398,12 @@ impl State {
             self.refuse(plan.request, "stale_position", "after");
             return Ok(());
         }
+        // Cancellation can change the history while the worker counts. A
+        // template refusal belongs to that same superseded prompt.
+        if stale && matches!(part, ResultPart::Count(_) | ResultPart::InvalidInput) {
+            self.prepare(plan, 0);
+            return Ok(());
+        }
         let ResultPart::Count(tokens) = part else {
             let (code, field) = if matches!(part, ResultPart::InvalidInput) {
                 ("invalid_value", "llm")
@@ -409,10 +415,6 @@ impl State {
             self.refuse(plan.request, code, field);
             return Ok(());
         };
-        if stale {
-            self.prepare(plan, 0);
-            return Ok(());
-        }
         let mut fits = tokens.is_some_and(|n| prompt.fits(n));
         if fits && matches!(plan.change, Change::Reply(_)) && plan.settings.budget.output.is_none()
         {
