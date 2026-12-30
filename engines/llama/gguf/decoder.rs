@@ -242,6 +242,16 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     );
     let width = required("embedding_length")?;
     let layers = required("block_count")?;
+    // Auxiliary prediction weights can be distributed separately and
+    // parsed by llama.cpp even when there is no standalone decoder.
+    if let Some(aux) = field("nextn_predict_layers")?
+        && aux > 0
+    {
+        ensure!(
+            aux < layers && weights.keys().any(|name| name.starts_with("blk.0.")),
+            "Expected a standalone GGUF decoder"
+        );
+    }
     let dimensions = |name: &str| {
         let key = format!("{prefix}{name}");
         values
@@ -299,18 +309,24 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     } else {
         0
     };
-    // Fused attention, gate or state projections can be wider than the
-    // separate dimensions in metadata. Check the actual block outputs too.
+    // Embeddings are addressed by row and output logits have their own
+    // vocabulary budget. Other matrices can project across multiple layers.
+    let vocab_matrix = |name: &str| {
+        matches!(
+            name,
+            "token_embd.weight" | "per_layer_token_embd.weight" | "output.weight"
+        )
+    };
     ensure!(
         dimensions("feed_forward_length")?.is_none_or(|ff| ff.iter().all(|&n| n <= MAX_PROJECTION))
             && weights.iter().all(|(name, tensor)| {
-                !name.starts_with("blk.")
-                    || tensor
-                        .shape
-                        .get(1)
-                        .is_none_or(|&n| n <= u64::from(MAX_PROJECTION))
+                let axis = usize::from(!vocab_matrix(name));
+                tensor
+                    .shape
+                    .get(axis)
+                    .is_none_or(|&n| n <= u64::from(MAX_PROJECTION))
             }),
-        "Oversized GGUF block projection"
+        "Oversized GGUF projection"
     );
     let heads = dimensions("attention.head_count")?.context("Missing GGUF attention heads")?;
     let kv = dimensions("attention.head_count_kv")?;
@@ -369,32 +385,26 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     let floats = |kind| matches!(kind, F32 | 1 | 30);
     // Embeddings and output weights often use a different precision.
     // They cannot by themselves show the precision of the decoder blocks.
-    let has_block = |kind| {
-        weights
-            .iter()
-            .any(|(name, t)| name.starts_with("blk.") && t.shape.len() >= 2 && t.kind == kind)
+    let blocks = || {
+        weights.iter().filter_map(|(name, t)| {
+            (name.starts_with("blk.") && t.shape.len() >= 2).then_some(t.kind)
+        })
     };
     let storage = match layout.quant {
-        0 => weights.values().all(|t| t.kind == F32),
         // llama.cpp permits separate embedding and output types even for
-        // mostly-F16 and mostly-BF16 exports. Decoder blocks stay floating point.
-        1 | 32 => {
-            has_block(if layout.quant == 1 { 1 } else { 30 })
+        // floating-point exports. Decoder blocks must still match the recipe.
+        0 | 1 | 32 => {
+            let kind = if layout.quant == 32 { 30 } else { layout.quant };
+            blocks().any(|n| n == kind)
                 && weights.iter().all(|(name, t)| {
-                    floats(t.kind)
-                        || matches!(
-                            name.as_str(),
-                            "token_embd.weight" | "per_layer_token_embd.weight" | "output.weight"
-                        )
+                    t.kind == F32 || (kind != F32 && floats(t.kind)) || vocab_matrix(name)
                 })
         }
         // Even mostly-Q8_0 exports can use a different storage type for
         // individual matrices. Q6_K may fall back to Q8_0 for narrow rows.
-        7 => has_block(Q8_0),
-        18 => has_block(Q6_K) || has_block(Q8_0),
-        _ => weights
-            .values()
-            .any(|t| t.shape.len() >= 2 && !floats(t.kind)),
+        7 => blocks().any(|n| n == Q8_0),
+        18 => blocks().any(|n| matches!(n, Q6_K | Q8_0)),
+        _ => blocks().any(|n| !floats(n)),
     };
     ensure!(
         storage && number("general.quantization_version")?.is_none_or(|version| version == 2),
@@ -476,6 +486,21 @@ mod tests {
         })?;
         assert_eq!(model.layers, 8);
         assert_eq!(Layout::parse(&model.variant())?, model);
+        Ok(())
+    }
+
+    #[test]
+    fn prediction_heads_alone_are_not_a_decoder() -> Result<()> {
+        let auxiliary = |m: &mut Metadata| {
+            m.insert("new-model.nextn_predict_layers".into(), number(1));
+        };
+        assert_eq!(scan(auxiliary)?.layers, 2);
+        assert!(
+            scan_with(auxiliary, |w| {
+                w.remove("blk.0.attn_q.weight");
+            })
+            .is_err()
+        );
         Ok(())
     }
 
@@ -652,6 +677,18 @@ mod tests {
         };
         projection(u64::from(limit))?;
         assert!(projection(u64::from(limit) + 1).is_err());
+        // Some shared input projections live outside blk.N.
+        assert!(
+            scan_with(
+                |_| {},
+                |weights| {
+                    let mut proj = weights.remove("blk.0.attn_q.weight").unwrap();
+                    proj.shape[1] = u64::from(limit) + 1;
+                    weights.insert("per_layer_model_proj.weight".into(), proj);
+                }
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -681,6 +718,7 @@ mod tests {
         for (recipe, kind, embedding) in [
             (7, Q8_0, Q6_K),
             (18, Q6_K, Q4_K),
+            (0, F32, Q8_0),
             (1, 1, Q8_0),
             (32, 30, Q8_0),
         ] {
@@ -700,6 +738,20 @@ mod tests {
             )?;
             assert_eq!(layout.quant, recipe);
         }
+        // A Q8 embedding alone does not turn floating-point blocks into Q4.
+        assert!(
+            scan_with(
+                |_| {},
+                |weights| {
+                    for (name, tensor) in weights {
+                        if name.starts_with("blk.") {
+                            tensor.kind = F32;
+                        }
+                    }
+                }
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -710,10 +762,12 @@ mod tests {
             ("general.type", text("adapter")),
             ("general.alignment", number(0)),
             ("general.file_type", number(7)),
+            ("general.file_type", number(0)),
             ("general.file_type", number(1)),
             ("general.file_type", number(32)),
             ("tokenizer.ggml.model", text("test")),
             ("new-model.attention.causal", vec![BOOL as u8, 0, 0, 0, 0]),
+            ("new-model.nextn_predict_layers", number(2)),
             ("new-model.ssm.inner_size", number(32)),
             ("new-model.expert_count", number(64)),
             ("new-model.adapters.count", number(1)),

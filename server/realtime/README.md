@@ -193,7 +193,7 @@ An update that cannot apply is refused without changing the session.
 
 | `error.code` | Cause |
 | --- | --- |
-| `invalid_value` | Out of range. The error includes `minimum` and `maximum`. |
+| `invalid_value` | A budget outside the allowed range includes `minimum` and `maximum`. With `param: "llm"`, the model cannot represent the input. |
 | `input_too_long` | The prompt cannot fit |
 | `insufficient_capacity` | Not enough memory |
 

@@ -14,6 +14,16 @@ fn main() -> std::process::ExitCode {
     use anyhow::Context;
     use model::Reader;
     use protocol::{Output, Prompt};
+    #[cfg(unix)]
+    if worker::pinned() {
+        // Chat templates use local dates. Load the system time zone before
+        // isolation makes the zone files unavailable.
+        unsafe extern "C" {
+            fn tzset();
+        }
+        // SAFETY: the worker is still single-threaded with a fixed environment.
+        unsafe { tzset() };
+    }
     worker::main(|| {
         let mut args = worker::arguments();
         let billions: u32 = args.next().context("Missing model size")?.parse()?;

@@ -202,10 +202,10 @@ fn check_decoder(weights: &mut LlamaModel, hybrid: bool, layers: u32, probe: boo
             "Expected a text decoder"
         );
         // The public layer count excludes auxiliary prediction layers.
+        let decoder = sys::llama_model_n_layer(model);
         ensure!(
-            sys::llama_model_n_layer(model) + sys::llama_model_n_layer_nextn(model)
-                <= layers as i32,
-            "Decoder exceeds its GGUF layer budget"
+            decoder > 0 && decoder + sys::llama_model_n_layer_nextn(model) <= layers as i32,
+            "Invalid decoder layer count"
         );
         // Repeat model checks on every load, including warm pins. Only the
         // no-allocation probe needs a separate one-token context.

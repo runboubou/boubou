@@ -35,15 +35,21 @@ impl Output {
         let hidden = active.map(|(_, close)| close);
         // Only recognize an assistant header that the template just used
         // as one control. A fragment of a multi-token header is ambiguous.
-        let prefix = prefix.trim_end();
-        let assistant = controls.find_iter(prefix).last().and_then(|m| {
-            let marker = &prefix[m.start()..];
-            (m.end() == prefix.len()
-                && marker
-                    .trim_matches(|c: char| !c.is_alphanumeric())
-                    .eq_ignore_ascii_case("assistant"))
-            .then(|| marker.to_owned())
-        });
+        // A template can put a thought immediately after the header.
+        let assistant = controls
+            .find_iter(prefix)
+            .filter_map(|m| {
+                let marker = &prefix[m.range()];
+                let role = marker.trim_matches(|c: char| !c.is_alphanumeric());
+                if !role.eq_ignore_ascii_case("assistant") {
+                    return None;
+                }
+                let tail = prefix[m.end()..].trim_start();
+                (tail.is_empty() || CHANNELS.iter().any(|(open, _)| tail.starts_with(open)))
+                    .then_some(marker)
+            })
+            .last()
+            .map(str::to_owned);
         Self {
             controls: controls.clone(),
             channels,
@@ -412,10 +418,20 @@ mod tests {
         let mut multi = Output::new("<|im_start|>assistant\n", &controls, CHANNELS);
         assert!(multi.feed(b"Amber\n", |_| Ok(()))?);
         assert!(!multi.restarts_turn(b"<|im_start|>"));
-        let mut capitalized = Output::new("<｜Assistant｜>", &controls, CHANNELS);
-        assert!(capitalized.feed(b"Amber\n", |_| Ok(()))?);
-        assert!(capitalized.restarts_turn("<｜Assistant｜>".as_bytes()));
-        assert!(!capitalized.restarts_turn(marker));
+        for prefix in [
+            "<｜Assistant｜>",
+            "<｜Assistant｜><think>\n",
+            "<｜Assistant｜><think></think>",
+            "<think></think><｜Assistant｜>",
+        ] {
+            let mut reply = Output::new(prefix, &controls, CHANNELS);
+            if prefix.ends_with("<think>\n") {
+                assert!(reply.feed(b"private</think>", |_| panic!())?);
+            }
+            assert!(reply.feed(b"Amber\n", |_| Ok(()))?);
+            assert!(reply.restarts_turn("<｜Assistant｜>".as_bytes()));
+            assert!(!reply.restarts_turn(marker));
+        }
         Ok(())
     }
 
