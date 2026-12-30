@@ -36,6 +36,7 @@ Supertonic-3-LICENSE.txt 0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc7
 Supertonic-3-README.md 168fda97edbd2a80167b105ff4a3b62a169bc93fe2611b3a5d04ecf983f62438 https://huggingface.co/Supertone/supertonic-3/raw/724fb5abbf5502583fb520898d45929e62f02c0b/README.md
 VoxCPM2-README.md feb850b390aa5051b81cbdc73b048361273552f003dd386b4da9c39ec9b6f055 https://huggingface.co/openbmb/VoxCPM2/raw/7936080b41163874f38610f46f438e2c0757f9fd/README.md
 Whisper-GGML-README.md 21fd967098804f33fc84e803fb0e5ab7666d71801f4027cf28a65e7af09c1758 https://huggingface.co/ggerganov/whisper.cpp/raw/5359861c739e955e79d9a303bcbc70fb988958b1/README.md
+Zipformer2-README.md c914dd28e23310a6dd345ea10495003d3e4820d2ed987181e4c2d67e501b6b76 https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/raw/672fbf1b30579d6585301139bb363f42a0ad4a24/README.md
 eSpeak-ng-COPYING.txt 8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903 https://raw.githubusercontent.com/espeak-ng/espeak-ng/ee9fa7cc4704d683020526f47a9655f14c8d5f4c/COPYING
 eSpeak-ng-Data-NOTICE.md fe83b91bf4beb1f78fb3dd08e6d7591304f2ae09f8b62f4a30842e141f4c49a2 https://raw.githubusercontent.com/eugenehp/espeak-ng-rs/b2ec05a97e5a70911311fbdd768eab947babfe23/README.md
 eSpeak-ng-English-README.md 36d55057e51ec24c1c97b03dd532cff9b7e24066896be92d52b0d12524e88a57 https://raw.githubusercontent.com/espeak-ng/espeak-ng/ee9fa7cc4704d683020526f47a9655f14c8d5f4c/README.md

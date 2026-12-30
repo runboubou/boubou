@@ -82,8 +82,11 @@ fn a_hold_is_sent_once_with_exactly_what_was_captured() {
     rig.tick(300);
     assert!(rig.held.busy());
     assert!(rig.runner.recordings.is_empty());
+    assert_eq!(rig.runner.previewed, pcm[..samples(ms(300))]);
     rig.release(500);
     rig.tick(500);
+    // The release brings the recording, not another preview.
+    assert_eq!(rig.runner.previewed.len(), samples(ms(300)));
     assert_eq!(rig.runner.recordings, [pcm]);
     assert!(!rig.held.busy());
     assert!(rig.runner.expected.is_none());
@@ -278,6 +281,44 @@ fn a_permit_revoked_before_delivery_sends_nothing() {
     // The recording reached the runner, which refused it.
     assert!(rig.runner.expected.is_none());
     assert!(rig.runner.recordings.is_empty());
+}
+
+#[test]
+fn a_hold_that_no_longer_counts_previews_nothing_more() {
+    let ends: [fn(&mut Rig); 3] = [
+        |rig| rig.permit().revoke(),
+        |rig| rig.lose(),
+        |rig| rig.held.discard(rig.base + ms(200)),
+    ];
+    for end in ends {
+        let mut rig = rig();
+        rig.press(0);
+        rig.tick(0);
+        rig.capture(0, &speech(samples(ms(400))));
+        rig.tick(200);
+        assert_eq!(rig.runner.previewed.len(), samples(ms(200)));
+        end(&mut rig);
+        rig.tick(300);
+        assert_eq!(rig.runner.previewed.len(), samples(ms(200)));
+        assert!(rig.runner.recordings.is_empty());
+    }
+}
+
+#[test]
+fn a_hold_that_restarts_after_a_gap_previews_only_the_audio_after_it() {
+    let mut rig = rig();
+    rig.press(0);
+    rig.tick(0);
+    rig.capture(0, &speech(samples(ms(200))));
+    rig.tick(200);
+    rig.held.hold.restart(rig.permit().press());
+    let pcm = vec![500; samples(ms(200))];
+    rig.capture(300, &pcm);
+    rig.tick(500);
+    assert_eq!(rig.runner.previewed, pcm);
+    rig.release(500);
+    rig.tick(500);
+    assert_eq!(rig.runner.recordings, [pcm]);
 }
 
 #[test]
@@ -689,6 +730,10 @@ impl Holds for Seen {
     fn commit(&mut self, pcm: Vec<i16>) -> Result<()> {
         self.script.commit(pcm)
     }
+
+    fn preview(&mut self, pcm: &[i16]) {
+        self.script.preview(pcm);
+    }
 }
 
 impl Talk for Seen {
@@ -781,7 +826,7 @@ fn a_press_that_waits_does_nothing_until_it_may_talk_and_keeps_its_start() {
             rig.tick_with(&mut talk, at);
             assert!(rig.held.waiting() && !rig.held.busy());
         }
-        assert!(talk.script.log.is_empty());
+        assert!(talk.script.log.is_empty() && talk.script.previewed.is_empty());
         assert!(talk.script.expected.is_none());
         talk.seen.push(rig.base + ms(100));
         rig.tick_with(&mut talk, answer);
@@ -817,6 +862,11 @@ fn a_warm_microphone_excludes_playback_without_extending_the_hold() {
             rig.release(release);
         }
         rig.tick_with(&mut talk, 140);
+        let start = end.clamp(100, 140);
+        assert_eq!(
+            talk.script.previewed,
+            pcm[samples(ms(start))..samples(ms(140))]
+        );
         assert_eq!(rig.held.mic(rig.base + ms(140)), Some(end <= 140));
         assert_eq!(rig.held.mic(rig.base + ms(end.max(140))), Some(true));
         rig.tick_with(&mut talk, release);

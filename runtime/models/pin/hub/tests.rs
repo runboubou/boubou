@@ -212,6 +212,73 @@ fn tdt_binds_siblings_and_verifies_git_bytes_before_hashing_the_pin() -> Result<
 }
 
 #[test]
+fn zipformer_variants_in_one_folder_are_chosen_by_encoder() -> Result<()> {
+    const LEFT_64: &str = "encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx";
+    const LEFT_128: &str = "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
+    // The second folder lacks a decoder, joiner and tokens.
+    let mut paths = vec!["tokens.txt".to_owned(), format!("partial/{LEFT_64}")];
+    for encoder in [
+        LEFT_64,
+        LEFT_128,
+        // Full precision, another chunk size and an export without a streaming layout.
+        "encoder-epoch-99-avg-1-chunk-16-left-128.onnx",
+        "encoder-epoch-99-avg-1-chunk-16-left-256.int8.onnx",
+        "encoder-epoch-99-avg-1-chunk-32-left-128.int8.onnx",
+        "encoder-epoch-99-avg-1.int8.onnx",
+    ] {
+        paths.extend(["encoder", "decoder", "joiner"].map(|role| encoder.replace("encoder", role)));
+    }
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    let mut metadata = listing(&paths);
+    metadata["siblings"][0] = json!({"rfilename":"tokens.txt","size":10,"blobId":"6d11709f721a890b00847327a4d4de74c46b6bc8"});
+    let get = |url: &str, _| {
+        if url.starts_with("api/") {
+            return Ok(serde_json::to_vec(&metadata)?);
+        }
+        assert_eq!(url, format!("org/Export/raw/{REV}/tokens.txt"));
+        Ok(b"vocabulary".to_vec())
+    };
+    let bare = choice("hf.co/org/Export", &[]);
+    // The shared tokens leave the same choice as the whole repository.
+    for source in [bare.source.clone(), format!("{}/tokens.txt", bare.source)] {
+        let selected = resolve_with(
+            &source,
+            &[],
+            &mut |choices| {
+                let sources: Vec<_> = choices.iter().map(|c| c.source.as_str()).collect();
+                assert_eq!(
+                    sources,
+                    [LEFT_128, LEFT_64].map(|name| format!("hf.co/org/Export@{REV}/{name}"))
+                );
+                Ok(1)
+            },
+            &get,
+        )?;
+        let files: Vec<_> = selected
+            .files
+            .iter()
+            .map(|f| (f.role.as_str(), f.path.as_str()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("encoder", LEFT_64),
+                ("decoder", &LEFT_64.replace("encoder", "decoder")),
+                ("joiner", &LEFT_64.replace("encoder", "joiner")),
+                ("vocab", "tokens.txt"),
+            ]
+        );
+        selected.record()?;
+        let update = bare.for_update(&selected)?;
+        assert_eq!(
+            resolve_with(&update.source, &[], &mut no_choice, &get)?,
+            selected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn kokoro_binds_english_speakers_from_the_graphs_own_bundle() -> Result<()> {
     let mut metadata = listing(&[
         "a/onnx/model_int8.onnx",

@@ -332,6 +332,15 @@ impl Hold {
         })
     }
 
+    /// The audio taken so far into the open hold of `press`. It only grows, unless `restart`
+    /// drops it.
+    pub(in crate::windows) fn taken(&self, press: Press) -> Option<&[i16]> {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.press == press)
+            .then_some(&self.storage.samples)
+    }
+
     /// `now` is the current processing time, monotonic across pushes and polls.
     /// CPAL's stream timestamps describe when the audio was captured and delivered.
     pub fn push<T: SizedSample>(

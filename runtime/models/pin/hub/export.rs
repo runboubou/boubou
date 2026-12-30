@@ -80,7 +80,12 @@ impl<'a> Export<'a> {
                     .push(("tokenizer", format!("{root}tokenizer.json")));
                 kokoro
             }
-            _ => return None,
+            _ => {
+                let siblings = super::super::zipformer_siblings(path)?;
+                let mut zipformer = Self::new("zipformer2", "int8", "encoder", path);
+                zipformer.files.extend(siblings);
+                zipformer
+            }
         };
         export
             .files

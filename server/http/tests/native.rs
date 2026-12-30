@@ -504,6 +504,7 @@ fn detection_and_discovery_name_their_backends() {
         (POCKET, "speech", "xn"),
         (RECOGNIZER, "transcription", "whisper.cpp"),
         ("parakeet-tdt-0.6b-v3", "transcription", "onnxruntime"),
+        ("zipformer2:en", "transcription", "onnxruntime"),
         ("Qwen3.5-4B-Q4_K_M", "generation", "llama.cpp"),
     ] {
         let listed = models["data"].as_array().unwrap();
@@ -524,6 +525,7 @@ fn detection_and_discovery_name_their_backends() {
         if operation == "transcription" {
             let binding = &offer["backends"][0];
             let automatic = &binding["automatic_language_codes"];
+            assert_eq!(binding["incremental"], id == "zipformer2:en");
             assert!(automatic.as_array().unwrap().contains(&json!("en")));
             if id == RECOGNIZER {
                 assert_eq!(binding["language_codes"], *automatic);

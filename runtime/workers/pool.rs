@@ -442,11 +442,40 @@ impl Pool {
             idle_since,
         })
     }
+
+    /// Take a healthy idle worker without starting, stopping or waiting for one.
+    /// A session has already paid for the slot.
+    pub(super) fn acquire_idle(&self, model: &Model) -> Option<Lease<'_>> {
+        let mut entries = self.entries.lock().unwrap();
+        let idle = &mut entries.get_mut(model)?.idle;
+        let (worker, since) = idle.take_if(|(worker, _)| !worker.finished())?;
+        Some(Lease {
+            pool: self,
+            model: model.clone(),
+            worker: Some(worker),
+            idle_since: Some(since),
+        })
+    }
 }
 
 impl Lease<'_> {
     pub fn worker(&self) -> &Server {
         self.worker.as_ref().expect("worker started")
+    }
+
+    /// Free memory can change while a worker is idle.
+    pub(super) fn recheck(
+        self,
+        recovery: Option<budget::Recovery<'_>>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let peak = budget::Peak::new(&self.model, 0);
+        let target = budget::Target::worker(self.worker());
+        if let Err(error) = budget::check(peak, target, recovery, check).and_then(|_| check()) {
+            self.release_unused();
+            return Err(error);
+        }
+        Ok(self)
     }
 
     /// A refusal before dispatch must not leave a new reservation behind.

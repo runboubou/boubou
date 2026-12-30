@@ -2615,7 +2615,7 @@
           },
           "incremental": {
             "type": "boolean",
-            "description": "The model can emit output before inference completes."
+            "description": "For recognition, Realtime can send drafts during capture. File transcription still returns one result. For speech, the voice can produce audio before completing a passage. For generation, text can arrive before the reply completes."
           },
           "tools": {
             "type": "boolean"

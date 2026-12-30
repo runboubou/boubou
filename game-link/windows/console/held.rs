@@ -492,6 +492,10 @@ impl<H: Hands> Held<H> {
     fn settle(&mut self, talk: &mut impl Talk, now: Instant) -> Result<()> {
         let outcome = self.hold.poll(now);
         if matches!(outcome, Outcome::Pending) {
+            // Only while the key is down. After the release the recording follows at once.
+            if let State::Holding(permit, _) = &self.state {
+                talk.preview_hold(&self.hold, permit.press());
+            }
             return Ok(());
         }
         // The hold reports only the press it was last given, which is this one.

@@ -85,6 +85,73 @@ fn a_digest_cannot_authorize_an_unknown_reader_or_change_local_limits() -> Resul
 }
 
 #[test]
+fn a_zipformer_pin_names_one_complete_export() -> Result<()> {
+    let mut manifest = Manifest {
+        reader: "zipformer2".into(),
+        variant: "int8".into(),
+        sources: vec![Origin {
+            repo: "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26".into(),
+            revision: "672fbf1b30579d6585301139bb363f42a0ad4a24".into(),
+        }],
+        files: Vec::new(),
+        voices: Vec::new(),
+    };
+    for (role, path, size, sha256) in [
+        (
+            "encoder",
+            "encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx",
+            71_082_637,
+            "0d072fd4ef956294ba9db9e9a71a541ac70659095ec4934c8453d8b2fe740187",
+        ),
+        (
+            "decoder",
+            "decoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx",
+            1_307_236,
+            "98da299f471e38bb4e1a8df579b8cc9122d6039576a77e357b3c60f17dd83b02",
+        ),
+        (
+            "joiner",
+            "joiner-epoch-99-avg-1-chunk-16-left-64.int8.onnx",
+            259_335,
+            "d944208d660d67c8d72cd2acaeac971fa5ceb8c80e76c1968148846fedd6e297",
+        ),
+        (
+            "vocab",
+            "tokens.txt",
+            5048,
+            "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
+        ),
+    ] {
+        manifest.files.push(Part {
+            role: role.into(),
+            source: 0,
+            path: path.into(),
+            size,
+            sha256: sha256.into(),
+        });
+    }
+    let record = manifest.record()?;
+    assert_eq!(Record::from_pin(&record.pin)?.manifest()?, manifest);
+    for edit in [
+        // The two published variants share decoder and joiner bytes, so only names pair them.
+        (|m: &mut Manifest| m.files[1].path = m.files[1].path.replace("left-64", "left-128"))
+            as fn(&mut Manifest),
+        |m| m.files[3].path = "other/tokens.txt".into(),
+        |m| {
+            for file in &mut m.files {
+                file.path = file.path.replace("chunk-16", "chunk-32");
+            }
+        },
+        |m| m.files[0].size = 128 * MIB + 1,
+    ] {
+        let mut invalid = manifest.clone();
+        edit(&mut invalid);
+        assert!(invalid.record().is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn speaker_labels_and_files_pair_in_order() -> Result<()> {
     let mut m = phonon();
     m.sources.push(Origin {

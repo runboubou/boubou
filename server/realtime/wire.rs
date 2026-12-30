@@ -367,6 +367,12 @@ pub(super) fn encode(Event { request, kind }: Event, outgoing: &mut VecDeque<Mes
         Stopped { item_id, at_ms } => send(
             json!({"type":"input_audio_buffer.speech_stopped","item_id":item_id,"audio_end_ms":at_ms}),
         ),
+        Interim { item_id, text } => send(
+            json!({"type":"conversation.item.input_audio_transcription.interim","item_id":item_id,"content_index":0,"transcript":text}),
+        ),
+        Discarded { item_id } => send(
+            json!({"type":"conversation.item.input_audio_transcription.discarded","item_id":item_id,"content_index":0}),
+        ),
         Transcript {
             item_id,
             text,

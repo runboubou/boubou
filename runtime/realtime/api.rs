@@ -119,6 +119,14 @@ pub enum Output {
         item_id: String,
         at_ms: u64,
     },
+    /// Replace the whole draft, including when the replacement is empty.
+    Interim {
+        item_id: String,
+        text: String,
+    },
+    Discarded {
+        item_id: String,
+    },
     Transcript {
         item_id: String,
         text: String,
