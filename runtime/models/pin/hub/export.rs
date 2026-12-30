@@ -5,8 +5,8 @@ pub(super) struct Export<'a> {
     pub reader: &'static str,
     pub variant: &'static str,
     pub files: Vec<(&'static str, String)>,
-    quant: &'static str,
-    family: Option<&'a str>,
+    quant: Option<u32>,
+    base: Option<&'a str>,
 }
 
 impl<'a> Export<'a> {
@@ -15,19 +15,24 @@ impl<'a> Export<'a> {
             reader,
             variant,
             files: vec![(role, path.into())],
-            quant: "",
-            family: None,
+            quant: None,
+            base: None,
         }
     }
 
-    fn candidate(repo: &Repo, path: &'a str, voices: &[(&str, &str)]) -> Option<Self> {
-        let (dir, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
-        if let Some(stem) = name.strip_suffix(".gguf") {
-            return Self::qwen(repo, path, stem);
+    fn candidate(
+        repo: &Repo,
+        path: &'a str,
+        source: &Source,
+        voices: &[(&str, &str)],
+    ) -> Option<Self> {
+        if let Some((base, label)) = split_gguf(path) {
+            return Self::gguf(path, base, label, path == source.path);
         }
-        if let Some((variant, quant, _)) = super::super::whisper_export(name) {
+        let (dir, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+        if let Some((variant, quant)) = super::super::whisper_export(name) {
             let mut export = Self::new("whisper", variant, "weights", path);
-            export.quant = quant;
+            export.quant = Some(quant);
             return Some(export);
         }
         let tagged = |tag| repo.tags.iter().any(|t| t == tag);
@@ -89,53 +94,98 @@ impl<'a> Export<'a> {
             .then_some(export)
     }
 
-    // The Hub's GGUF summary describes one file. Keep distinct directories, sizes and
-    // fine-tunes separate, even when the repository advertises one architecture.
-    fn qwen(repo: &Repo, path: &'a str, stem: &str) -> Option<Self> {
-        let upper = stem.to_ascii_uppercase();
-        let quant = ["Q4_K_M", "Q5_K_M", "Q8_0"].into_iter().find(|q| {
-            upper
-                .strip_suffix(q)
-                .is_some_and(|p| p.is_empty() || p.ends_with(['-', '.', '_']))
-        })?;
-        let family =
-            path[..path.len() - quant.len() - ".gguf".len()].trim_end_matches(['-', '.', '_']);
-        let lower = family.to_ascii_lowercase();
-        if lower
-            .split(['-', '.', '_', '/', ' '])
-            .any(|s| matches!(s, "ud" | "mmproj" | "imatrix" | "projector" | "adapter"))
+    // Keep the directory, size and fine-tune in the base. Only a quantization label is
+    // stripped, so vendor mixes stay with their model without becoming its default.
+    fn gguf(path: &'a str, base: &'a str, label: &str, exact: bool) -> Option<Self> {
+        let lower = base.to_ascii_lowercase();
+        let tokens: Vec<_> = lower.split(['/', '-', '.', '_', ' ']).collect();
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if matches!(tokens[..], [.., part, "of", count] if number(part) && number(count))
+            || tokens.iter().any(|t| {
+                matches!(*t, "mmproj" | "projector" | "adapter")
+                    || (*t == "imatrix" && label.is_empty() && !exact)
+            })
         {
             return None;
         }
-        let summary = repo.gguf.as_ref();
-        let mut tokens = lower.split(['-', '_', '/', ' ']);
-        match summary.and_then(|gguf| gguf.architecture.as_deref()) {
-            Some("qwen35") => (),
-            None if tokens.clone().any(|s| matches!(s, "qwen3.5" | "qwen35")) => (),
-            _ => return None,
-        }
-        let size = tokens.find(|s| s.ends_with('b') && s.starts_with(|c: char| c.is_ascii_digit()));
-        let variant = match size {
-            Some("0.8b") => "0.8b",
-            Some("2b") => "2b",
-            Some("4b") if quant == "Q4_K_M" => "4b",
-            Some("9b") if quant == "Q4_K_M" => "9b",
-            Some(_) => return None,
-            // A fine-tune can omit the size label. Use the Hub's parameter count
-            // only as a hint for the reader, which still checks the actual tensors.
-            None => match summary?.total? {
-                750_000_000..850_000_000 => "0.8b",
-                1_500_000_000..2_500_000_000 => "2b",
-                3_800_000_000..4_600_000_000 if quant == "Q4_K_M" => "4b",
-                8_500_000_000..9_500_000_000 if quant == "Q4_K_M" => "9b",
-                _ => return None,
-            },
-        };
-        let mut export = Self::new("qwen35", variant, "weights", path);
-        export.quant = quant;
-        export.family = Some(family);
+        let mut export = Self::new("gguf", "", "weights", path);
+        export.quant = file_type(label);
+        export.base = Some(base);
         Some(export)
     }
+}
+
+/// The llama.h `general.file_type` for a conventional quantization name.
+pub(super) fn file_type(label: &str) -> Option<u32> {
+    Some(match label.to_ascii_uppercase().as_str() {
+        "F32" | "FP32" => 0,
+        "F16" | "FP16" => 1,
+        "Q4_0" => 2,
+        "Q4_1" => 3,
+        "Q8_0" => 7,
+        "Q5_0" => 8,
+        "Q5_1" => 9,
+        "Q2_K" => 10,
+        "Q3_K_S" => 11,
+        "Q3_K_M" => 12,
+        "Q3_K_L" => 13,
+        "Q4_K_S" => 14,
+        "Q4_K_M" => 15,
+        "Q5_K_S" => 16,
+        "Q5_K_M" => 17,
+        "Q6_K" => 18,
+        "IQ2_XXS" => 19,
+        "IQ2_XS" => 20,
+        "Q2_K_S" => 21,
+        "IQ3_XS" => 22,
+        "IQ3_XXS" => 23,
+        "IQ1_S" => 24,
+        "IQ4_NL" => 25,
+        "IQ3_S" => 26,
+        "IQ3_M" => 27,
+        "IQ2_S" => 28,
+        "IQ2_M" => 29,
+        "IQ4_XS" => 30,
+        "IQ1_M" => 31,
+        "BF16" => 32,
+        "TQ1_0" => 36,
+        "TQ2_0" => 37,
+        "MXFP4_MOE" => 38,
+        "NVFP4" => 39,
+        "Q1_0" => 40,
+        "Q2_0" => 41,
+        _ => return None,
+    })
+}
+
+/// Split a GGUF path into its model and longest trailing quantization label, if any.
+pub(super) fn split_gguf(path: &str) -> Option<(&str, &str)> {
+    let (stem, extension) = path.rsplit_once('.')?;
+    if !extension.eq_ignore_ascii_case("gguf") {
+        return None;
+    }
+    let start = std::iter::once(0)
+        .chain(stem.match_indices(['/', '-', '.', '_']).map(|(i, _)| i + 1))
+        .find(|&i| stem.len() - i <= 24 && quant_label(&stem[i..]))
+        .unwrap_or(stem.len());
+    let (base, label) = stem.split_at(start);
+    Some((base.trim_end_matches(['-', '.', '_']), label))
+}
+
+/// Include vendor mixes such as `UD-Q4_K_XL`, `Q4_K_L` and `Q4_0_4_4`.
+fn quant_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    let mix = lower
+        .strip_prefix("ud")
+        .and_then(|s| s.strip_prefix(['-', '.', '_']))
+        .unwrap_or(&lower);
+    file_type(mix).is_some()
+        || mix.split_once('_').is_some_and(|(bits, rest)| {
+            matches!(bits.as_bytes(), [b'q', b'1'..=b'8'])
+                && rest
+                    .split('_')
+                    .all(|s| matches!(s, "k" | "s" | "m" | "l" | "xl" | "0" | "4" | "8"))
+        })
 }
 
 pub(super) fn select<'a>(
@@ -146,9 +196,9 @@ pub(super) fn select<'a>(
 ) -> Result<Export<'a>> {
     let mut options: Vec<_> = repo
         .paths()
-        .filter_map(|path| Export::candidate(repo, path, voices))
+        .filter_map(|path| Export::candidate(repo, path, source, voices))
         .filter(|e| e.files.iter().any(|(_, p)| source.matches(p)))
-        .filter(|e| source.quant.as_ref().is_none_or(|q| e.quant == q))
+        .filter(|e| source.quant.is_none_or(|q| e.quant == Some(q)))
         .filter(|e| voices.is_empty() || matches!(e.reader, "kokoro" | "phonon"))
         .collect();
 
@@ -158,11 +208,11 @@ pub(super) fn select<'a>(
     if options.len() == 1 {
         return Ok(options.remove(0));
     }
-    if first.family.is_some() && options.iter().all(|e| e.family == first.family) {
+    if first.base.is_some() && options.iter().all(|e| e.base == first.base) {
         let mut defaults = options
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.quant == "Q4_K_M");
+            .filter(|(_, e)| e.quant == file_type("Q4_K_M"));
         if let (Some((index, _)), None) = (defaults.next(), defaults.next()) {
             return Ok(options.remove(index));
         }

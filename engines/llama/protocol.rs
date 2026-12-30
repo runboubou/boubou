@@ -12,6 +12,9 @@ pub fn ready(cuda: bool) -> &'static [u8] {
     }
 }
 pub const MAX_PROMPT: usize = 2 << 20;
+pub const PROBE_MEMORY: u64 = 1 << 30;
+pub const PROBE_READY: &[u8] = b"gguf/1 ready\n";
+pub const PROBE_INVALID: &[u8] = b"gguf/1 invalid\n";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prompt {

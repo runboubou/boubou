@@ -542,6 +542,7 @@ impl ResultPart {
             Self::MissingFiles => "missing_files",
             Self::Busy => "busy",
             Self::Incompatible => "unsupported_model",
+            Self::InvalidInput => "invalid_value",
             _ => "inference_failed",
         }
     }

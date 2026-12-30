@@ -310,3 +310,33 @@ fn malformed_histories_never_reach_a_worker() {
         assert_eq!(generation.to_string(), reason, "{:?}", prompt.messages);
     }
 }
+
+#[test]
+fn text_only_models_refuse_functions_before_a_worker() {
+    let pin = crate::test_support::gguf().record().unwrap().pin;
+    let Ok(Model::Generation(model)) = Model::resolve_pin("generation", &pin, None) else {
+        panic!("expected a text model")
+    };
+    let runtime = Runtime::new(&std::env::temp_dir().join("unused-boubou-cache"), true);
+    let refused = |prompt: &Prompt| {
+        runtime
+            .generate(&model, prompt, |_| panic!(), &|| panic!("started a worker"))
+            .unwrap_err()
+            .to_string()
+    };
+    let mut prompt = chat(vec![text("user")]);
+    prompt.tools = vec![json!({"type":"function","name":"read"})];
+    for choice in ["auto", "none", "required"] {
+        prompt.tool_choice = choice.into();
+        assert_eq!(refused(&prompt), "Invalid tools");
+    }
+    prompt.tools.clear();
+    assert_eq!(refused(&prompt), "Invalid tool_choice");
+    assert_eq!(
+        refused(&chat(vec![calls(&["a"]), output("a")])),
+        "This model does not support function calls"
+    );
+    for choice in ["auto", "none"] {
+        assert_eq!(validate_tools(&model, &[], &choice.into()), Ok(()));
+    }
+}

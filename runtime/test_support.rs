@@ -271,3 +271,24 @@ pub fn serve_sequence(responses: &[&'static str]) -> (String, thread::JoinHandle
     });
     (url, worker)
 }
+
+/// An unlisted text-only binding for tests that need no real weights.
+pub fn gguf() -> crate::models::pin::Manifest {
+    use crate::models::pin::{Manifest, Origin, Part};
+    Manifest {
+        reader: "gguf".into(),
+        variant: "llama:131072:2048:16:32:8:64:64:128256:15:1:1".into(),
+        sources: vec![Origin {
+            repo: "test/export".into(),
+            revision: "a".repeat(40),
+        }],
+        files: vec![Part {
+            role: "weights".into(),
+            source: 0,
+            path: "model-Q4_K_M.gguf".into(),
+            size: 4,
+            sha256: crate::digest::sha256(&b"gguf"[..]).unwrap(),
+        }],
+        voices: vec![],
+    }
+}

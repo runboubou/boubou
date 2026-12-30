@@ -1,4 +1,4 @@
-use super::{Invalid, Origin, Part, valid_path, valid_repo, valid_revision};
+use super::{Invalid, Origin, Part, export::file_type, valid_path, valid_repo, valid_revision};
 use crate::digest::{hex, sha256};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -18,7 +18,8 @@ pub(super) struct Source {
     pub repo: String,
     revision: Option<String>,
     pub path: String,
-    pub quant: Option<String>,
+    /// The llama.h file type, shared by GGML and GGUF exports.
+    pub quant: Option<u32>,
     scope: Scope,
 }
 
@@ -40,27 +41,23 @@ impl Source {
         };
         let (owner, rest) = name.split_once('/').context(FORMAT)?;
         let (repo, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        let (repo, quant) = repo.split_once(':').map_or((repo, None), |(repo, q)| {
-            (repo, Some(q.to_ascii_uppercase()))
-        });
+        let (repo, quant) = repo
+            .split_once(':')
+            .map_or((repo, None), |(repo, q)| (repo, Some(q)));
         let (repo, mut revision) = repo
             .split_once('@')
             .map_or((repo, None), |(repo, r)| (repo, Some(r)));
         let repo = format!("{owner}/{repo}");
         ensure!(valid_repo(&repo), "{FORMAT}");
-        if let Some(q) = &quant {
-            ensure!(
-                matches!(
-                    q.as_str(),
-                    "Q4_K_M" | "Q5_K_M" | "Q8_0" | "Q5_0" | "Q5_1" | "F16"
-                ),
-                "Unsupported quantization. Select an exact supported file."
-            );
-            ensure!(
-                tail.is_empty(),
-                "Use a repository quantization or an exact path."
-            );
-        }
+        let quant = quant
+            .map(|q| {
+                ensure!(
+                    tail.is_empty(),
+                    "Use a repository quantization or an exact path."
+                );
+                file_type(q).context("Unsupported quantization. Select an exact supported file.")
+            })
+            .transpose()?;
         let (path, scope) = if web && !tail.is_empty() {
             ensure!(revision.is_none(), "{FORMAT}");
             let (page, tail) = tail.split_once('/').context(FORMAT)?;
@@ -161,7 +158,6 @@ impl Source {
                 revision: listing.sha,
             },
             files,
-            gguf: listing.gguf,
             tags: listing.tags,
         })
     }
@@ -173,16 +169,9 @@ struct Listing {
     sha: String,
     private: bool,
     gated: serde_json::Value,
-    gguf: Option<Gguf>,
     #[serde(default)]
     tags: Vec<String>,
     siblings: Vec<Blob>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Gguf {
-    pub architecture: Option<String>,
-    pub total: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -202,7 +191,6 @@ struct Lfs {
 
 pub(super) struct Repo {
     pub origin: Origin,
-    pub gguf: Option<Gguf>,
     pub tags: Vec<String>,
     files: BTreeMap<String, Blob>,
 }

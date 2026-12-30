@@ -202,7 +202,9 @@ Disable automatic client retries. Only an explicit `409 busy` from
 `/v1/models/prepare` permits bounded backoff. Preserve HTTP errors and terminal
 codes. A `cancelled` record carries `cancelled`. A `failed` record carries
 `download_failed`, `insufficient_space`, `verification_failed`,
-`runner_unavailable`, `unsupported_model` or `shutting_down`. After refusal,
+`runner_unavailable`, `unsupported_model`, `insufficient_capacity`, `busy` or
+`shutting_down`. A new GGUF can need temporary memory for the reader check.
+After refusal,
 cancellation, failure or loss of the stream before a terminal record, wait for
 a deliberate retry of the selection alone. A lost response can hide a
 cancellation.
@@ -567,7 +569,9 @@ characters.
   reply with a heard prefix skip it. Each request uses its session setting
   for all retained turns. Omit the field to keep it. Send `null` or a blank
   string to clear it.
-- **Use tools.** Supply function definitions in `session.tools` or with one
+- **Use tools.** Choose a model with function support. A [text-only GGUF](../runtime/models/README.md#gguf-text)
+  rejects tool offers, required calls and function exchanges before dispatch.
+  An empty tool list with `"auto"` or `"none"` is valid. Supply function definitions in `session.tools` or with one
   response. Set `tool_choice` to `"auto"`, `"none"`, `"required"` or a named
   function. Read completed `function_call` items only in `response.output`
   of `response.done`. A successful generation can return the whole verified

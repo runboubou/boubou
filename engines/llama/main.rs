@@ -1,14 +1,18 @@
 //! Private text generation worker.
+mod alloc;
 #[path = "../frames.rs"]
 mod frames;
 mod gguf;
+#[path = "../limit.rs"]
+mod limit;
+mod model;
 mod protocol;
-mod qwen35;
 #[path = "../worker.rs"]
 mod worker;
 
 fn main() -> std::process::ExitCode {
     use anyhow::Context;
+    use model::Reader;
     use protocol::{Output, Prompt};
     worker::main(|| {
         let mut args = worker::arguments();
@@ -18,21 +22,49 @@ fn main() -> std::process::ExitCode {
         let cuda = args.next().context("Missing placement")?.parse()?;
         let expected = if worker::pinned() {
             Some((
-                args.next().context("Missing variant")?,
-                args.next()
-                    .context("Missing quantization")?
-                    .parse::<u32>()?,
+                args.next().context("Missing reader")?,
+                args.next().context("Missing GGUF variant")?,
             ))
         } else {
             None
         };
         let path = worker::asset(&mut args, false)?.0;
         anyhow::ensure!(args.next().is_none(), "Unexpected generation resource");
-        if let Some((variant, quant)) = expected {
-            let stored = gguf::inspect(&mut std::fs::File::open(&path)?, &variant)?;
-            anyhow::ensure!(stored == quant, "Unexpected GGUF quantization");
+        let reader = if let Some((kind, variant)) = expected {
+            let mut file = std::fs::File::open(&path)?;
+            if matches!(kind.as_str(), "text" | "probe") {
+                let layout = gguf::layout(&mut file)?;
+                anyhow::ensure!(
+                    !cuda && layout.context == maximum && layout == gguf::Layout::parse(&variant)?,
+                    "Unexpected GGUF layout"
+                );
+                if kind == "probe" {
+                    limit::memory(protocol::PROBE_MEMORY)?;
+                    Reader::Probe
+                } else {
+                    Reader::Text
+                }
+            } else {
+                let stored = gguf::inspect(&mut file, &kind)?;
+                anyhow::ensure!(
+                    stored == variant.parse::<u32>()?,
+                    "Unexpected GGUF quantization"
+                );
+                Reader::Qwen
+            }
+        } else {
+            Reader::Catalog(billions)
+        };
+        let model = model::Model::load(&path, maximum, cuda, reader);
+        if reader == Reader::Probe {
+            let status = if model.is_ok() {
+                protocol::PROBE_READY
+            } else {
+                protocol::PROBE_INVALID
+            };
+            return worker::serve(status, 0, |_, _| anyhow::bail!("Inspection only"));
         }
-        let model = qwen35::Model::load(&path, maximum, billions, cuda, worker::pinned())?;
+        let model = model?;
         let mut generator = model.generator(initial)?;
         worker::serve(
             protocol::ready(cuda),

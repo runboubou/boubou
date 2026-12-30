@@ -75,6 +75,11 @@ alias or a canonical `bb1.` pin from `boubou pin` in the
 model, set `voice` to one of its declared speaker labels or omit `voice` to use
 the first declared speaker.
 
+A [text-only GGUF](../runtime/models/README.md#gguf-text) can answer dialogue
+without tools. Keep function offers and exchanges out of those requests.
+A first-time reader check can report `waiting_for_memory`. Keep the same
+load alive to let preparation resume.
+
 Keep each record within 64 KiB and the full opening frame within 4 MiB.
 The host checks the 128 KiB response limit before preparation. Once ready,
 `state.session` echoes a pinned stage's 47-character `bd1.` ID. Check it

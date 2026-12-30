@@ -323,6 +323,23 @@ fn paused_pins_stop_at_files_ready_and_a_direct_load_echoes_only_ids() {
     let (pending, models, _operation) = group.prepare(false).unwrap();
     assert_eq!(pending, host);
     assert_eq!(models.fields()["llm"], llm.id);
+    // A reader probe can hit pressure in either queue, even with all files cached.
+    for (cause, status, local_only) in [
+        (Unavailable::Capacity, "waiting_for_memory", true),
+        (Unavailable::Busy, "busy", false),
+    ] {
+        let game = group.file_game(&host).unwrap();
+        assert!(game.admission_refused(&anyhow::Error::new(cause).context("reader")));
+        poll(&mut group, &activity);
+        assert_eq!(answer(&folder, "S", status), host);
+        assert_eq!(group.waiting_for_memory(), status == "waiting_for_memory");
+        assert!(group.retries().is_empty());
+        assert!(group.prepare(false).is_none() && group.prepare(true).is_none());
+        let binding = group.file_game(&host).unwrap().binding.as_mut().unwrap();
+        assert!(!binding.retried);
+        binding.deferred.as_mut().unwrap().0 -= HEARTBEAT;
+        assert_eq!(group.prepare(local_only).unwrap().0, host);
+    }
     group.finish_files(&host, Waiting::FilesReady).unwrap();
     poll(&mut group, &activity);
     assert_eq!(answer(&folder, "S", "files_ready"), host);

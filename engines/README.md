@@ -12,7 +12,7 @@
 | Detection | `smart-turn:3.2` | `onnxruntime` | `boubou-onnx` | Turn completion probability from the last eight seconds |
 | Transcription | `whisper-tiny`, `whisper-base`, `whisper-large-v3-turbo` | `whisper.cpp` | `boubou-whisper` | Final text with an optional language hint |
 | Transcription | `parakeet-tdt-0.6b-v3` | `onnxruntime` | `boubou-onnx` | Final text with automatic language detection |
-| Generation | `Qwen3.5-4B-Q4_K_M` and other listed checkpoints | `llama.cpp` | `boubou-llama` | Text deltas and completed function calls |
+| Generation | Built-in Qwen3.5 or a [compatible GGUF](../runtime/models/README.md#gguf-text) | `llama.cpp` | `boubou-llama` | Text deltas. Qualified Qwen3.5 bindings also return function calls. |
 | Speech | `pocket-tts:english_2026-10` | `xn` | `boubou-pocket` | English speech in the selected voice, default `alba` |
 | Speech | `phonon:31m-en` | `xn` | `boubou-pocket` | Incremental English speech, default `Zoey` |
 | Speech | `mms-tts:eng` | `onnxruntime` | `boubou-onnx` | English speech, voice `eng` |
@@ -83,7 +83,7 @@ For a curated default or a new reader, follow these steps. Name model-specific f
 2. **Verify and load.** [Preparation](../runtime/models/cache/mod.rs) verifies the assets and opens read-only descriptors.
    For a new worker family, define its executable and readiness message in [launch](../runtime/workers/launch.rs).
    [Workers](worker.rs) check the bytes they consume. Keep format checks with [Whisper](whisper/recognition.rs),
-   [Parakeet](onnx/parakeet.rs), [Qwen3.5](llama/qwen35.rs) or [Pocket](pocket/main.rs). A new tokenizer, decoder or voice format needs a matching implementation.
+   [Parakeet](onnx/parakeet.rs), [GGUF](llama/gguf.rs) or [Pocket](pocket/main.rs). A new tokenizer, decoder or voice format needs a matching implementation.
 3. **Exercise the public path.** Test discovery, missing or corrupt files, incompatible exports, a clean download and offline inference.
    Compare standalone and session selections. Add fixtures beside the [asset checks](../runtime/models/catalog/tests/mod.rs).
 

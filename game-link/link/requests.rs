@@ -535,8 +535,11 @@ impl Binding {
                         return reject(self, refusal("invalid_request", field));
                     }
                 };
-                if self.setup.as_ref().unwrap().models.llm.is_none() {
+                let Some(model) = &self.setup.as_ref().unwrap().models.llm else {
                     return reject(self, refusal("invalid_request", "llm"));
+                };
+                if !item.supported_by(model) {
+                    return reject(self, refusal("invalid_request", "item"));
                 }
                 if after
                     .as_deref()

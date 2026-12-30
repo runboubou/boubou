@@ -32,6 +32,13 @@ impl std::fmt::Display for Invalid {
 
 impl std::error::Error for Invalid {}
 
+/// The `general.file_type` that a conventional GGUF filename promises. A vendor mix
+/// such as `UD-Q4_K_M` or `Q4_K_L` promises none.
+pub(super) fn gguf_quant(path: &str) -> Option<u32> {
+    let (_, label) = export::split_gguf(path)?;
+    export::file_type(label)
+}
+
 type Choose<'a> = dyn FnMut(&[Choice]) -> Result<usize> + 'a;
 
 /// Offer choices on ambiguity. The caller owns their display, quoting and all terminal I/O.

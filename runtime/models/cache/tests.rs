@@ -2,6 +2,87 @@ use super::*;
 use crate::activity::{Activity, Source};
 use std::env;
 
+#[cfg(unix)]
+#[test]
+fn a_new_text_record_needs_an_explicit_isolated_probe_result() -> Result<()> {
+    use crate::{
+        Cancelled,
+        models::pin::{self, Incompatible},
+        test_support::{isolated_host, write_program},
+    };
+    if !pin::supported() {
+        return Ok(());
+    }
+    let Some(dir) = isolated_host()? else {
+        return Ok(());
+    };
+    let host = crate::Runtime::new(&dir, true);
+    let inventory = &host.executor.files;
+    let manifest = crate::test_support::gguf();
+    let digest = &manifest.files[0].sha256;
+    let variant = &manifest.variant;
+    let path = inventory.root.join("blobs").join(digest);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, b"gguf")?;
+    let record = manifest.record()?;
+    let model = record.model(None, None)?;
+    let worker = dir.join("boubou-llama");
+    // Exercise the boundary after host inspection. The fake reader checks
+    // the handle and launch arguments, without loading weights.
+    let prepare = |reply: &str, check: &dyn Fn() -> Result<()>| {
+        write_program(
+            &worker,
+            &format!(
+                r#"#!/bin/sh
+[ "$1" = --bb1 ] && [ "$6" = probe ] && [ "$7" = '{variant}' ] &&
+[ "$8" = "$BOUBOU_MODEL_FDS" ] && [ "$9" = 4 ] && [ "${{10}}" = '{digest}' ] &&
+[ "$(cat /dev/fd/$8)" = gguf ] || exit 1
+printf 'bb1\n{reply}' >&4
+[ '{reply}' != 'gguf/1 ' ] || : > "$0.partial"
+read -r line <&4
+"#
+            ),
+        );
+        let pending = records::Pending::begin(
+            &inventory.root,
+            std::slice::from_ref(&model),
+            Duration::ZERO,
+            check,
+        )?;
+        let files = [(model.assets()[0], fs::File::open(&path)?)];
+        inventory.probe_new(&model, &files, &|m, file| {
+            host.executor.probe(m, file, check)
+        })?;
+        pending.publish(check)
+    };
+    let rejected = prepare("gguf/1 invalid\n", &|| Ok(())).unwrap_err();
+    assert!(rejected.is::<Incompatible>() && rejected.is::<Model>());
+    let wrong = prepare("llama/4\n", &|| Ok(())).unwrap_err();
+    assert!(!wrong.is::<Incompatible>() && wrong.is::<Model>());
+    let partial = dir.join("boubou-llama.partial");
+    let reservation = dirs::data_local_dir().unwrap().join("boubou/workers/0");
+    let cancel = prepare("gguf/1 ", &|| {
+        if partial.exists() {
+            assert!(fs2::FileExt::try_lock_exclusive(&fs::File::open(&reservation)?).is_err());
+            anyhow::bail!(Cancelled);
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(cancel.is::<Cancelled>());
+    fs2::FileExt::try_lock_exclusive(&fs::File::open(&reservation)?)?;
+    assert!(records::ids(&inventory.root)?.is_empty());
+    let error = host.verify(&model, &|| Ok(())).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(InferenceError::MissingFiles)
+    ));
+    prepare("gguf/1 ready\n", &|| Ok(()))?;
+    assert_eq!(records::load(&inventory.root, &record.id)?, record);
+    // A verified local selection does not need another probe.
+    prepare("gguf/1 invalid\n", &|| Ok(()))
+}
+
 #[test]
 fn progress_counts_a_matching_pin_in_another_snapshot_only_when_complete() -> Result<()> {
     use crate::models::catalog::{Selection, reference};

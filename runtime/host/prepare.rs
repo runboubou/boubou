@@ -4,7 +4,7 @@ use crate::{
     Runtime,
     activity::{Operation, Preparing, Transition},
     models::{
-        cache::{Access, Inventory, Missing, Recheck},
+        cache::{Access, Missing, Recheck},
         catalog::Model,
         pin::Record,
     },
@@ -47,9 +47,14 @@ impl Runtime {
             Mode::Offline => (Access::Inspect, Duration::from_secs(300)),
             Mode::Online => (Access::Download, Duration::from_secs(300)),
         };
-        self.executor
-            .files
-            .stage(model, bundle, access, wait, check)
+        self.executor.files.stage(
+            model,
+            bundle,
+            access,
+            wait,
+            &|m, file| self.executor.probe(m, file, check),
+            check,
+        )
     }
 
     pub fn record(&self, id: &str) -> Result<Record> {
@@ -67,16 +72,21 @@ impl Runtime {
     }
 
     /// Inspect this host without authorizing transfers, repairing cache entries
-    /// or retaining the loaded model.
+    /// or launching a worker.
     pub fn verify(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         Executor::check_runner(model, check)?;
+        // A digest can be cached even when the native probe refused the file.
+        // Only a published binding has passed that check on this host.
+        if matches!(model, Model::Generation(b) if b.text_only()) {
+            self.record(model.id())?;
+        }
         self.executor
             .files
             .open(model, Access::Inspect, Duration::ZERO, check)?;
         Ok(())
     }
 
-    /// Verify the requested files, without reserving a worker or a session.
+    /// Verify the requested files, retaining no worker or session.
     pub fn prepare_for(
         &self,
         models: &[Model],
@@ -88,7 +98,7 @@ impl Runtime {
             for model in models {
                 Executor::check_runner(model, check).with_context(|| model.clone())?;
             }
-            prepare_files(&self.executor.files, models, operation, check)
+            prepare_files(&self.executor, models, operation, check)
         });
         operation.end_preparation();
         result
@@ -96,11 +106,12 @@ impl Runtime {
 }
 
 fn prepare_files(
-    files: &Inventory,
+    executor: &Executor,
     models: &[Model],
     operation: &Operation,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    let files = &executor.files;
     let mut grant = Missing::default();
     let mut retry: Option<Recheck> = None;
     let mut pending = None;
@@ -141,7 +152,13 @@ fn prepare_files(
             check()?;
             operation.check_ticket(ticket)
         };
-        match files.prepare_files(models, &grant, retry.as_ref(), &current) {
+        match files.prepare_files(
+            models,
+            &grant,
+            retry.as_ref(),
+            &|m, file| executor.probe(m, file, &current),
+            &current,
+        ) {
             Ok(Some(needed)) => {
                 if operation.commit(ticket, Transition::Consent(needed.bytes()))? {
                     pending = Some(needed);

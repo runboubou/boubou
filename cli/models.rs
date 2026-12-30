@@ -206,7 +206,9 @@ pub fn doctor(selection: Selection, cache: &Path) -> Result<()> {
         writeln!(
             report,
             "Model: {} · {}/{}",
-            record.id, manifest.reader, manifest.variant
+            record.id,
+            manifest.reader,
+            manifest.variant.split(':').next().unwrap_or_default()
         )?;
         match &model {
             Ok(model) => writeln!(
@@ -244,6 +246,14 @@ pub fn doctor(selection: Selection, cache: &Path) -> Result<()> {
             model.operation(),
             model.backend()
         )?;
+    }
+    if let Ok(Model::Generation(binding)) = &model {
+        let chat = if binding.text_only() {
+            "text only"
+        } else {
+            "text and function calls"
+        };
+        writeln!(report, "Chat: {chat}")?;
     }
     write(report.into_bytes())?;
     let model = model?;

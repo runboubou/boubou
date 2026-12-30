@@ -1,7 +1,7 @@
 //! Check the bytes in the verified handles before storing a selection.
 //! Workers repeat the relevant checks on their own handles before native load.
 #[path = "../../../engines/llama/gguf.rs"]
-mod gguf;
+pub(super) mod gguf;
 #[path = "../../../engines/onnx/inspect.rs"]
 mod onnx;
 #[path = "../../../engines/pocket/phonon.rs"]
@@ -58,6 +58,10 @@ pub(crate) fn files(
         })
     };
     match manifest.reader.as_str() {
+        "gguf" => {
+            let layout = gguf::layout(&mut files[0].1).context(Incompatible)?;
+            ensure!(layout.variant() == manifest.variant, Incompatible);
+        }
         "qwen35" => {
             let quant = gguf::inspect(&mut files[0].1, &manifest.variant).context(Incompatible)?;
             ensure!(
@@ -71,7 +75,7 @@ pub(crate) fn files(
                 whisper::scan(std::io::BufReader::new(&mut *file), &manifest.variant)
                     .context(Incompatible)?;
             file.rewind()?;
-            if let Some((variant, _, kind)) = super::whisper_export(&manifest.files[0].path) {
+            if let Some((variant, kind)) = super::whisper_export(&manifest.files[0].path) {
                 ensure!(
                     variant == manifest.variant && precision == kind,
                     Incompatible

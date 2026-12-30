@@ -235,6 +235,10 @@ impl Request<'_, '_> {
             Err(error) if error.is::<boubou_runtime::Cancelled>() && !self.desk.closing() => {
                 json!({"state": "cancelled", "code": "cancelled"})
             }
+            Err(error) if error.is::<Unavailable>() => {
+                let (_, cause) = self.problem(&error);
+                json!({"state": "failed", "code": cause["code"]})
+            }
             Err(error) => {
                 let code = if error.is::<boubou_runtime::Cancelled>() {
                     "shutting_down"

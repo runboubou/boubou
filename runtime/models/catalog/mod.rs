@@ -9,6 +9,7 @@ mod voices;
 use detection::DETECTORS;
 pub(crate) use detection::EARSHOT;
 pub use detection::{DETECTOR, DETECTOR_BACKEND, Detector, detection};
+pub(super) use generation::gguf;
 use generation::{GENERATORS, generators};
 pub use generation::{TokenBudget, generation};
 use recognition::RECOGNIZERS;
@@ -32,7 +33,7 @@ pub(crate) struct Asset<T = &'static str> {
 }
 
 impl Asset<String> {
-    fn borrowed(&self) -> Asset<&str> {
+    pub(super) fn borrowed(&self) -> Asset<&str> {
         Asset {
             path: &self.path,
             size: self.size,
@@ -65,33 +66,27 @@ impl std::fmt::Debug for Pin {
 
 /// A reader profile and the exact export selected by the caller. Cloning
 /// keeps the files alive without sharing mutable speaker selection.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct Bound<T: 'static> {
-    profile: &'static T,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Bound<T> {
+    profile: T,
     pin: Option<Arc<Pin>>,
     speaker: usize,
-}
-
-impl<T> Clone for Bound<T> {
-    fn clone(&self) -> Self {
-        Self {
-            pin: self.pin.clone(),
-            ..*self
-        }
-    }
 }
 
 impl<T> std::ops::Deref for Bound<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.profile
+        &self.profile
     }
 }
 
 impl<T> Bound<T> {
-    pub(crate) const fn builtin(profile: &'static T) -> Self {
+    pub(crate) const fn builtin(profile: &T) -> Self
+    where
+        T: Copy,
+    {
         Self {
-            profile,
+            profile: *profile,
             pin: None,
             speaker: 0,
         }
@@ -102,7 +97,7 @@ impl<T> Bound<T> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Recognizer {
     model: &'static str,
     pub backend: &'static str,
@@ -117,7 +112,7 @@ pub(crate) enum Decoder {
     Parakeet,
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LanguageModel {
     model: &'static str,
     pub backend: &'static str,
@@ -125,14 +120,14 @@ pub struct LanguageModel {
     pub(crate) billions: u32,
     pub(crate) cuda: bool,
     pub defaults: TokenBudget,
-    weights: Asset,
+    qwen35: Option<Asset>,
     peak: u64,
     kv_bytes: u64,
 }
 
 /// The hardware order is fixed by this build. Capabilities and cache state
 /// never participate in selection.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Speech {
     model: &'static str,
     pub backend: &'static str,
@@ -330,7 +325,7 @@ impl Model {
         match self {
             Self::Speech(b) => b.files.iter().chain(&b.state).copied().collect(),
             Self::Recognition(b) => b.files.to_vec(),
-            Self::Generation(b) => vec![b.weights],
+            Self::Generation(b) => b.qwen35.into_iter().collect(),
             Self::Reference(b) => b.files.to_vec(),
             Self::Detector(b) => b.weights.into_iter().collect(),
         }
@@ -354,7 +349,7 @@ impl Model {
                 }
             }
         };
-        if self.pin().is_none() {
+        if self.pin().is_none() || matches!(self, Self::Generation(b) if b.text_only()) {
             return peak;
         }
         // Compare only the bytes that actually reach the worker. The speaker

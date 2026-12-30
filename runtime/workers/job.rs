@@ -197,13 +197,15 @@ impl<'a> Job<'a> {
                     receive(socket, &mut message, &mut active)?;
                     ensure!(parse(message) == (id, IDLE), "Missing worker reset");
                     if size == INVALID_INPUT {
-                        ensure!(
-                            !self.produced && self.resize.is_none(),
-                            InferenceError::Failed
-                        );
-                        if lease.idle_since.is_some() {
-                            lease.release();
+                        ensure!(!self.produced, InferenceError::Failed);
+                        // A rejected template leaves the previous context intact.
+                        // The idle receipt makes it safe to undo tentative growth.
+                        if let Some((old, new)) = self.resize
+                            && old < new
+                        {
+                            budget::shrink(lease.worker().reservation(), old)?;
                         }
+                        lease.release_unused();
                         return Err(InferenceError::InvalidInput.into());
                     }
                     ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
@@ -288,6 +290,15 @@ mod tests {
             Some((old, 80)),
         );
         assert!(start.is_err());
+        assert_eq!(budget::read_peak(&reader)?, 40);
+        let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
+        let old = grow(&lease, 80)?;
+        let mut rejected = Job::start(lease, b"reject", &|| Ok(()), Some((old, 80)))?;
+        let error = rejected.next(&mut [], false, &|| Ok(())).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(InferenceError::InvalidInput)
+        ));
         assert_eq!(budget::read_peak(&reader)?, 40);
         for (size, cancelled, charged) in [
             (80, true, 80),

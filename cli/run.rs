@@ -117,7 +117,7 @@ impl Run {
     }
 
     fn infer(
-        self,
+        mut self,
         runtime: &Runtime,
         cache: &Path,
         out: &mut Emit<'_>,
@@ -132,13 +132,33 @@ impl Run {
                 "Give the speaker a name with --voice NAME=hf.co/owner/repo/voices/ID.safetensors."
             ));
         }
+        let mut first = None;
         let trial = if pin::is_hub_source(source) || external {
             ensure!(
                 !self.offline,
                 Usage::new("Offline mode requires a built-in model, @file or pinned ID.")
             );
             let prompt = self.input.as_deref() != Some(OsStr::new("-"));
-            let manifest = pin::resolve_hub("run", source, self.voice.as_slice(), prompt, check)?;
+            let mut manifest =
+                pin::resolve_hub("run", source, self.voice.as_slice(), prompt, check)?;
+            if manifest.reader == "gguf" {
+                ensure!(self.output.is_none(), SPEECH_ONLY);
+                ensure!(
+                    backend.is_none_or(|value| value == "llama.cpp"),
+                    Usage::new("Unsupported backend for this model.")
+                );
+                let summary = pin::summary(&manifest);
+                let proceed = runtime.prepare_gguf(&mut manifest, check, |selection| {
+                    first = chat::first(selection, self.input.take(), check)?;
+                    if first.is_some() {
+                        stderr(summary)?;
+                    }
+                    Ok(first.is_some())
+                })?;
+                if !proceed {
+                    return Ok(());
+                }
+            }
             // Hub resolution binds the requested voice as the default. A label
             // or source expression is not the worker's speaker identifier.
             voice = None;
@@ -177,8 +197,7 @@ impl Run {
         // An online Runtime only loads prepared pins. An offline one verifies local files
         // at launch, including the desktop app's. Validate each operation's input and
         // destination first, including the first interactive chat turn.
-        let mut started = false;
-        let mut prepare = || -> Result<()> {
+        let prepare = || -> Result<()> {
             if let Some(manifest) = &trial {
                 stderr(pin::summary(manifest))?;
             }
@@ -186,7 +205,6 @@ impl Run {
             if record.is_some() && !self.offline {
                 runtime.prepare(&model, check)?;
             }
-            started = true;
             Ok(())
         };
         match &model {
@@ -240,19 +258,22 @@ impl Run {
                 out(format!("{result}\n").into_bytes())?;
             }
             Model::Generation(llm) => {
-                chat::chat(
-                    Selection::from(llm.clone()),
-                    self.input,
-                    out,
-                    check,
-                    |selection| {
-                        prepare()?;
-                        runtime.open(selection, check)
-                    },
-                )?;
+                let selection = Selection::from(llm.clone());
+                let first = if let Some(ready) = first {
+                    ready
+                } else {
+                    let Some(input) = chat::first(&selection, self.input, check)? else {
+                        return Ok(());
+                    };
+                    prepare()?;
+                    input
+                };
+                chat::chat(selection, first, out, check, |selection| {
+                    runtime.open(selection, check)
+                })?;
             }
         }
-        if started && let Some(manifest) = trial {
+        if let Some(manifest) = trial {
             stderr(pin::reproduction(&manifest, model.id(), cache))?;
         }
         Ok(())

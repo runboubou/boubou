@@ -4,6 +4,7 @@ pub mod hub;
 pub(super) mod inspect;
 mod resolve;
 pub use inspect::Incompatible;
+pub(super) use inspect::gguf::Layout;
 
 use super::catalog::{self, Asset, Model, Pin, Speaker, Unsupported};
 use anyhow::{Context, Result, bail, ensure};
@@ -204,10 +205,13 @@ impl Record {
 struct Profile {
     operation: &'static str,
     template: &'static str,
+    layout: Option<Layout>,
     roles: &'static [(&'static str, u64)],
 }
 
 const MIB: u64 = 1024 * 1024;
+const GGUF: &[(&str, u64)] = &[("weights", 64 << 30)];
+
 impl Manifest {
     pub fn record(&self) -> Result<Record> {
         self.profile()?;
@@ -222,6 +226,7 @@ impl Manifest {
     fn profile(&self) -> Result<Profile> {
         let (operation, template, roles): (_, _, &'static [(&str, u64)]) =
             match (self.reader.as_str(), self.variant.as_str()) {
+                ("gguf", _) => ("generation", "", GGUF),
                 ("qwen35", "0.8b" | "2b") => (
                     "generation",
                     "Qwen3.5-2B-Q4_K_M",
@@ -272,6 +277,29 @@ impl Manifest {
                 ),
                 _ => return Err(Incompatible).context("Unsupported reader or model variant"),
             };
+        self.validate(operation, roles)?;
+        let layout = if self.reader == "gguf" {
+            let file = &self.files[0];
+            let layout = Layout::parse(&self.variant).context(Incompatible)?;
+            ensure!(
+                layout.stage <= file.size
+                    && layout.tied <= layout.stage
+                    && hub::gguf_quant(&file.path).is_none_or(|kind| kind == layout.quant),
+                Incompatible
+            );
+            Some(layout)
+        } else {
+            None
+        };
+        Ok(Profile {
+            operation,
+            template,
+            layout,
+            roles,
+        })
+    }
+
+    fn validate(&self, operation: &str, roles: &[(&str, u64)]) -> Result<()> {
         let phonon = self.reader == "phonon";
         ensure!(
             self.sources.len() == if phonon { 2 } else { 1 }
@@ -367,26 +395,27 @@ impl Manifest {
                 ensure!(stem.is_some_and(|s| !s.contains('/') && matches!(s.split_once('_'), Some(("af" | "am" | "bf" | "bm", name)) if !name.is_empty())), "Expected an English Kokoro speaker");
             }
         }
-        Ok(Profile {
-            operation,
-            template,
-            roles,
-        })
+        Ok(())
+    }
+
+    fn asset(&self, part: &Part) -> Asset<String> {
+        let origin = &self.sources[part.source];
+        Asset {
+            path: format!(
+                "hf.co/{}/resolve/{}/{}",
+                origin.repo, origin.revision, part.path
+            ),
+            size: part.size,
+            sha256: part.sha256.clone(),
+        }
     }
 
     fn bind(&self, record: &Record, backend: Option<&str>) -> Result<Model, Unsupported> {
         let profile = self.profile().map_err(|_| Unsupported::Model)?;
-        let model = Model::resolve(profile.operation, profile.template, backend)?;
-        let asset = |part: &Part| {
-            let origin = &self.sources[part.source];
-            Asset {
-                path: format!(
-                    "hf.co/{}/resolve/{}/{}",
-                    origin.repo, origin.revision, part.path
-                ),
-                size: part.size,
-                sha256: part.sha256.clone(),
-            }
+        let model = if let Some(layout) = &profile.layout {
+            Model::Generation(catalog::gguf(backend, self.files[0].size, Some(layout))?)
+        } else {
+            Model::resolve(profile.operation, profile.template, backend)?
         };
         let (files, voices) = self.files.split_at(profile.roles.len());
         let speakers = voices
@@ -397,7 +426,7 @@ impl Manifest {
                 Speaker {
                     label: label.clone(),
                     worker_voice: name.strip_suffix(".bin").unwrap_or(name).to_owned(),
-                    asset: asset(part),
+                    asset: self.asset(part),
                 }
             })
             .collect();
@@ -405,9 +434,69 @@ impl Manifest {
             id: record.id.clone(),
             encoded: record.pin.clone(),
             variant: self.variant.clone(),
-            files: files.iter().map(asset).collect(),
+            files: files.iter().map(|part| self.asset(part)).collect(),
             speakers,
         }))
+    }
+}
+
+impl crate::Runtime {
+    /// Validate CLI input before the transfer, then pin the reader and file
+    /// together. A terminal EOF can decline before downloading any weights.
+    pub fn prepare_gguf(
+        &self,
+        manifest: &mut Manifest,
+        check: &dyn Fn() -> Result<()>,
+        confirm: impl FnOnce(&catalog::Selection) -> Result<bool>,
+    ) -> Result<bool> {
+        use crate::workers::{Executor, Mode};
+        ensure!(
+            self.executor.mode == Mode::Online && manifest.reader == "gguf",
+            "Expected an online GGUF selection"
+        );
+        manifest.validate("generation", GGUF)?;
+        let part = manifest.files[0].clone();
+        let preflight = catalog::gguf(None, part.size, None).map_err(|reason| match reason {
+            Unsupported::Hardware(message) => anyhow::anyhow!(message),
+            _ => anyhow::anyhow!("Unsupported backend for this model"),
+        })?;
+        ensure!(
+            supported() && !preflight.cuda,
+            "This device lacks an isolated reader for pinned models"
+        );
+        let selection = catalog::Selection::from(preflight.clone());
+        if !confirm(&selection)? {
+            return Ok(false);
+        }
+        selection.check_capacity()?;
+        Executor::check_runner(&Model::Generation(preflight), check)?;
+        let asset = manifest.asset(&part);
+        self.executor.files.author(
+            asset.borrowed(),
+            |file| {
+                let layout = inspect::gguf::layout(file).context(Incompatible)?;
+                ensure!(
+                    hub::gguf_quant(&part.path).is_none_or(|kind| kind == layout.quant),
+                    "The GGUF quantization does not match the selected file"
+                );
+                // Keep old IDs and typed calls only for qualified Qwen exports.
+                if let Some(size) = layout.qwen()
+                    && quant(&part.path).ok() == Some(layout.quant)
+                    && inspect::gguf::inspect(file, size).is_ok()
+                {
+                    manifest.reader = "qwen35".into();
+                    manifest.variant = size.into();
+                } else {
+                    manifest.variant = layout.variant();
+                }
+                let model = manifest.record()?.model(None, None)?;
+                model.check_capacity()?;
+                Ok(model)
+            },
+            &|model, file| self.executor.probe(model, file, check),
+            check,
+        )?;
+        Ok(true)
     }
 }
 
@@ -444,7 +533,7 @@ fn phonon() -> Manifest {
 }
 
 /// Keep the filename chosen for a quantization in sync with the GGML header check.
-pub(crate) fn whisper_export(path: &str) -> Option<(&'static str, &'static str, u32)> {
+pub(crate) fn whisper_export(path: &str) -> Option<(&'static str, u32)> {
     let stem = path
         .rsplit('/')
         .next()?
@@ -453,19 +542,21 @@ pub(crate) fn whisper_export(path: &str) -> Option<(&'static str, &'static str, 
         .to_ascii_lowercase();
     for variant in ["tiny", "base", "large-v3-turbo"] {
         if let Some(suffix) = stem.strip_prefix(variant) {
-            let (name, kind) = match suffix {
-                "" | "-f16" => ("F16", 1),
-                "-q5_0" => ("Q5_0", 8),
-                "-q5_1" => ("Q5_1", 9),
-                "-q8_0" => ("Q8_0", 7),
+            let kind = match suffix {
+                "" | "-f16" => 1,
+                "-q5_0" => 8,
+                "-q5_1" => 9,
+                "-q8_0" => 7,
                 _ => return None,
             };
-            return Some((variant, name, kind));
+            return Some((variant, kind));
         }
     }
     None
 }
 
+// Legacy qwen35 pins bind one of three suffixes even if a publisher
+// includes its own label. Hub discovery is stricter about default choices.
 pub(crate) fn quant(path: &str) -> Result<u32> {
     let upper = path.to_ascii_uppercase();
     for (suffix, kind) in [("Q4_K_M.GGUF", 15), ("Q5_K_M.GGUF", 17), ("Q8_0.GGUF", 7)] {

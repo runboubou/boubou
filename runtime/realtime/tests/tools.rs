@@ -379,3 +379,65 @@ fn a_complete_lookup_does_not_hide_a_deliberately_stopped_question() {
     let messages = contents(&p);
     assert_eq!(messages[messages.len() - 2], STOP_NOTE);
 }
+
+#[test]
+fn a_text_only_model_refuses_functions_and_keeps_the_conversation() {
+    let record = crate::test_support::gguf().record().unwrap();
+    let models = Selection::resolve_pins([("llm", record.pin.as_str())]).unwrap();
+    let offer = json!({"tools":[tool()],"tool_choice":"none"});
+    let invalid = Session::validate(models.clone(), &Update::try_from(offer.clone()).unwrap());
+    assert_eq!(invalid.unwrap_err().field, "tools");
+    let d = Driver::new(models);
+    for choice in ["auto", "none"] {
+        let current = d.update(json!({"tools":[],"tool_choice":choice}));
+        assert_eq!(current["tools"], json!([]));
+        assert_eq!(current["tool_choice"], choice);
+    }
+    d.insert("first");
+    let before = d.session.position();
+    let (g, _) = d.begin(json!({"user_text":"question"}));
+    for (request, field) in [
+        (offer.clone(), "tools"),
+        (json!({"tools":[tool()],"tool_choice":"required"}), "tools"),
+        (json!({"tool_choice":"required"}), "tool_choice"),
+        (
+            json!({"user_text":"next","context":[exchange()]}),
+            "context",
+        ),
+        (json!({"input":[exchange()]}), "input"),
+        (json!({"conversation":"none","input":[exchange()]}), "input"),
+    ] {
+        let response = Response::try_from(request).unwrap();
+        let invalid = d.session.validate_response(&response).unwrap_err();
+        assert_eq!((invalid.code, invalid.field), ("invalid_value", field));
+    }
+    assert!(!g.cancelled());
+    d.finish(&g, ResultPart::Text("Answer.".into()));
+    done(
+        &d.finish(&g, ResultPart::Finished(Finish::Stop)),
+        Status::Completed,
+    );
+    let settled = d.session.position();
+    assert_ne!(settled, before);
+    for (command, refused) in [
+        (update(offer.clone()), ("invalid_value", "session.tools")),
+        (
+            Command::Record {
+                item: Item::try_from(exchange()).unwrap(),
+                after: None,
+            },
+            ("invalid_conversation_item", "item"),
+        ),
+        (
+            reply(json!({"input":[exchange()]})),
+            ("invalid_value", "response.input"),
+        ),
+    ] {
+        assert_eq!(error(&d.send(command)), refused);
+        d.idle();
+        assert_eq!(d.session.position(), settled);
+    }
+    let (_, prompt) = d.begin(json!({"user_text":"next","tools":[],"tool_choice":"auto"}));
+    assert_eq!(contents(&prompt), ["first", "question", "Answer.", "next"]);
+    assert!(prompt.tools.is_empty());
+}

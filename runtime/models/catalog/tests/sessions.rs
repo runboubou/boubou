@@ -39,7 +39,7 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
     };
     let runtime = Runtime::new(&dir, true);
     const LLM: LanguageModel = LanguageModel {
-        weights: tiny(&GENERATORS[0].weights),
+        qwen35: Some(tiny(&GENERATORS[0].qwen35.unwrap())),
         peak: 1,
         ..GENERATORS[0]
     };

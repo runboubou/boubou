@@ -1,4 +1,4 @@
-//! Bound the memory of a worker that runs a graph no release has reviewed.
+//! Bound the memory of a worker loading an unlisted asset.
 use anyhow::Result;
 
 /// Let this process map at most `budget` more bytes. Every allocator, thread

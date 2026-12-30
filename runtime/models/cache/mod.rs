@@ -39,6 +39,8 @@ fn waiting(limit: Duration, check: &dyn Fn() -> Result<()>) -> impl Fn() -> Resu
 // Only verified local handles from this attempt. Never retain them across a prompt or pause.
 type Verified<'a> = HashMap<(&'a str, u64), fs::File>;
 
+type Probe<'a> = &'a dyn Fn(&Model, &fs::File) -> Result<()>;
+
 pub fn desktop_root() -> Result<PathBuf> {
     let data = dirs::data_dir()
         .context("Cannot locate Application Support.")?
@@ -407,6 +409,24 @@ impl Inventory {
         Ok(missing)
     }
 
+    // A stored record already passed its versioned reader's check. A new
+    // text binding needs a native check after releasing the asset writers
+    // and before taking the record writer.
+    pub(crate) fn probe_new(
+        &self,
+        model: &Model,
+        files: &[(Asset<&str>, fs::File)],
+        probe: Probe<'_>,
+    ) -> Result<()> {
+        if matches!(model, Model::Generation(b) if b.text_only())
+            && records::load(&self.root, model.id()).is_err()
+        {
+            let (_, file) = files.first().context("Missing GGUF weights")?;
+            probe(model, file).with_context(|| model.clone())?;
+        }
+        Ok(())
+    }
+
     /// One Desktop attempt. Returning an estimate drops all locks and handles
     /// before the caller waits for approval. Resume starts with a fresh check.
     pub(crate) fn prepare_files(
@@ -414,6 +434,7 @@ impl Inventory {
         models: &[Model],
         approved: &Missing,
         retry: Option<&Recheck>,
+        probe: Probe<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<Missing>> {
         let records = records::Pending::begin(&self.root, models, Duration::MAX, check)?;
@@ -435,12 +456,35 @@ impl Inventory {
             let (bound, rest) = remaining.split_at_mut(model.assets().len());
             if let Some(pin) = model.pin() {
                 super::pin::inspect::files(pin, bound, check).with_context(|| model.clone())?;
+                self.probe_new(model, bound, probe)?;
             }
             remaining = rest;
         }
         check()?;
         records.publish(check)?;
         Ok(None)
+    }
+
+    /// The reader cannot be selected until the CLI has the verified file.
+    /// Keep that handle for inspection, just as in Desktop preparation.
+    pub(in crate::models) fn author(
+        &self,
+        asset: Asset<&str>,
+        identify: impl FnOnce(&mut fs::File) -> Result<Model>,
+        probe: Probe<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let wait = Duration::from_secs(300);
+        let _keep = download::retain(&self.root, &waiting(wait, check))?;
+        let mut files = self.files(&[asset], &Verified::new(), wait, check, &|_| {
+            Access::Download.allowance()
+        })?;
+        let model = identify(&mut files[0].1)?;
+        let records =
+            records::Pending::begin(&self.root, std::slice::from_ref(&model), wait, check)?;
+        self.probe_new(&model, &files, probe)?;
+        check()?;
+        records.publish(check)
     }
 
     pub(crate) fn open<'a>(
@@ -465,12 +509,16 @@ impl Inventory {
         bundle: bool,
         access: Access,
         wait: Duration,
+        probe: Probe<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let records =
             records::Pending::begin(&self.root, std::slice::from_ref(model), wait, check)?;
-        self.open(model, access, wait, check)
+        let files = self
+            .open(model, access, wait, check)
             .with_context(|| model.clone())?;
+        self.probe_new(model, &files, probe)?;
+        drop(files);
         // All voices share the inspected base. Open one additional speaker
         // at a time so even a long list needs only one extra file handle.
         if bundle

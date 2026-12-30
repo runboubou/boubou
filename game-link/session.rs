@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use boubou_runtime::{
-    InferenceError, Runtime, Unavailable,
+    InferenceError, Runtime,
     activity::{Operation, Phase},
     check_cancel,
     models::{cache::NoSpace, catalog::Selection},
@@ -230,10 +230,17 @@ pub fn run(
                 let job = files.swap_remove(index);
                 let result = job.task.join().expect("game file preparation");
                 job.operation.set_phase(Phase::Waiting);
-                let result = if job.operation.cancelled() {
-                    Waiting::MissingFiles
-                } else {
-                    result.unwrap_or_else(|error| preparation_failure(&error))
+                let result = match result {
+                    _ if job.operation.cancelled() => Waiting::MissingFiles,
+                    Ok(state) => state,
+                    Err(error) => {
+                        if let Some(game) = group.file_game(&job.host)
+                            && game.admission_refused(&error)
+                        {
+                            continue;
+                        }
+                        preparation_failure(&error)
+                    }
                 };
                 group.finish_files(&job.host, result);
             }
@@ -425,10 +432,7 @@ fn prepare_files(
     }
     for model in models.models() {
         match operation.run(|| runtime.prepare(&model, &check)) {
-            Err(e)
-                if matches!(e.downcast_ref(), Some(InferenceError::MissingFiles))
-                    || matches!(e.downcast_ref(), Some(Unavailable::Busy)) =>
-            {
+            Err(e) if matches!(e.downcast_ref(), Some(InferenceError::MissingFiles)) => {
                 return Ok(Waiting::Busy);
             }
             result => result?,
@@ -445,8 +449,16 @@ fn open(
     prepared: bool,
     stop: &AtomicBool,
 ) -> Result<Option<Session>> {
-    if !prepared && !available_locally(runtime, &models) {
-        return Ok(None);
+    // A cached GGUF may have failed the reader probe. Let a file job
+    // validate it before starting a full decoder, even on a local hit.
+    if !prepared {
+        let needs_probe = models
+            .llm
+            .as_ref()
+            .is_some_and(|m| m.text_only() && runtime.record(m.id()).is_err());
+        if needs_probe || !available_locally(runtime, &models) {
+            return Ok(None);
+        }
     }
     match runtime.open(models, &|| check_cancel(stop)) {
         Err(e) if !prepared && matches!(e.downcast_ref(), Some(InferenceError::MissingFiles)) => {
@@ -460,6 +472,24 @@ fn open(
 mod tests {
     use super::*;
     use anyhow::anyhow;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_gguf_without_a_published_record_goes_to_file_preparation() -> Result<()> {
+        let Some(dir) = crate::test_support::isolated_host()? else {
+            return Ok(());
+        };
+        let runtime = Runtime::desktop(&dir);
+        let blobs = dir.join("qwen/blobs");
+        std::fs::create_dir_all(&blobs)?;
+        let manifest = boubou_runtime::test_support::gguf();
+        std::fs::write(blobs.join(&manifest.files[0].sha256), b"gguf")?;
+        let record = manifest.record()?;
+        let models = Selection::resolve_pins([("llm", record.pin.as_str())])?;
+        assert!(available_locally(&runtime, &models));
+        assert!(open(&runtime, models, false, &AtomicBool::new(false))?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn preparation_failures_keep_their_cause_through_context() {

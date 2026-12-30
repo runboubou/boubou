@@ -3,7 +3,7 @@ pub use crate::models::DETECTOR;
 use crate::protocol::onnx;
 pub const DETECTOR_BACKEND: &str = "earshot";
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Detector {
     pub(super) model: &'static str,
     pub backend: &'static str,

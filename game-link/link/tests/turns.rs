@@ -862,3 +862,42 @@ fn background_timeout_races_cancellation_in_both_queues_and_during_count() {
         }
     }
 }
+
+#[test]
+fn a_text_only_model_refuses_functions_without_yielding_other_work() {
+    let llm = boubou_runtime::test_support::gguf().record().unwrap().pin;
+    let mut c = Client::open(json!({"llm":llm}));
+    let private = json!({"conversation":"none","input":[
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Private."}]}]});
+    c.send(json!({"seq":1,"type":"reply","background":true,"response":private}));
+    c.count();
+    let (job, Work::Generate(_)) = c.player.job() else {
+        panic!()
+    };
+    let exchange = json!({"type":"function_exchange","items":[
+        {"type":"function_call","call_id":"c1","name":"light","arguments":"{}"},
+        {"type":"function_call_output","call_id":"c1","output":"on"}]});
+    let offer = json!([{"type":"function","name":"light"}]);
+    for (seq, mut request, field) in [
+        (2, json!({"type":"record","item":exchange}), "item"),
+        (
+            3,
+            json!({"type":"reply","response":{"user_text":"Which?","context":[exchange]}}),
+            "context",
+        ),
+        (
+            4,
+            json!({"type":"reply","response":{"user_text":"Which?","tools":offer}}),
+            "tools",
+        ),
+    ] {
+        request["seq"] = seq.into();
+        let refused = record(&c.send(request), seq, "done");
+        assert_eq!(refused["admitted"], false);
+        assert_eq!(refused["field"], field);
+        assert!(!job.cancelled());
+    }
+    job.send(ResultPart::Text("Done.".into()));
+    job.send(ResultPart::Finished(Decoded::Stop));
+    assert_eq!(record(&c.step(), 1, "done")["text"], "Done.");
+}

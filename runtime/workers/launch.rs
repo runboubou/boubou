@@ -1,13 +1,14 @@
 //! A verified command owns its handles until the worker takes them.
 #[cfg(windows)]
 use super::windows::Guard;
-use super::{Executor, Mode, Server, job::receive_until};
+use super::{Executor, Mode, Peak, Server, budget, job::receive_until};
 use crate::{
     InferenceError, Unavailable,
     activity::{Phase, phase},
     models::{
         cache::Access,
-        catalog::{Bound, Decoder, Model, Reader, Speech, Synth},
+        catalog::{Asset, Bound, Decoder, Model, Reader, Speech, Synth},
+        pin::Incompatible,
     },
     protocol::{candle, llama, onnx, pocket, whisper},
 };
@@ -149,7 +150,11 @@ pub(super) struct Launch {
 }
 
 impl Launch {
-    pub(super) fn verify(model: &Model, check: &dyn Fn() -> Result<()>) -> Result<Self> {
+    pub(super) fn verify(
+        model: &Model,
+        probe: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
         phase(Phase::Verifying);
         check()?;
         let exe = executable(model)?;
@@ -215,9 +220,15 @@ impl Launch {
                     .arg(b.defaults.total.to_string())
                     .arg(b.cuda.to_string());
                 if let Some(pin) = b.pin() {
-                    command
-                        .arg(&pin.variant)
-                        .arg(crate::models::pin::quant(&pin.files[0].path)?.to_string());
+                    if b.text_only() {
+                        command
+                            .arg(if probe { "probe" } else { "text" })
+                            .arg(&pin.variant);
+                    } else {
+                        command
+                            .arg(&pin.variant)
+                            .arg(crate::models::pin::quant(&pin.files[0].path)?.to_string());
+                    }
                 }
             }
             Model::Detector(b) => {
@@ -252,6 +263,22 @@ impl Launch {
         })
     }
 
+    fn attach(&mut self, asset: Asset<&str>, file: File) -> Result<()> {
+        #[cfg(unix)]
+        let fd = super::unix::inherit(&mut self.command, file.as_raw_fd(), None)?;
+        #[cfg(windows)]
+        let fd = {
+            let handle = file.as_raw_handle() as usize;
+            self.files.push(file);
+            handle
+        };
+        self.command
+            .arg(fd.to_string())
+            .arg(asset.size.to_string())
+            .arg(asset.sha256);
+        Ok(())
+    }
+
     pub(super) fn start(self, record: File) -> Result<Server> {
         let server = Server::native(
             self.command,
@@ -272,7 +299,21 @@ impl Launch {
 
 pub(super) fn ready(server: &Server, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
     phase(Phase::Loading);
-    let expected = model.ready();
+    banner(server, model, model.ready(), &[], check)?;
+    #[cfg(windows)]
+    if let Some(guard) = &server.guard {
+        guard.loaded();
+    }
+    Ok(())
+}
+
+fn banner(
+    server: &Server,
+    model: &Model,
+    ready: &[u8],
+    invalid: &[u8],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     // Readiness includes hashing and loading the selected weights. Allow
     // 128 MiB/s of cold I/O on top of startup, once for the entire banner.
     let bytes = model.assets().iter().map(|a| a.size).sum::<u64>();
@@ -284,14 +325,24 @@ pub(super) fn ready(server: &Server, model: &Model, check: &dyn Fn() -> Result<(
     } else {
         &[]
     };
-    for &byte in prefix.iter().chain(expected) {
+    for &byte in prefix {
         let mut status = [0];
         receive_until(socket, &mut status, deadline, check)?;
         ensure!(status[0] == byte, "Incompatible inference worker");
     }
-    #[cfg(windows)]
-    if let Some(guard) = &server.guard {
-        guard.loaded();
+    let mut reply = Vec::with_capacity(ready.len().max(invalid.len()));
+    while reply != ready {
+        let mut status = [0];
+        receive_until(socket, &mut status, deadline, check)?;
+        reply.push(status[0]);
+        if reply == invalid {
+            return Err(Incompatible)
+                .context("The installed reader rejected the GGUF or its chat template");
+        }
+        ensure!(
+            ready.starts_with(&reply) || invalid.starts_with(&reply),
+            "Incompatible inference worker"
+        );
     }
     Ok(())
 }
@@ -316,12 +367,55 @@ impl Executor {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return check();
         }
-        let _launch = Launch::verify(model, check)?;
+        let _launch = Launch::verify(model, false, check)?;
         #[cfg(windows)]
         if let Some(guard) = &_launch.guard {
             guard.loaded();
         }
         Ok(())
+    }
+
+    pub(crate) fn reap_probes(&self) {
+        self.retiring_probes
+            .lock()
+            .unwrap()
+            .retain_mut(|s| !s.exited());
+    }
+
+    /// Probe only the inherited, verified weights. This temporary worker must
+    /// never claim a generator slot or evict a running application's idle worker.
+    pub(crate) fn probe(
+        &self,
+        model: &Model,
+        file: &File,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.reap_probes();
+        let mut launch = Launch::verify(model, true, check)?;
+        // Only inspect native dimensions, vocabulary and template. Compiling
+        // Metal shaders here would pay the full startup cost a second time.
+        #[cfg(target_os = "macos")]
+        launch.command.env("GGML_METAL_DEVICES", "0");
+        launch.attach(model.assets()[0], file.try_clone()?)?;
+        let peak = Peak::new(model, llama::PROBE_MEMORY);
+        let record = budget::reserve_all(&mut [(&mut launch.command, peak)], None, check)?
+            .pop()
+            .unwrap();
+        check()?;
+        let mut worker = launch.start(record)?;
+        let result = banner(
+            &worker,
+            model,
+            llama::PROBE_READY,
+            llama::PROBE_INVALID,
+            check,
+        );
+        let stopped = worker.stop();
+        if stopped.is_err() {
+            // Keep the charge until the whole process group has exited.
+            self.retiring_probes.lock().unwrap().push(worker);
+        }
+        result.and(stopped)
     }
 
     pub(super) fn attach_files(
@@ -346,24 +440,16 @@ impl Executor {
             }
             result => result?,
         };
+        // A direct offline caller may own an exact pin without a stored ID.
+        // Check the inherited file without publishing or downloading anything.
+        self.files
+            .probe_new(model, &files, &|m, file| self.probe(m, file, check))?;
         for (i, (asset, file)) in files.into_iter().enumerate() {
             // The publisher's speaker index is a host-side pairing check.
             if !model.startup_asset(i) {
                 continue;
             }
-            #[cfg(unix)]
-            let fd = super::unix::inherit(&mut launch.command, file.as_raw_fd(), None)?;
-            #[cfg(windows)]
-            let fd = {
-                let handle = file.as_raw_handle() as usize;
-                launch.files.push(file);
-                handle
-            };
-            launch
-                .command
-                .arg(fd.to_string())
-                .arg(asset.size.to_string())
-                .arg(asset.sha256);
+            launch.attach(asset, file)?;
         }
         #[cfg(target_os = "macos")]
         if model.needs_scratch() {

@@ -156,6 +156,20 @@ impl State {
                 range: None,
             });
         }
+        if let Some(model) = &self.models.llm {
+            for (field, items) in [
+                ("context", response.context.as_slice()),
+                ("input", response.input.as_deref().unwrap_or_default()),
+            ] {
+                if !items.iter().all(|item| item.supported_by(model)) {
+                    return Err(InvalidSetting {
+                        code: "invalid_value",
+                        field,
+                        range: None,
+                    });
+                }
+            }
+        }
         // Isolated lines keep the output preference, never the
         // dialogue's language instruction. Private generation defaults to text.
         let isolated_audio = response
@@ -229,9 +243,11 @@ impl State {
         bytes: usize,
         prior: Option<&Settings>,
     ) {
-        if self.models.llm.is_none() {
-            self.refuse(request, "invalid_request", "llm");
-        } else if item.is_system()
+        let Some(model) = &self.models.llm else {
+            return self.refuse(request, "invalid_request", "llm");
+        };
+        if item.is_system()
+            || !item.supported_by(model)
             || self.history.contains(&item.id)
             || self.speech.as_deref() == Some(item.id.as_str())
             || self
@@ -370,7 +386,9 @@ impl State {
             return Ok(());
         }
         let ResultPart::Count(tokens) = part else {
-            let field = if matches!(&plan.change, Change::Update(edit) if edit.changes_budget()) {
+            let field = if matches!(part, ResultPart::InvalidInput) {
+                "llm"
+            } else if matches!(&plan.change, Change::Update(edit) if edit.changes_budget()) {
                 "session.context_budget.total_tokens"
             } else {
                 "llm"

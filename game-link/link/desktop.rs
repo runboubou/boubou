@@ -124,6 +124,7 @@ pub(crate) enum Waiting {
     FilesReady,
     Loading,
     Download(u64, u64),
+    Transfer,
     Busy,
     Memory,
     MissingFiles,
@@ -143,7 +144,7 @@ impl Waiting {
             Self::Download(done, total) => {
                 json!({"status":"downloading","downloaded":done,"total":total})
             }
-            Self::Busy => json!({"status":"busy"}),
+            Self::Transfer | Self::Busy => json!({"status":"busy"}),
             Self::Memory => json!({"status":"waiting_for_memory"}),
             Self::MissingFiles => json!({"status":"missing_files"}),
             Self::Paused => json!({"status":"paused"}),
@@ -264,6 +265,9 @@ impl Game {
             return false;
         };
         let binding = self.binding.as_mut().unwrap();
+        if matches!(binding.files, Files::Preparing | Files::Probing) {
+            binding.files = Files::Needed;
+        }
         let wait = match cause {
             Unavailable::Capacity => Waiting::Memory,
             Unavailable::Busy => Waiting::Busy,
@@ -283,7 +287,8 @@ impl Game {
     pub(crate) fn waiting_for_memory(&self) -> bool {
         self.binding.as_ref().is_some_and(|b| {
             !b.activated
-                && b.usable(Instant::now())
+                && (b.usable(Instant::now())
+                    || b.prepare_only() && b.operation.is_some() && b.heard.elapsed() < STALE)
                 && matches!(b.deferred, Some((_, Waiting::Memory)))
         })
     }
@@ -390,8 +395,11 @@ impl DesktopGroup {
                     && b.operation.is_some()
                     && b.heard.elapsed() < STALE
                     && (b.prepare_only() || !b.input.paused)
-                    // An external writer may have finished since a local miss.
-                    && (!local_only || b.deferred.is_none_or(|(until, _)| Instant::now() >= until))
+                    // A transfer slot can resolve a local miss immediately.
+                    // Reader admission must back off in both queues.
+                    && b.deferred.is_none_or(|(until, reason)| {
+                        !local_only && reason == Waiting::Transfer || Instant::now() >= until
+                    })
             })
             .min_by_key(|b| {
                 let next = b.deferred.filter(|_| local_only).map(|(until, _)| until);
@@ -410,13 +418,17 @@ impl DesktopGroup {
         ))
     }
 
+    pub(crate) fn file_game(&mut self, host: &str) -> Option<&mut Game> {
+        self.games.iter_mut().find(|g| g.reserved() == Some(host))
+    }
+
     pub(crate) fn finish_files(&mut self, host: &str, result: Waiting) -> Option<&mut Game> {
-        let game = self.games.iter_mut().find(|g| g.reserved() == Some(host))?;
+        let game = self.file_game(host)?;
         match result {
             Waiting::FilesReady => game.binding.as_mut()?.files = Files::Ready,
             Waiting::Busy => {
                 game.request_files();
-                game.defer(Waiting::Busy);
+                game.defer(Waiting::Transfer);
             }
             reason => game.halt(reason),
         }

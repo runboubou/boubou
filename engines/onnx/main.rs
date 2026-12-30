@@ -6,6 +6,7 @@ mod english_normalization;
 mod frames;
 mod graph;
 mod inspect;
+#[path = "../limit.rs"]
 mod limit;
 mod mms;
 mod parakeet;

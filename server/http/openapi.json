@@ -2145,6 +2145,8 @@
                 "type": "string",
                 "enum": [
                   "insufficient_space",
+                  "insufficient_capacity",
+                  "busy",
                   "runner_unavailable",
                   "verification_failed",
                   "download_failed",

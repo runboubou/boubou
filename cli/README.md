@@ -28,10 +28,12 @@ Only speech runs accept `--voice` and `-o`. Use the default voice or name a buil
 ## Try a Hugging Face model
 
 ```sh
-boubou run hf.co/unsloth/Qwen3.5-2B-GGUF "Explain gravity"
-boubou run hf.co/unsloth/Qwen3.5-2B-GGUF:Q8_0 "Explain gravity"
+boubou run hf.co/unsloth/SmolLM3-3B-GGUF "Explain gravity"
+boubou run hf.co/unsloth/gemma-3-1b-it-GGUF:Q5_K_M "What makes rainbows?"
 boubou run https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny-q8_0.bin sample.wav
 ```
+
+For text chat, try a single-file GGUF with a built-in chat template. The family can be absent from `boubou list`. BouBou checks the selected file with the installed llama.cpp worker. No model settings are required. After pinning, use `boubou doctor @writer.json` to see whether the model also supports function calls.
 
 Use a public repo, file or folder on Hugging Face. Paste its HTTPS page or type `hf.co/owner/repo[@commit][/path]`. For a fixed revision, use the full 40-character commit. Equivalent links to the same export and commit share one record. Offline, use a built-in name, a record or a saved ID.
 
@@ -42,6 +44,8 @@ The [reader and device requirements](../runtime/models/README.md) cover Apple si
 ## Save an exact version
 
 ```sh
+boubou pin hf.co/unsloth/SmolLM3-3B-GGUF -o writer.json
+boubou run @writer.json "Explain gravity" --offline
 boubou pin hf.co/ggerganov/whisper.cpp/ggml-tiny-q8_0.bin -o stt.json
 boubou doctor @stt.json
 boubou run @stt.json sample.wav --offline

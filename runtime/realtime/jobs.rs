@@ -36,6 +36,7 @@ pub enum ResultPart {
     Busy,
     MissingFiles,
     Incompatible,
+    InvalidInput,
     Failed,
 }
 
@@ -46,6 +47,7 @@ impl From<anyhow::Error> for ResultPart {
             (Some(Unavailable::Capacity | Unavailable::Limit(_)), _) => Self::Capacity,
             (Some(Unavailable::Busy), _) => Self::Busy,
             (_, Some(InferenceError::MissingFiles)) => Self::MissingFiles,
+            (_, Some(InferenceError::InvalidInput)) => Self::InvalidInput,
             _ if error.is::<Incompatible>() => Self::Incompatible,
             _ => Self::Failed,
         }

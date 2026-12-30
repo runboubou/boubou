@@ -25,7 +25,7 @@ use launch::{Launch, ready};
 pub(crate) use pool::{Lease, Pool};
 use std::{
     path::Path,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 #[cfg(unix)]
 pub use unix::Server;
@@ -44,6 +44,7 @@ pub(crate) struct Executor {
     pub(crate) files: Arc<Inventory>,
     pub(crate) mode: Mode,
     standalone: Option<Weak<Pool>>,
+    retiring_probes: Mutex<Vec<Server>>,
 }
 
 impl Executor {
@@ -53,6 +54,7 @@ impl Executor {
             files: Arc::new(Inventory::new(cache)),
             mode,
             standalone: None,
+            retiring_probes: Mutex::default(),
         }
     }
 
@@ -94,7 +96,7 @@ impl Executor {
         let mut commands = choices
             .models()
             .map(|m| {
-                let launch = Launch::verify(&m, check).with_context(|| m.clone())?;
+                let launch = Launch::verify(&m, false, check).with_context(|| m.clone())?;
                 Ok((m, launch))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -156,6 +158,7 @@ impl Executor {
             standalone: Some(Arc::downgrade(&self.pool)),
             files: self.files.clone(),
             mode: self.mode,
+            retiring_probes: Mutex::default(),
         })
     }
 
@@ -189,7 +192,7 @@ impl Executor {
                         needed.check_capacity()?;
                     }
                 }
-                let mut launch = Launch::verify(model, check)?;
+                let mut launch = Launch::verify(model, false, check)?;
                 self.attach_files(model, &mut launch, check)?;
                 if matches!(model, Model::Speech(_)) {
                     budget::check(

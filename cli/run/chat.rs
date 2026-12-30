@@ -1,26 +1,42 @@
 use super::*;
 use boubou_runtime::realtime::{Command, Output, Response, Session, Status};
 
-pub(super) fn chat(
-    selection: Selection,
+pub(super) struct First {
+    interactive: bool,
+    reply: Response,
+}
+
+pub(super) fn first(
+    selection: &Selection,
     input: Option<OsString>,
-    out: &mut Emit<'_>,
     check: &dyn Fn() -> Result<()>,
-    open: impl FnOnce(Selection) -> Result<Session>,
-) -> Result<()> {
+) -> Result<Option<First>> {
     let interactive = input.is_none() && io::stdin().is_terminal();
-    let mut reply = if interactive {
+    let reply = if interactive {
         selection.check_capacity()?;
-        let Some(reply) = prompt(&selection, check)? else {
-            return Ok(());
+        let Some(reply) = prompt(selection, check)? else {
+            return Ok(None);
         };
         reply
     } else {
         let text = text(input, generation::MAX_PROMPT, check)?;
         let reply = turn(&text, false)?;
-        ensure!(reply.fits_user_turn(&selection)?, Usage::new(TOO_LONG));
+        ensure!(reply.fits_user_turn(selection)?, Usage::new(TOO_LONG));
         reply
     };
+    Ok(Some(First { interactive, reply }))
+}
+
+pub(super) fn chat(
+    selection: Selection,
+    First {
+        interactive,
+        mut reply,
+    }: First,
+    out: &mut Emit<'_>,
+    check: &dyn Fn() -> Result<()>,
+    open: impl FnOnce(Selection) -> Result<Session>,
+) -> Result<()> {
     let session = open(selection.clone())?;
     loop {
         let notice = answer(&session, reply, interactive, out, check).inspect_err(|error| {
@@ -158,9 +174,11 @@ mod tests {
             panic!("Expected generation")
         };
         let budget = llm.defaults;
+        let selection = Selection::from(llm);
+        let input = first(&selection, Some("hello".into()), &|| Ok(()))?.unwrap();
         let result = chat(
-            Selection::from(llm),
-            Some("hello".into()),
+            selection,
+            input,
             &mut |_| panic!(),
             &|| Ok(()),
             |selected| {

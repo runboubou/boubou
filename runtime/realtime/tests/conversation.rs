@@ -38,6 +38,13 @@ fn budget_updates_confirm_the_binding_and_count_the_exact_next_prompt() {
 
     assert!(apply(2000, "lose").is_empty());
     assert_eq!(error(&d.count(2500)).0, "input_too_long");
+    assert!(apply(65536, "unsupported").is_empty());
+    let (id, _) = d.job();
+    let refused = d.finish(
+        &id,
+        ResultPart::from(anyhow::Error::from(crate::InferenceError::InvalidInput)),
+    );
+    assert_eq!(error(&refused), ("invalid_value", "llm"));
     assert!(apply(65536, "lose").is_empty());
     let (id, _) = d.job();
     assert_eq!(

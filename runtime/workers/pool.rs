@@ -88,8 +88,10 @@ fn same_startup(a: &Model, b: &Model) -> bool {
                     == b.pin().map(|p| whisper_export(&p.files[0].path))
         }
         (Model::Generation(a), Model::Generation(b)) => {
-            a.pin().map(|p| quant(&p.files[0].path).ok())
-                == b.pin().map(|p| quant(&p.files[0].path).ok())
+            a.text_only() == b.text_only()
+                && (a.text_only()
+                    || a.pin().map(|p| quant(&p.files[0].path).ok())
+                        == b.pin().map(|p| quant(&p.files[0].path).ok()))
                 && a.billions == b.billions
                 && a.context_tokens == b.context_tokens
                 && a.defaults.total == b.defaults.total
@@ -701,6 +703,22 @@ mod tests {
             assert!(same_startup(&q4, &named(&text, "2b", "b.Q4_K_M.gguf")));
             assert!(!same_startup(&q4, &named(&text, "2b", "a-Q8_0.gguf")));
         }
+    }
+
+    #[test]
+    fn matching_text_weights_can_share_an_alias_but_never_tool_decoding() -> Result<()> {
+        let mut m = crate::test_support::gguf();
+        m.variant = "qwen35:262144:2048:24:8:2:256:256:248320:15:1:1".into();
+        let plain = m.record()?.model(None, None)?;
+        m.files[0].path = "alias.gguf".into();
+        assert!(same_startup(&plain, &m.record()?.model(None, None)?));
+        m.reader = "qwen35".into();
+        m.variant = "2b".into();
+        m.files[0].path = "model-Q4_K_M.gguf".into();
+        let typed = m.record()?.model(None, None)?;
+        assert!(!same_startup(&plain, &typed));
+        assert!(!same_startup(&typed, &plain));
+        Ok(())
     }
 
     #[test]

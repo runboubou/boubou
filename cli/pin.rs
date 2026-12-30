@@ -61,13 +61,22 @@ impl Pin {
             stderr(summary(&record.manifest()?))?;
             record
         } else {
-            let manifest = resolve_hub("pin", source, &self.voices, true, &check)?;
-            let record = manifest.record()?;
-            let model = record.model(None, None)?;
-            stderr(summary(&manifest))?;
-            model.check_capacity()?;
-            runtime.prepare_bundle(&model, &check)?;
-            record
+            let mut manifest = resolve_hub("pin", source, &self.voices, true, &check)?;
+            let selected = summary(&manifest);
+            if manifest.reader == "gguf" {
+                runtime.prepare_gguf(&mut manifest, &check, |_| {
+                    stderr(selected)?;
+                    Ok(true)
+                })?;
+                manifest.record()?
+            } else {
+                let record = manifest.record()?;
+                let model = record.model(None, None)?;
+                stderr(selected)?;
+                model.check_capacity()?;
+                runtime.prepare_bundle(&model, &check)?;
+                record
+            }
         };
         check()?;
         let mut bytes = serde_json::to_vec(&record)?;
@@ -270,10 +279,14 @@ pub fn summary(manifest: &Manifest) -> String {
     } else {
         format!("{:.1} MiB", total as f64 / (1u64 << 20) as f64)
     };
-    let mut text = format!(
-        "Selected {}/{} · {paths} · {size}",
-        manifest.reader, manifest.variant
-    );
+    let mut text = if manifest.reader == "gguf" {
+        format!("Selected GGUF · {paths} · {size}")
+    } else {
+        format!(
+            "Selected {}/{} · {paths} · {size}",
+            manifest.reader, manifest.variant
+        )
+    };
     if let Some(voice) = manifest.voices.first() {
         text.push_str(&format!(" · voice {voice}"));
     }
