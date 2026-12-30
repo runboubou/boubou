@@ -358,6 +358,29 @@ mod tests {
     }
 
     #[test]
+    fn a_prefilled_thought_stays_hidden_until_its_closing_tag() -> Result<()> {
+        let chat = template(
+            "{{ messages[0].content }}{% if add_generation_prompt %}[|assistant|]<thought>\n{% endif %}",
+        )?;
+        let request = prompt(vec![json!({"role":"user","content":"Add."})]);
+        let (_, mut reply) = chat.prepare(&request)?;
+        for part in ["private", "</tho", "ught>"] {
+            assert!(reply.feed(part.as_bytes(), |_| panic!("unexpected output"))?);
+        }
+        let mut answer = String::new();
+        assert!(reply.feed(b"12", |s| {
+            answer.push_str(s);
+            Ok(())
+        })?);
+        assert_eq!(answer, "12");
+        assert!(matches!(
+            reply.finish(Finish::Stop, |_| panic!())?,
+            Finish::Stop
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn undeclared_channel_tags_are_ordinary_text() -> Result<()> {
         let body = "{{ messages[0].content }}\nassistant:";
         let request = prompt(vec![json!({"role":"user","content":"Hi."})]);

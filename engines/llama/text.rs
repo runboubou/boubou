@@ -508,6 +508,7 @@ fn prefilled(prefix: &str, (open, close): Channel) -> bool {
 const TOOL_CALL: Channel = ("<tool_call>", "</tool_call>");
 const CHANNELS: &[Channel] = &[
     ("<think>", "</think>"),
+    ("<thought>", "</thought>"),
     ("<analysis>", "</analysis>"),
     ("[THINK]", "[/THINK]"),
     ("<mm:think>", "</mm:think>"),
