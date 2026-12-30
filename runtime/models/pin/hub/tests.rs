@@ -124,6 +124,8 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
         "My Tune/model-UD-Q4_K_M.gguf",
         "My Tune/mmproj-Q4_K_M.gguf",
         "My Tune/mtp-model-Q8_0.gguf",
+        "My Tune/mtp_model-Q8_0.gguf",
+        "My Tune/dflash.model-Q8_0.gguf",
         "My Tune/dflash-model-Q4_K_M.gguf",
         "MTP/eagle3-model-Q4_K_M.gguf",
         "dspark-model-Q8_0.gguf",
@@ -150,6 +152,14 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
     assert_eq!(model, select("hf.co/org/Export/My Tune/")?);
     let update = choice("hf.co/org/Export/My Tune/", &[]).for_update(&model)?;
     assert_eq!(model, select(&update.source)?);
+    for dir in ["adapter", "projector", "nested/mmproj"] {
+        let page = format!("https://huggingface.co/org/Export/tree/main/{dir}");
+        assert_eq!(
+            select(&page)?.files[0].path,
+            format!("{dir}/merged-Q4_K_M.gguf")
+        );
+    }
+    assert!(select("hf.co/org/Export/nested/").is_err());
     assert!(select("https://huggingface.co/org/Export/blob/main/My%20Tune").is_err());
     for path in [
         "My Tune/mtp-model-Q8_0.gguf",
@@ -269,6 +279,8 @@ fn gguf_default_ignores_vendor_mixes_and_projectors_of_the_same_model() -> Resul
 fn gguf_names_promise_a_file_type_only_for_conventional_labels() {
     for (path, expected) in [
         ("a/Model-Q4_K_M.gguf", Some(15)),
+        ("a/Model Q4_K_M.gguf", Some(15)),
+        ("a/Model UD Q4_K_M.gguf", None),
         ("model_q5_k_m.GGUF", Some(17)),
         ("Q8_0.gguf", Some(7)),
         ("Model.i1-IQ2_XXS.gguf", Some(19)),

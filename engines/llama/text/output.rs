@@ -266,17 +266,38 @@ mod tests {
 
     #[test]
     fn a_system_switch_must_not_make_the_user_match_the_instructions() -> Result<()> {
-        let source = "{% for m in messages %}{{m.content}}|{% endfor %}assistant:{% if '/no_think' not in messages[0].content %}<think>{% endif %}";
+        let source = "{% for m in messages %}{{m.content|trim}}|{% endfor %}assistant:{% if '/no_think' not in messages[0].content %}<think>{% endif %}";
         let chat = with_tokens(source, &[(Control, "</s>"), (Control, "</think>")])?;
-        for text in ["Hi", "Go"] {
+        for text in ["Hi", "Go", "Hi <think>", "Go <think>", " Hi <think> "] {
             let request = prompt(vec![
-                json!({"role":"system","content":"Hi /no_think <think>"}),
+                json!({"role":"system","content":"Hi <think> /no_think"}),
                 json!({"role":"user","content":text}),
             ]);
             let (_, reply) = chat.prepare(&request)?;
             let (stop, text) = reply.replay(&[(Normal, "Blue")])?;
             assert!(matches!(stop, Finish::Stop));
             assert_eq!(text, "Blue");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_turn_cannot_hide_a_conditional_prefill() -> Result<()> {
+        let turns = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}";
+        for suffix in ["", "{% if add_generation_prompt %}Begin. {% endif %}"] {
+            let source = format!(
+                "{turns}{{% if '/think' in messages[0].content %}}<think>\n{suffix}{{% endif %}}"
+            );
+            let unsafe_chat = template(&source)?;
+            let chat = with_tokens(&source, &[(Control, "</s>"), (Control, "</think>")])?;
+            for content in [">", "Go"] {
+                let request = prompt(vec![
+                    json!({"role":"system","content":"/think"}),
+                    json!({"role":"user","content":content}),
+                ]);
+                assert!(unsafe_chat.prepare(&request).is_err());
+                assert_eq!(chat.prepare(&request)?.1.hidden, Some("</think>"));
+            }
         }
         Ok(())
     }

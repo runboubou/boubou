@@ -229,11 +229,6 @@ impl Game {
         }
         match b.files {
             Files::Probing | Files::Preparing => match b.operation.as_ref().map(Operation::phase) {
-                Some(Phase::Idle | Phase::Waiting)
-                    if matches!(b.deferred, Some((_, Waiting::Memory))) =>
-                {
-                    Waiting::Memory
-                }
                 Some(Phase::Idle) => self.waiting,
                 Some(Phase::Waiting) if b.files == Files::Probing => Waiting::Busy,
                 phase => phase.map_or(Waiting::Resource, Waiting::preparing),
@@ -422,12 +417,16 @@ impl DesktopGroup {
         } else {
             Files::Preparing
         };
-        // A retry is still waiting for memory until verification makes progress.
-        b.deferred = b.deferred.filter(|(_, reason)| *reason == Waiting::Memory);
+        let operation = b.operation.clone()?;
+        // Keep the previous status until the retry reports its own phase.
+        // A later file-lock wait must not inherit an old memory refusal.
+        if matches!(b.deferred.take(), Some((_, Waiting::Memory))) {
+            operation.set_phase(Phase::Idle);
+        }
         Some((
             b.host.clone(),
             b.setup.as_ref().ok()?.models.clone(),
-            b.operation.clone()?,
+            operation,
         ))
     }
 
@@ -438,11 +437,7 @@ impl DesktopGroup {
     pub(crate) fn finish_files(&mut self, host: &str, result: Waiting) -> Option<&mut Game> {
         let game = self.file_game(host)?;
         match result {
-            Waiting::FilesReady => {
-                let binding = game.binding.as_mut()?;
-                binding.files = Files::Ready;
-                binding.deferred = None;
-            }
+            Waiting::FilesReady => game.binding.as_mut()?.files = Files::Ready,
             Waiting::Busy => {
                 game.request_files();
                 game.defer(Waiting::Transfer);

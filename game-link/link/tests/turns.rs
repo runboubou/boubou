@@ -892,7 +892,9 @@ fn a_file_refusal_blocks_a_bare_reply_even_if_the_older_record_finishes_later() 
         c.send(json!({"seq":1,"type":"record","user_text":"old"}));
         assert_eq!(record(&c.send(new), 2, "done")["admitted"], false);
         c.send(json!({"seq":3,"type":"reply","response":{}}));
-        let mail = c.count();
+        c.count();
+        // The poll budget can split the older record and refusal across ticks.
+        let mail = c.step();
         assert_eq!(record(&mail, 3, "done")["field"], "input");
         assert!(c.player.jobs.next().is_none());
 

@@ -457,25 +457,28 @@ impl Executor {
 
     pub(crate) fn check_preparation(
         &self,
-        model: &Model,
+        models: &[Model],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        Self::check_runner(model, check)?;
-        // Desktop retries under pressure. Don't hash the same cached weights
-        // each time while even the temporary reader cannot start.
-        if self.mode == Mode::Desktop
-            && self.files.check_probe(model).is_err()
-            && self.files.can_reuse(model, true)
-        {
-            self.pool.reap_finished();
-            budget::check(
-                Peak::new(model, llama::PROBE_MEMORY),
-                budget::Target::default(),
-                None,
-                check,
-            )?;
+        // Desktop retries under pressure. Check the whole group before
+        // reporting verification or hashing any executable or weights.
+        if self.mode == Mode::Desktop {
+            for model in models {
+                if self.files.check_probe(model).is_err() && self.files.can_reuse(model, true) {
+                    self.pool.reap_finished();
+                    budget::check(
+                        Peak::new(model, llama::PROBE_MEMORY),
+                        budget::Target::default(),
+                        None,
+                        check,
+                    )
+                    .with_context(|| model.clone())?;
+                }
+            }
         }
-        Ok(())
+        models
+            .iter()
+            .try_for_each(|model| Self::check_runner(model, check).with_context(|| model.clone()))
     }
 
     /// File preparation never evicts an application's idle worker.
@@ -669,12 +672,14 @@ mod tests {
             .unwrap();
         let file = File::open(&path)?;
         let check = || Ok(());
+        let group = [idle.clone(), model.clone()];
+        let retry = host.prepare_for(&group, &operation, &|| {
+            assert_ne!(operation.phase(), Phase::Verifying);
+            Ok(())
+        });
         for (result, late) in [
             (host.prepare(&model, &check), false),
-            (
-                host.prepare_for(std::slice::from_ref(&model), &operation, &check),
-                false,
-            ),
+            (retry, false),
             (executor.probe(&model, &file, &check), true),
         ] {
             let error = result.unwrap_err();
@@ -699,7 +704,7 @@ mod tests {
         budget::shrink(exited.reservation(), u64::MAX)?;
         exited.stop()?;
         executor.pool.acquire(&idle, 1, || Ok(exited))?.release();
-        executor.check_preparation(&model, &check)?;
+        executor.check_preparation(std::slice::from_ref(&model), &check)?;
         executor.probe(&model, &file, &check)?;
         Ok(())
     }

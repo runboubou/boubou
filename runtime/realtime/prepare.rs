@@ -239,12 +239,12 @@ impl State {
     }
 
     fn validate_item(&self, item: &Item, after: Option<&str>) -> Result<(), InvalidSetting> {
+        self.check_position(after)?;
         let model = self
             .models
             .llm
             .as_ref()
             .ok_or(InvalidSetting::new("invalid_request", "llm"))?;
-        self.check_position(after)?;
         if item.is_system()
             || !item.supported_by(model)
             || self.history.contains(&item.id)

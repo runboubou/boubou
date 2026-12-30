@@ -10,7 +10,7 @@ use crate::{
     },
     workers::{Executor, Mode},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -109,23 +109,16 @@ impl Runtime {
     /// waiting for memory must not keep repeating earlier verification.
     pub fn prepare_models(&self, models: &[Model], check: &dyn Fn() -> Result<()>) -> Result<()> {
         let _preparing = Preparing;
-        self.check_group(models, check)?;
+        self.executor.check_preparation(models, check)?;
         models.iter().try_for_each(|m| self.stage(m, false, check))
     }
 
     /// Author a pin only after every declared speaker has passed verification.
     pub fn prepare_bundle(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         let _preparing = Preparing;
-        self.executor.check_preparation(model, check)?;
+        self.executor
+            .check_preparation(std::slice::from_ref(model), check)?;
         self.stage(model, true, check)
-    }
-
-    fn check_group(&self, models: &[Model], check: &dyn Fn() -> Result<()>) -> Result<()> {
-        models.iter().try_for_each(|m| {
-            self.executor
-                .check_preparation(m, check)
-                .with_context(|| m.clone())
-        })
     }
 
     fn stage(&self, model: &Model, bundle: bool, check: &dyn Fn() -> Result<()>) -> Result<()> {
@@ -178,7 +171,7 @@ impl Runtime {
     ) -> Result<()> {
         ensure!(self.is_desktop(), "Local download controls unavailable");
         let result = operation.run(|| {
-            self.check_group(models, check)?;
+            self.executor.check_preparation(models, check)?;
             prepare_files(&self.executor, models, operation, check)
         });
         operation.end_preparation();

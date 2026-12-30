@@ -338,15 +338,24 @@ fn paused_pins_stop_at_files_ready_and_a_direct_load_echoes_only_ids() {
         let binding = group.file_game(&host).unwrap().binding.as_mut().unwrap();
         assert!(!binding.retried);
         binding.deferred.as_mut().unwrap().0 -= HEARTBEAT;
+        binding
+            .operation
+            .as_ref()
+            .unwrap()
+            .set_phase(Phase::Waiting);
         let (retry, _, operation) = group.prepare(local_only).unwrap();
         assert_eq!(retry, host);
-        operation.set_phase(Phase::Waiting);
         if status == "waiting_for_memory" {
             poll(&mut group, &activity);
             assert!(group.waiting_for_memory());
             assert_eq!(answer(&folder, "S", status), host);
             operation.set_phase(Phase::Verifying);
+            poll(&mut group, &activity);
             assert!(!group.waiting_for_memory());
+            operation.set_phase(Phase::Waiting);
+            poll(&mut group, &activity);
+            assert!(!group.waiting_for_memory());
+            assert_eq!(answer(&folder, "S", "busy"), host);
         }
     }
     group.finish_files(&host, Waiting::FilesReady).unwrap();

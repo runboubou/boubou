@@ -356,13 +356,13 @@ impl Template {
 impl Format {
     fn render(&self, messages: &[Message<'_>]) -> Result<(String, usize)> {
         // Absent tools and an empty list select different paths in some templates.
-        let args = context!(enable_thinking => false);
+        let args = context!(enable_thinking => false, add_generation_prompt => true);
         #[cfg(unix)]
         let args = context!(date_string => now("%d %b %Y")?, datetime => now("%b %d %Y")?, ..args);
         let template = self.env.get_template("chat")?;
-        let render = |messages: &[Message<'_>], add_generation_prompt: bool| -> Result<String> {
-            let args = context!(messages => Serde(messages), ..args.clone());
-            let mut text = template.render(context!(add_generation_prompt, ..args))?;
+        let render = |messages: &[Message<'_>]| -> Result<String> {
+            let mut text =
+                template.render(context!(messages => Serde(messages), ..args.clone()))?;
             if let Some(bos) = &self.bos
                 && text.starts_with(bos)
             {
@@ -379,7 +379,7 @@ impl Format {
             );
             Ok(text)
         };
-        let text = render(messages, true)?;
+        let text = render(messages)?;
         let mut rest = after_history(template.source(), &text, messages)?;
         if messages.len() > 1
             || messages
@@ -396,24 +396,24 @@ impl Format {
                     content: format!("bb_turn_{i}_7"),
                 })
                 .collect();
-            let shape = render(&marked, true)?;
-            let tail = after_history(template.source(), &shape, &marked)?;
-            // The text after the marked history is exact unless the template
-            // chose a different ending for the real contents.
-            if let (Some(head), Some(last)) = (text.strip_suffix(tail), messages.last())
-                && head.trim_end().ends_with(last.content.trim())
-            {
-                rest = &text[head.len()..];
-            }
-        }
-        // Fixed text after the last turn may only mention a thought.
-        // Isolate the generated prefix if the template exposes it.
-        if CHANNELS.iter().any(|(open, _)| rest.contains(open))
-            && let Ok(history) = render(messages, false)
-            && let Some(prefix) = text.strip_prefix(&history)
-            && !prefix.trim().is_empty()
-        {
-            rest = prefix;
+            let shape = render(&marked)?;
+            after_history(template.source(), &shape, &marked)?;
+            // Match from the front. The real template may add a conditional
+            // prefill ending in the user's text (even a single '>').
+            let mut pattern = shape.as_str();
+            let matched =
+                messages
+                    .iter()
+                    .zip(&marked)
+                    .try_fold(text.as_str(), |actual, (message, tag)| {
+                        let (before, next) = pattern.split_once(&tag.content)?;
+                        pattern = next;
+                        let actual = actual.strip_prefix(before)?;
+                        actual
+                            .strip_prefix(&message.content)
+                            .or_else(|| actual.strip_prefix(message.content.trim()))
+                    });
+            rest = matched.unwrap_or(rest);
         }
         let start = text.len() - rest.len();
         Ok((text, start))

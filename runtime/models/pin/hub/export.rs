@@ -1,6 +1,12 @@
 use super::{Choice, Choose, Invalid, Repo, Source};
 use anyhow::{Result, ensure};
 
+const SEPARATORS: [char; 4] = ['-', '.', '_', ' '];
+
+fn boundary(c: char) -> bool {
+    c == '/' || SEPARATORS.contains(&c)
+}
+
 pub(super) struct Export<'a> {
     pub reader: &'static str,
     pub variant: &'static str,
@@ -27,7 +33,7 @@ impl<'a> Export<'a> {
         voices: &[(&str, &str)],
     ) -> Option<Self> {
         if let Some((base, label)) = split_gguf(path) {
-            return Self::gguf(path, base, label, path == source.path);
+            return Self::gguf(path, base, label, source);
         }
         let (dir, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
         if let Some((variant, quant)) = super::super::whisper_export(name) {
@@ -101,16 +107,17 @@ impl<'a> Export<'a> {
 
     // Keep the directory, size and fine-tune in the base. Only a quantization label is
     // stripped, so vendor mixes stay with their model without becoming its default.
-    fn gguf(path: &'a str, base: &'a str, label: &str, exact: bool) -> Option<Self> {
+    fn gguf(path: &'a str, base: &'a str, label: &str, source: &Source) -> Option<Self> {
         let lower = path.to_ascii_lowercase();
-        // A directory can hint at a sidecar during discovery. It cannot
-        // disqualify an explicitly chosen decoder inside that directory.
-        let mut stem = &lower[..base.len()];
-        if exact {
-            stem = stem.rsplit('/').next().unwrap();
-        }
-        let separators = ['/', '-', '.', '_', ' '];
-        let tokens: Vec<_> = stem.split(separators).collect();
+        // Only directories below the selected folder are discovery hints.
+        let exact = path == source.path;
+        let stem = &lower[..base.len()];
+        let relative = if exact {
+            stem.rsplit('/').next()?
+        } else {
+            stem.get(source.path.len()..)?
+        };
+        let tokens: Vec<_> = relative.split(boundary).collect();
         let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         if matches!(tokens[..], [.., part, "of", count] if number(part) && number(count))
             || tokens.iter().any(|t| matches!(*t, "mmproj" | "projector"))
@@ -121,11 +128,10 @@ impl<'a> Export<'a> {
             // A complete model can mention MTP, calibration or a merged
             // LoRA. Skip common companion filenames, not every occurrence.
             let name = lower.rsplit('/').next().unwrap();
-            let draft = ["mtp-", "eagle3-", "dflash-", "dspark-"]
-                .iter()
-                .any(|p| name.starts_with(p));
+            let first = name.split(SEPARATORS).next()?;
+            let draft = matches!(first, "mtp" | "eagle3" | "dflash" | "dspark");
             let training_file = label.is_empty()
-                && (matches!(name.split(separators).next(), Some("imatrix" | "lora"))
+                && (matches!(first, "imatrix" | "lora")
                     || matches!(tokens[..], [.., "imatrix" | "lora"])
                     || matches!(tokens[..], [.., "lora", r] if r.strip_prefix('r').is_some_and(number)));
             if draft || training_file || tokens.contains(&"adapter") {
@@ -160,18 +166,18 @@ pub(super) fn split_gguf(path: &str) -> Option<(&str, &str)> {
         return None;
     }
     let start = std::iter::once(0)
-        .chain(stem.match_indices(['/', '-', '.', '_']).map(|(i, _)| i + 1))
+        .chain(stem.match_indices(boundary).map(|(i, _)| i + 1))
         .find(|&i| stem.len() - i <= 24 && quant_label(&stem[i..]))
         .unwrap_or(stem.len());
     let (base, label) = stem.split_at(start);
-    Some((base.trim_end_matches(['-', '.', '_']), label))
+    Some((base.trim_end_matches(SEPARATORS), label))
 }
 
 /// Recognize alternate quantizations without treating them as standard exports.
 fn quant_label(label: &str) -> bool {
     let lower = label.to_ascii_lowercase();
     let mix = lower
-        .split_once(['-', '.', '_'])
+        .split_once(SEPARATORS)
         .and_then(|(prefix, rest)| matches!(prefix, "ud" | "qad").then_some(rest))
         .unwrap_or(&lower);
     file_type(mix).is_some()
