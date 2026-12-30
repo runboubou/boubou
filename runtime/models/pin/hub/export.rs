@@ -108,9 +108,13 @@ impl<'a> Export<'a> {
         {
             return None;
         }
-        let tokens: Vec<_> = lower[..base.len()]
-            .split(['/', '-', '.', '_', ' '])
-            .collect();
+        // A directory can hint at a sidecar during discovery. It cannot
+        // disqualify an explicitly chosen decoder inside that directory.
+        let mut stem = &lower[..base.len()];
+        if exact {
+            stem = stem.rsplit('/').next().unwrap();
+        }
+        let tokens: Vec<_> = stem.split(['/', '-', '.', '_', ' ']).collect();
         let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         if matches!(tokens[..], [.., part, "of", count] if number(part) && number(count))
             || tokens.iter().any(|t| {

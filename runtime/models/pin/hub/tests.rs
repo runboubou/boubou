@@ -129,6 +129,8 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
         "dspark-model-Q8_0.gguf",
         "My Tune/model.imatrix.gguf",
         "adapter/merged-Q4_K_M.gguf",
+        "projector/merged-Q4_K_M.gguf",
+        "nested/mmproj/merged-Q4_K_M.gguf",
         "fine-tune/merged-adapter-Q4_K_M.gguf",
         "My Tune/model-Q4_K_M-imatrix.gguf",
         "My Tune/model-Q4_K_M-00001-of-00002.gguf",
@@ -151,24 +153,17 @@ fn gguf_default_requires_one_model_and_a_standard_quantization() -> Result<()> {
     for path in [
         "My Tune/mtp-model-Q8_0.gguf",
         "adapter/merged-Q4_K_M.gguf",
+        "projector/merged-Q4_K_M.gguf",
+        "nested/mmproj/merged-Q4_K_M.gguf",
         "fine-tune/merged-adapter-Q4_K_M.gguf",
+        "My Tune/model-Q4_K_M-imatrix.gguf",
+        "My Tune/model-UD-Q4_K_M.gguf",
     ] {
         assert_eq!(
             select(&format!("hf.co/org/Export/{path}"))?.files[0].path,
             path
         );
     }
-    // Some exports describe their calibration after the quantization label.
-    let calibrated = "My Tune/model-Q4_K_M-imatrix.gguf";
-    assert_eq!(
-        select(&format!("hf.co/org/Export/{calibrated}"))?.files[0].path,
-        calibrated
-    );
-    let exact = "My Tune/model-UD-Q4_K_M.gguf";
-    assert_eq!(
-        select(&format!("hf.co/org/Export/{exact}"))?.files[0].path,
-        exact
-    );
     for source in [
         "hf.co/org/Export:IQ4_XS",
         "hf.co/org/Export/My Tune/mmproj-Q4_K_M.gguf",
