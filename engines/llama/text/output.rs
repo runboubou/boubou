@@ -1,5 +1,5 @@
 //! Convert a token stream into one visible assistant turn.
-use super::{CHANNELS, Channel, TOOL_CALL, is_control};
+use super::{CHANNELS, Channel, TOOL_CALL, is_control, prefilled};
 use crate::protocol::Decoded as Finish;
 use aho_corasick::AhoCorasick;
 use anyhow::Result;
@@ -23,28 +23,26 @@ pub(in crate::model) struct Output {
 
 impl Output {
     pub(super) fn new(prefix: &str, controls: &AhoCorasick, channels: &[Channel]) -> Self {
-        // A conditional generation prefix can open a channel that the
-        // ordinary startup examples never enter.
+        // A conditional prefix can start a thought, including some prefilled
+        // text, even when the startup examples did not open the channel.
         let mut channels = channels.to_vec();
-        if let Some(&channel) = CHANNELS
-            .iter()
-            .find(|(open, _)| prefix.trim_end().ends_with(open))
+        let active = CHANNELS.iter().copied().find(|&c| prefilled(prefix, c));
+        if let Some(channel) = active
             && !channels.contains(&channel)
         {
             channels.push(channel);
         }
-        let hidden = channels.iter().find_map(|&(open, close)| {
-            let (_, rest) = prefix.rsplit_once(open)?;
-            (!rest.contains(close)).then_some(close)
-        });
+        let hidden = active.map(|(_, close)| close);
         // Only recognize an assistant header that the template just used
         // as one control. A fragment of a multi-token header is ambiguous.
         let prefix = prefix.trim_end();
         let assistant = controls.find_iter(prefix).last().and_then(|m| {
             let marker = &prefix[m.start()..];
             (m.end() == prefix.len()
-                && marker.trim_matches(|c: char| !c.is_alphanumeric()) == "assistant")
-                .then(|| marker.to_owned())
+                && marker
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .eq_ignore_ascii_case("assistant"))
+            .then(|| marker.to_owned())
         });
         Self {
             controls: controls.clone(),
@@ -119,7 +117,7 @@ impl Output {
                 .iter()
                 .find(|(open, _)| text.starts_with(open))
             {
-                if self.hidden.is_some() || open == TOOL_CALL {
+                if self.hidden.is_some() || (open, close) == TOOL_CALL {
                     return Ok(false);
                 }
                 self.control = false;
@@ -213,12 +211,14 @@ mod tests {
             (Unknown, "<unk>"),
             (UserDefined, "<|im_start|>"),
             (UserDefined, "<code>"),
+            (UserDefined, "user"),
             (UserDefined, "|"),
             (UserDefined, "\n"),
             (UserDefined, " "),
         ];
         let chat = with_tokens(source, &tokens)?;
         assert!(!chat.controls.is_match("<code>"));
+        assert!(!chat.controls.is_match("user"));
         assert!(!chat.controls.is_match("a|b"));
         let request = prompt(vec![
             json!({"role":"user","content":"<<|im_start|> <unk>\n<code>"}),
@@ -296,12 +296,19 @@ mod tests {
     fn a_turn_can_prefill_a_channel_absent_from_startup_samples() -> Result<()> {
         let chat = template(concat!(
             "{% for m in messages %}{{ m.role }}: {{ m.content }}{% endfor %}",
-            "{% if add_generation_prompt %}assistant:{% if messages[0].content == '/think' %}<think>\n{% endif %}{% endif %}",
+            "{% if add_generation_prompt %}assistant:{% if messages[0].content == '/think' %}<think>\nA prefilled thought.\n{% endif %}{% endif %}",
         ))?;
         let request = prompt(vec![
             json!({"role":"system","content":"/think"}),
             json!({"role":"user","content":"Answer."}),
         ]);
+        let (_, mut reply) = chat.prepare(&request)?;
+        let mut answer = String::new();
+        assert!(reply.feed(b"private</think>Blue", |piece| {
+            answer.push_str(piece);
+            Ok(())
+        })?);
+        assert_eq!(answer, "Blue");
         let (_, mut reply) = chat.prepare(&request)?;
         assert!(reply.feed(b"private", |_| panic!("hidden output escaped"))?);
         assert!(matches!(
@@ -370,7 +377,7 @@ mod tests {
             let registered = with_tokens(body, &[(Control, "</s>"), (UserDefined, open)])?;
             for chat in [declared, registered] {
                 let (valid, text) = run(&chat, &reply)?;
-                assert_eq!(valid, open != TOOL_CALL);
+                assert_eq!(valid, (open, close) != TOOL_CALL);
                 assert!(!valid || text == " sky.", "{open}: {text}");
             }
         }
@@ -385,6 +392,7 @@ mod tests {
             [
                 (Control, "</s>"),
                 (UserDefined, "<|assistant|>"),
+                (Control, "<｜Assistant｜>"),
                 (Control, "<|user|>"),
                 (Control, "<|im_start|>"),
             ]
@@ -404,6 +412,10 @@ mod tests {
         let mut multi = Output::new("<|im_start|>assistant\n", &controls, CHANNELS);
         assert!(multi.feed(b"Amber\n", |_| Ok(()))?);
         assert!(!multi.restarts_turn(b"<|im_start|>"));
+        let mut capitalized = Output::new("<｜Assistant｜>", &controls, CHANNELS);
+        assert!(capitalized.feed(b"Amber\n", |_| Ok(()))?);
+        assert!(capitalized.restarts_turn("<｜Assistant｜>".as_bytes()));
+        assert!(!capitalized.restarts_turn(marker));
         Ok(())
     }
 

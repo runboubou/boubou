@@ -117,9 +117,7 @@ impl Run {
                 return Err(error).context("Choose a smaller model or free memory");
             }
             return match error.downcast_ref() {
-                Some(InferenceError::InvalidInput) => {
-                    Err(Usage::new("The model cannot read this input.").into())
-                }
+                Some(InferenceError::InvalidInput) => Err(Usage::new(UNREADABLE_INPUT).into()),
                 Some(InferenceError::MissingFiles) => {
                     if let Some(record) = saved {
                         return Err(pin::repair(error, &record.id, cache));
@@ -276,6 +274,7 @@ impl Run {
     }
 }
 
+const UNREADABLE_INPUT: &str = "The model cannot read this input.";
 const SPEECH_ONLY: Usage = Usage::new("Only speech models accept --voice or -o.");
 const INVALID_WAV: Usage = Usage::new("Use a mono 16 kHz PCM16 WAV up to 600 seconds.");
 

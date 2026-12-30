@@ -186,6 +186,10 @@ fn check_decoder(weights: &mut LlamaModel, hybrid: bool, layers: u32, probe: boo
         !weights.is_recurrent() && weights.is_hybrid() == hybrid,
         "Unsupported decoder memory layout"
     );
+    const {
+        assert!(size_of::<LlamaModel>() == size_of::<*mut sys::llama_model>());
+        assert!(align_of::<LlamaModel>() == align_of::<*mut sys::llama_model>());
+    }
     // SAFETY: In the pinned 0.1.161 bindings, both LlamaModel and its Ptr
     // are repr(transparent) wrappers around NonNull<llama_model>. We hold
     // an exclusive borrow until the short-lived context has been freed.

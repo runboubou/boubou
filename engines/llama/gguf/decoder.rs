@@ -376,9 +376,17 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     };
     let storage = match layout.quant {
         0 => weights.values().all(|t| t.kind == F32),
+        // llama.cpp permits separate embedding and output types even for
+        // mostly-F16 and mostly-BF16 exports. Decoder blocks stay floating point.
         1 | 32 => {
             has_block(if layout.quant == 1 { 1 } else { 30 })
-                && weights.values().all(|t| floats(t.kind))
+                && weights.iter().all(|(name, t)| {
+                    floats(t.kind)
+                        || matches!(
+                            name.as_str(),
+                            "token_embd.weight" | "per_layer_token_embd.weight" | "output.weight"
+                        )
+                })
         }
         // Even mostly-Q8_0 exports can use a different storage type for
         // individual matrices. Q6_K may fall back to Q8_0 for narrow rows.
@@ -670,7 +678,12 @@ mod tests {
 
     #[test]
     fn a_quantized_embedding_can_override_the_file_recipe() -> Result<()> {
-        for (recipe, kind, embedding) in [(7, Q8_0, Q6_K), (18, Q6_K, Q4_K)] {
+        for (recipe, kind, embedding) in [
+            (7, Q8_0, Q6_K),
+            (18, Q6_K, Q4_K),
+            (1, 1, Q8_0),
+            (32, 30, Q8_0),
+        ] {
             let layout = scan_with(
                 |m| {
                     m.insert("general.file_type".into(), number(recipe));
@@ -697,6 +710,8 @@ mod tests {
             ("general.type", text("adapter")),
             ("general.alignment", number(0)),
             ("general.file_type", number(7)),
+            ("general.file_type", number(1)),
+            ("general.file_type", number(32)),
             ("tokenizer.ggml.model", text("test")),
             ("new-model.attention.causal", vec![BOOL as u8, 0, 0, 0, 0]),
             ("new-model.ssm.inner_size", number(32)),

@@ -147,18 +147,19 @@ impl Template {
         #[cfg(unix)]
         format.env.add_function("strftime_now", now);
         format.env.add_template_owned("chat", source)?;
+        let probes = ["bb_user_7", "bb_system_5", "bb_assistant_3"];
         let user = || Message {
             role: "user",
-            content: "bb_user_7".into(),
+            content: probes[0].into(),
         };
         let (rendered, _) = format.render(&[user()])?;
         let system = Message {
             role: "system",
-            content: "bb_system_5".into(),
+            content: probes[1].into(),
         };
         let assistant = Message {
             role: "assistant",
-            content: "bb_assistant_3".into(),
+            content: probes[2].into(),
         };
         // Discover role markers in the active format. A template may build
         // them dynamically or mention unrelated XML in an unused tools branch.
@@ -166,7 +167,13 @@ impl Template {
         let history = format.render(&[user(), assistant, user()]).ok();
         let mut sample = rendered.clone();
         for (text, _) in instructions.iter().chain(&history) {
+            sample.push('\0');
             sample.push_str(text);
+        }
+        // Only template text can declare a marker. The example messages
+        // themselves contain ordinary words such as "user".
+        for probe in probes {
+            sample = sample.replace(probe, "\0");
         }
         let controls = controls(&sample, tokens)?;
         // An end-of-turn token can close many channels. It cannot declare one.
@@ -365,6 +372,7 @@ impl Format {
         {
             rest = prefix;
         }
+        ensure!(!prefilled(rest, TOOL_CALL), "Tools unavailable");
         let start = text.len() - rest.len();
         Ok((text, start))
     }
@@ -448,7 +456,13 @@ fn now(format: &str) -> Result<String, Error> {
 
 type Channel = (&'static str, &'static str);
 
-const TOOL_CALL: &str = "<tool_call>";
+fn prefilled(prefix: &str, (open, close): Channel) -> bool {
+    prefix
+        .rsplit_once(open)
+        .is_some_and(|(_, tail)| !tail.contains(close))
+}
+
+const TOOL_CALL: Channel = ("<tool_call>", "</tool_call>");
 const CHANNELS: &[Channel] = &[
     ("<think>", "</think>"),
     ("<analysis>", "</analysis>"),
@@ -456,7 +470,7 @@ const CHANNELS: &[Channel] = &[
     ("<mm:think>", "</mm:think>"),
     ("<|channel>thought", "<channel|>"),
     ("<|channel|>analysis<|message|>", "<|end|>"),
-    (TOOL_CALL, "</tool_call>"),
+    TOOL_CALL,
 ];
 
 #[cfg(test)]
@@ -682,6 +696,8 @@ mod tests {
         ] {
             assert!(template(source).is_err());
         }
+        // An export can prefill a tool request without declaring any tools.
+        assert!(template("{{ messages[0].content }}assistant:<tool_call>").is_err());
         let chat = template("{{ messages[-1].content }}")?;
         request
             .messages
