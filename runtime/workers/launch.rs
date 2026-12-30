@@ -543,7 +543,6 @@ impl Executor {
         launch: &mut Launch,
         needed: Peak,
         ready: &Verified,
-        download: u64,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         // A content request must not wait for another consumer's download.
@@ -551,7 +550,7 @@ impl Executor {
             Mode::Desktop => (Access::Reuse, Duration::ZERO),
             Mode::Offline => (Access::Reuse, Duration::from_secs(300)),
             Mode::Online if model.pin().is_some() => (Access::Inspect, Duration::ZERO),
-            Mode::Online => (Access::Download(download), Duration::from_secs(300)),
+            Mode::Online => (Access::Download, Duration::from_secs(300)),
         };
         let files = match self.files.open_with(model, access, wait, ready, check) {
             Err(e)

@@ -87,28 +87,6 @@ pub(super) fn preparation(
     Ok((guard, writer))
 }
 
-/// A former cache can now be on a read-only volume. Only immutable
-/// published files may be used without its writer lock.
-pub(super) fn previous(
-    root: &Path,
-    digest: &str,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Option<(File, File)>> {
-    match preparation(root, digest, check) {
-        Err(error)
-            if error.downcast_ref::<io::Error>().is_some_and(|e| {
-                matches!(
-                    e.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-                )
-            }) =>
-        {
-            Ok(None)
-        }
-        locked => locked.map(Some),
-    }
-}
-
 pub(super) fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<File> {
     let mut reported = false;
     fs::create_dir_all(path.parent().context("Missing cache parent")?)?;
@@ -232,41 +210,6 @@ pub(super) fn verified(
     Ok(Some(file))
 }
 
-// A partial has no independent digest. Extend the account copy only when
-// its existing bytes agree. A completed download still needs the full hash.
-pub(super) fn inherit_partial(
-    source: &Path,
-    partial: &Path,
-    spec: &Download<'_>,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Option<File>> {
-    let size = source.symlink_metadata()?.len();
-    if size == spec.size {
-        return verified(source, spec, check);
-    }
-    let kept = partial.symlink_metadata().map_or(0, |m| m.len());
-    // A failed full download must restart without importing a bad prefix again.
-    if size <= kept || size > spec.size {
-        return Ok(None);
-    }
-    let mut source = open(source)?;
-    if kept > 0 && hash((&mut source).take(kept), check)? != hash(open(partial)?, check)? {
-        return Ok(None);
-    }
-    let dir = partial.parent().unwrap();
-    fs::create_dir_all(dir)?;
-    check_space(dir, size - kept)?;
-    copy(source.take(size - kept), resume(partial, kept)?, check)?;
-    Ok(None)
-}
-
-fn copy(mut source: impl Read, mut out: File, check: &dyn Fn() -> Result<()>) -> Result<()> {
-    while io::copy(&mut (&mut source).take(CHUNK), &mut out)? == CHUNK {
-        check()?;
-    }
-    Ok(out.sync_all()?)
-}
-
 /// `network` is the most bytes a server may be asked for, or None when offline. Needing more
 /// returns `Recheck` and keeps the resumable prefix.
 /// `observe` gets the size of that prefix, or None while the server has sent nothing new.
@@ -275,7 +218,7 @@ pub(super) fn fetch_observed(
     spec: &Download<'_>,
     dir: &Path,
     network: Option<u64>,
-    cached: Option<&mut dyn Read>,
+    data: Option<&[u8]>,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<File> {
     let destination = dir.join(spec.file);
@@ -284,13 +227,14 @@ pub(super) fn fetch_observed(
         return Ok(file);
     }
     let partial = dir.join(format!("{}.part", spec.file));
-    // Keep the old store independent through rollback.
-    if let Some(source) = cached {
+    if let Some(data) = data {
         observe(None)?;
         fs::create_dir_all(dir)?;
         let kept = fs::metadata(&partial).map_or(0, |m| m.len());
         check_space(dir, spec.size.saturating_sub(kept))?;
-        copy(source, resume(&partial, 0)?, &check)?;
+        let mut out = resume(&partial, 0)?;
+        out.write_all(data)?;
+        out.sync_all()?;
     }
     if verified(&partial, spec, &check)?.is_none() {
         let limit = network.with_context(|| {
@@ -392,7 +336,7 @@ impl std::fmt::Display for NoSpace {
                 bytes.div_ceil(1_000_000)
             ),
             Self::Records => f.write_str(
-                "Model record storage is full. Run `boubou list --pins`, then `boubou forget ID` for an unused record."
+                "Model record storage is full. Run `boubou list --pins`, then `boubou forget ID` for an unused record.",
             ),
         }
     }
@@ -846,51 +790,16 @@ mod tests {
         drop(preparation(&root.0, "one", &stop)?);
         assert!(preparation_lock(&root.0).is_err());
         drop(second);
-        drop(preparation_lock(&root.0)?);
-        Ok(())
-    }
-
-    #[test]
-    fn a_waiter_reuses_a_verified_copy_without_sharing_writes() -> Result<()> {
-        if crate::test_support::passed_alone() {
-            return Ok(());
-        }
-        let dir = TestDir::new();
-        let api = dir.0.join("api");
-        let desktop = dir.0.join("desktop");
-        let digest = sha256(&b"abcdef"[..])?;
-        let spec = spec("", &digest);
-        for (source, target) in [(&api, &desktop), (&desktop, &api)] {
-            let first = preparation_lock(&api)?;
-            assert!(matches!(
-                preparation_lock(&api).unwrap_err().downcast_ref(),
-                Some(crate::Unavailable::Busy)
-            ));
-            assert!(
-                preparation(&api, &digest, &|| Err(crate::Cancelled.into()))
-                    .unwrap_err()
-                    .is::<crate::Cancelled>()
-            );
-            fs::write(source.join("weights"), b"abcdef")?;
-            drop(first);
-            let _second = preparation_lock(&api)?;
-            let read = || {
-                fetch_observed(
-                    &spec,
-                    target,
-                    None,
-                    verified(&source.join("weights"), &spec, &|| Ok(()))?
-                        .as_mut()
-                        .map(|file| file as &mut dyn Read),
-                    &|_| Ok(()),
-                )
-            };
-            let copy = read()?;
-            fs::write(source.join("weights"), b"broken")?;
-            assert_eq!(contents(copy), b"abcdef");
-            fs::remove_file(target.join("weights"))?;
-            assert!(read().is_err());
-        }
+        let _removal = preparation_lock(&root.0)?;
+        assert!(matches!(
+            preparation_lock(&root.0).unwrap_err().downcast_ref(),
+            Some(crate::Unavailable::Busy)
+        ));
+        assert!(
+            preparation(&root.0, "one", &stop)
+                .unwrap_err()
+                .is::<crate::Cancelled>()
+        );
         Ok(())
     }
 

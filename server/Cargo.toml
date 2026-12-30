@@ -43,5 +43,4 @@ jsonschema.workspace = true
 sha2.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-dirs.workspace = true
 rcgen = { workspace = true, features = ["pem", "x509-parser"] }

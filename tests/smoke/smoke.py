@@ -93,7 +93,7 @@ def probe(executable):
             detected = json_response(client, "POST", "/v1/audio/detections", 200, payload,
                                      {"Content-Type": "multipart/form-data; boundary=b"}, backend="earshot")
             require(detected == {"model": "earshot:1.2", "segments": []}, "unexpected silence result")
-            require(not (cache / "qwen").exists(), "discovery or detection prepared a model")
+            require(not (cache / "models").exists(), "discovery or detection prepared a model")
             reference(client, *references[0], valid_mp3=True)
     print("Offline discovery, voices, Realtime selection and Earshot passed; listener released")
 

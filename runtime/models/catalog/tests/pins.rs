@@ -3,7 +3,7 @@ use crate::{
     InferenceError, Unavailable,
     activity::{Command, Phase, Source},
     models::{
-        cache::{NoSpace, account_root, listen, preparation_lock},
+        cache::{NoSpace, listen, preparation_lock},
         pin::{Manifest, Origin, Part, Record, supported},
     },
 };
@@ -108,7 +108,7 @@ fn count_blobs() {
 #[test]
 fn authoring_checks_every_voice_before_publishing_and_reads_the_base_once() -> Result<()> {
     let Some(dir) = host()? else { return Ok(()) };
-    let root = dir.join("qwen");
+    let root = dir.join("models");
     let host = Runtime::new(&dir, true);
     let invalid = install(&root, f32::NAN)?;
     let model = invalid.model(None, None)?;
@@ -137,7 +137,7 @@ fn authoring_checks_every_voice_before_publishing_and_reads_the_base_once() -> R
 #[test]
 fn desktop_hashes_once_per_attempt_and_releases_locks_on_consent_and_pause() -> Result<()> {
     let Some(dir) = host()? else { return Ok(()) };
-    let root = dir.join("qwen");
+    let root = dir.join("models");
     let record = install(&root, 1.)?;
     let models = [
         record.model(None, None)?,
@@ -202,7 +202,7 @@ fn desktop_hashes_once_per_attempt_and_releases_locks_on_consent_and_pause() -> 
 #[test]
 fn local_preparation_respects_removal_and_needs_no_writes_after_installation() -> Result<()> {
     let Some(dir) = host()? else { return Ok(()) };
-    let root = dir.join("qwen");
+    let root = dir.join("models");
     let model = install(&root, 1.)?.model(None, None)?;
     let host = Runtime::desktop(&dir);
     let removal = preparation_lock(&root)?;
@@ -232,7 +232,7 @@ fn local_preparation_respects_removal_and_needs_no_writes_after_installation() -
 #[test]
 fn desktop_refuses_a_full_record_store_before_consent() -> Result<()> {
     let Some(dir) = host()? else { return Ok(()) };
-    let root = dir.join("qwen");
+    let root = dir.join("models");
     let model = install(&root, 1.)?.model(None, None)?;
     fs::remove_dir_all(root.join("blobs"))?;
     fs::create_dir(root.join("records"))?;
@@ -251,40 +251,43 @@ fn desktop_refuses_a_full_record_store_before_consent() -> Result<()> {
     assert!(error.is::<NoSpace>());
     let message = format!("{error:#}");
     assert!(message.contains("boubou forget ID") && message.contains("boubou list --pins"));
-    assert!(!message.contains("--desktop") && !message.contains(&*dir.to_string_lossy()));
+    assert!(!message.contains(&*dir.to_string_lossy()));
     Ok(())
 }
 
 #[test]
-fn online_content_neither_imports_nor_reserves_download_space_for_pins() -> Result<()> {
+fn online_content_neither_reserves_download_space_for_pins_nor_uses_damaged_files() -> Result<()> {
     let Some(dir) = host()? else { return Ok(()) };
-    let old = dirs::cache_dir().unwrap().join("boubou/qwen");
-    let api = account_root()?;
-    assert!(old.starts_with(&dir) && api.starts_with(&dir));
-    let model = install(&old, 1.)?.model(None, Some("Second"))?;
+    let root = dir.join("models");
+    let model = install(&root, 1.)?.model(None, Some("Second"))?;
     let Model::Speech(voice) = &model else {
         unreachable!()
     };
-    let host = Runtime::new(&api, false);
-    assert!(host.can_reuse(&model));
-    assert!(!host.executor.missing_voice(voice));
+    let empty = dir.join("empty");
+    let host = Runtime::new(&empty, false);
+    assert!(!host.can_reuse(&model));
+    assert!(host.executor.missing_voice(voice));
     let selection = Selection::resolve_with([("tts", model.id())], |_, _, _| Ok(model.clone()))?;
     host.executor.files.check_space(&selection)?;
-    host.verify(&model, &|| Ok(()))?;
-    assert!(!api.join("qwen").exists());
-    Runtime::desktop(&api).prepare(&model, &|| Ok(()))?;
+    let error = host.verify(&model, &|| Ok(())).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(InferenceError::MissingFiles)
+    ));
+    assert!(!empty.exists());
+
+    let host = Runtime::new(&dir, false);
+    assert!(host.can_reuse(&model));
     assert!(!host.executor.missing_voice(voice));
     host.verify(&model, &|| Ok(()))?;
-
-    fs::remove_dir_all(old.join("blobs"))?;
     let speaker = model.assets().pop().unwrap();
-    let file = api.join("qwen/blobs").join(speaker.sha256);
+    let file = root.join("blobs").join(speaker.sha256);
     fs::write(file, vec![0; speaker.size as usize])?;
     assert!(host.verify(&model, &|| Ok(())).is_err());
     assert!(host.executor.missing_voice(voice));
 
     // Name the damaged file, not its digest.
-    let error = Runtime::desktop(&api)
+    let error = Runtime::desktop(&dir)
         .prepare(&model, &|| Ok(()))
         .unwrap_err();
     assert!(format!("{error:#}").contains("am_b.bin is missing or corrupted"));

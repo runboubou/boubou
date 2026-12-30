@@ -86,19 +86,19 @@ On another host, use `boubou pull @speech.json` to stage the default speaker. Re
 
 ## Model storage
 
-Desktop, `run` and `serve` share one data directory per OS account. Use `boubou list --pins` and `boubou forget ID` for the shared store. The separate `--desktop` switch is gone.
+Desktop, `run` and `serve` share one data root per OS account.
 
-| System | Default directory |
+| System | Default model directory |
 | --- | --- |
-| macOS | `~/Library/Application Support/boubou/desktop` |
-| Windows | `%LOCALAPPDATA%\BouBou` |
-| Linux | `$XDG_DATA_HOME/boubou` or `~/.local/share/boubou` |
+| macOS | `~/Library/Application Support/boubou/models` |
+| Windows | `%LOCALAPPDATA%\BouBou\models` |
+| Linux | `$XDG_DATA_HOME/boubou/models` or `~/.local/share/boubou/models` |
 
-On Linux the first write needs a writable `~/.local/state/boubou`. BouBou saves the data path in `location` and any previous CLI store path in `previous-cache`. A graphical login and a shell can then find the same models and credentials with different XDG settings.
+The `models` directory holds every model family, saved names, IDs and partial downloads. BouBou verifies files before use. Use `boubou list --pins` and `boubou forget ID` to manage selections. The [local service credentials](../server/README.md#connect-from-the-same-account) live in `serve` beside `models`.
 
-The first write imports saved model selections from earlier defaults. Files are verified as needed. The original store remains available for rollback. If a name already points to another revision, that choice stays in place. Use the exact ID to select the other revision.
+For a separate root, set `BOUBOU_HOME` or pass `--cache-dir PATH`. The flag takes precedence. BouBou uses only `models` and `serve` in the selected root for model files and service identity.
 
-To work separately, set `BOUBOU_HOME` or pass `--cache-dir PATH`. The flag takes precedence. A different directory has its own models and service credentials.
+On Linux the first write saves the default data root in `~/.local/state/boubou/location`. Later sessions reuse it even if the graphical login and terminal set different XDG directories.
 
 ## Run alongside apps
 

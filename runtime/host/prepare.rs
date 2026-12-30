@@ -85,8 +85,8 @@ impl Runtime {
         })
     }
 
-    /// A metadata hint for local startup, including previous account defaults.
-    /// No files are fetched or copied. Opening still checks the worker and every digest.
+    /// A metadata hint for local startup. No files are fetched.
+    /// Opening still checks the worker and every digest.
     pub fn can_reuse(&self, model: &Model) -> bool {
         self.executor.files.can_reuse(model)
     }
@@ -100,7 +100,7 @@ impl Runtime {
     }
 
     /// Verify a binding. Online may download, offline only inspects this cache.
-    /// Desktop can import local files and returns Busy immediately on writer contention.
+    /// Desktop can finish a complete partial and returns Busy immediately on writer contention.
     pub fn prepare(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         self.prepare_models(std::slice::from_ref(model), check)
     }
@@ -125,7 +125,7 @@ impl Runtime {
         let (access, wait) = match self.executor.mode {
             Mode::Desktop => (Access::Reuse, Duration::ZERO),
             Mode::Offline => (Access::Inspect, Duration::from_secs(300)),
-            Mode::Online => (Access::Download(0), Duration::from_secs(300)),
+            Mode::Online => (Access::Download, Duration::from_secs(300)),
         };
         self.executor.files.stage(
             model,

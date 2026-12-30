@@ -48,17 +48,15 @@ def regular(path):
 def cold_cache(cache):
     require(cache.is_absolute(), "cache must be absolute")
     home = Path.home()
-    defaults = [home / "Library/Caches/boubou", home / "Library/Application Support/boubou/desktop",
-                home / ".cache/boubou", home / ".local/share/boubou"]
-    for name in ("XDG_CACHE_HOME", "XDG_DATA_HOME"):
+    defaults = [home / "Library/Application Support/boubou", home / ".local/share/boubou"]
+    for name in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         base = Path(os.environ.get(name, ""))
         if base.is_absolute():
-            defaults.append(base / "boubou")
-    for name in ("location", "previous-cache"):
-        location = home / ".local/state/boubou" / name
-        if location.exists():
-            require(regular(location) and location.stat().st_size <= 4096, "invalid account data location")
-            defaults.append(Path(location.read_bytes().decode().removesuffix("\n")))
+            defaults.append(base / ("BouBou" if name == "LOCALAPPDATA" else "boubou"))
+    location = home / ".local/state/boubou/location"
+    if location.exists():
+        require(regular(location) and location.stat().st_size <= 4096, "invalid account data location")
+        defaults.append(Path(location.read_bytes().decode().removesuffix("\n")))
     resolved = cache.resolve()
     require(resolved != Path(resolved.anchor) and not any(resolved.is_relative_to(path.resolve()) for path in defaults),
             "use an isolated cache, not the default cache")
@@ -71,9 +69,9 @@ def cold_cache(cache):
 
 def inventory(cache):
     """An offline restart must leave the same files with the same bytes and identities."""
-    root = cache / "qwen" / "hub"
+    root = cache / "models" / "hub"
     require(root.is_dir() and not root.is_symlink() and not root.parent.is_symlink(), "model cache is missing or unsafe")
-    require(not (cache / "qwen/runtimes").exists(), "unexpected Python runtime")
+    require(not (cache / "models/runtimes").exists(), "unexpected Python runtime")
     result = {}
     for path in root.rglob("*"):
         before = path.lstat()

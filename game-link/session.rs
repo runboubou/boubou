@@ -469,7 +469,7 @@ mod tests {
             return Ok(());
         };
         let runtime = Runtime::desktop(&dir);
-        let blobs = dir.join("qwen/blobs");
+        let blobs = dir.join("models/blobs");
         std::fs::create_dir_all(&blobs)?;
         let manifest = boubou_runtime::test_support::gguf();
         std::fs::write(blobs.join(&manifest.files[0].sha256), b"gguf")?;

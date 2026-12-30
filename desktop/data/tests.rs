@@ -17,8 +17,7 @@ fn link_folder(target: &Path, link: &Path) {
     }
 }
 
-const OURS: [&str; 25] = [
-    "api-key",
+const OURS: [&str; 24] = [
     "serve/key",
     "serve/key.new",
     "serve/connection.json",
@@ -46,20 +45,22 @@ const OURS: [&str; 25] = [
 ];
 
 const MODELS: [&str; 3] = [
-    "qwen/hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
-    "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
-    "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin.part",
+    "models/hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+    "models/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
+    "models/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin.part",
 ];
 
 // Other processes can be waiting on this lock during an uninstall.
-const MODEL_LOCK: [&str; 1] = ["qwen/install.lock"];
-const OTHERS: [&str; 14] = [
+const MODEL_LOCK: [&str; 1] = ["models/install.lock"];
+const OTHERS: [&str; 16] = [
+    "api-key",
+    "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
     "serve/key.new.new",
     "serve/lock.new",
     "serve/127.0.0.1/lock.new",
     "serve/127.0.0.1/certificate.pem.new.new",
     "serve/other/key.der",
-    "qwen/hub/other.gguf",
+    "models/hub/other.gguf",
     "notes.txt",
     "BouBou-Setup.exe.txt",
     "voices/mine.wav",
@@ -164,6 +165,21 @@ fn without_models_there_is_nothing_to_keep() {
     assert_eq!(models(&data.folder), 0);
     assert!(data.remove(true).is_empty());
     assert!(!data.folder.exists());
+}
+
+#[test]
+fn an_unmanaged_models_folder_stays_unchanged() {
+    let files = [
+        "models/proof.gguf",
+        "models/records/notes",
+        "models/hub/custom.gguf",
+    ];
+    let data = Data::new(&[&files]);
+    let proof = data.folder.join(files[0]);
+    let original = fs::read(&proof).unwrap();
+    assert!(data.remove(false).is_empty());
+    assert_eq!(data.files(), sorted(&[&files]));
+    assert_eq!(fs::read(proof).unwrap(), original);
 }
 
 #[test]
@@ -292,12 +308,12 @@ fn the_claim_ends_before_its_lock_goes() {
 fn a_redirected_model_cache_is_never_followed() {
     let data = Data::new(&[&MODELS]);
     let target = data.outside.join("other");
-    let cache = data.folder.join("qwen");
+    let cache = data.folder.join("models");
     fs::rename(&cache, &target).unwrap();
     link_folder(&target, &cache);
     assert_eq!(models(&data.folder), 0);
     assert_eq!(data.remove(false), [cache]);
     for model in MODELS {
-        assert!(target.join(model.strip_prefix("qwen/").unwrap()).exists());
+        assert!(target.join(model.strip_prefix("models/").unwrap()).exists());
     }
 }

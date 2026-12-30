@@ -75,11 +75,7 @@ mod tests {
     fn only_an_unlinked_private_key_survives_restart() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("boubou-key-{}", random_hex::<16>()?));
         fs::create_dir(&dir)?;
-        use std::io::Write;
-        let previous = random_hex::<32>()?;
-        writeln!(files::private::create(&dir.join("api-key"))?, "{previous}")?;
         let first = key(&dir)?;
-        assert!(first == previous);
         let path = dir.join("serve/key");
         assert!(key(&dir)? == first);
         let alias = dir.join("alias");

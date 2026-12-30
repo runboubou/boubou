@@ -30,6 +30,8 @@ fn offline(cache: &Path) -> Door {
 #[test]
 fn concurrent_starts_share_one_identity_and_notice_renewal() -> Result<()> {
     let cache = cache();
+    fs::create_dir_all(&cache)?;
+    fs::write(cache.join("api-key"), b"unrelated")?;
     let (first, other) = thread::scope(|scope| {
         let second = scope.spawn(|| offline(&cache));
         (offline(&cache), second.join().unwrap())
@@ -67,6 +69,7 @@ fn concurrent_starts_share_one_identity_and_notice_renewal() -> Result<()> {
         assert!(exchange(stream, &query(link)).starts_with("HTTP/1.1 200 "));
     }
     drop((first, other, renewed));
+    assert_eq!(fs::read(cache.join("api-key"))?, b"unrelated");
     fs::remove_dir_all(cache)?;
     Ok(())
 }

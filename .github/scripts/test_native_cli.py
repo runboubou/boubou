@@ -206,7 +206,7 @@ esac
             worker = dest / name
             self.assertTrue(os.access(worker, os.X_OK), name)
             self.assertEqual(receipt[field], smoke.sha256(worker))
-        self.assertFalse((dest / "qwen").exists())
+        self.assertFalse((dest / "models").exists())
         with self.assertRaises(smoke.SmokeError):
             prepare()
 
@@ -239,7 +239,7 @@ esac
         self.assertEqual(contents(self.dest / names[LINUX]), contents(from_mac / names[LINUX]))
         with patch.dict(smoke.BUILD, LICENSES=LICENSES):
             extracted = smoke.verify(self.dest / names[LINUX], self.work, LINUX, VERSION, SOURCE)
-        self.assertFalse((extracted / "qwen").exists())
+        self.assertFalse((extracted / "models").exists())
         self.assertEqual(smoke.linux_receipt(extracted), smoke.sha256(self.linux / "SHA256SUMS"))
         with self.assertRaisesRegex(SystemExit, "Apple Silicon"):
             self.build(host=("linux", "x86_64"))
@@ -291,7 +291,7 @@ esac
         for name, kind, message in (
             (f"{self.name}/../escape", tarfile.REGTYPE, "unsafe"),
             ("/absolute", tarfile.REGTYPE, "unsafe"),
-            (f"{self.name}/qwen\\escape", tarfile.REGTYPE, "unsafe"),
+            (f"{self.name}/models\\escape", tarfile.REGTYPE, "unsafe"),
             (f"{self.name}/boubou", tarfile.REGTYPE, "duplicate"),
             (f"{self.name}/BOUBOU", tarfile.REGTYPE, "duplicate"),
             (f"{self.name}/link", tarfile.SYMTYPE, "non-regular"),

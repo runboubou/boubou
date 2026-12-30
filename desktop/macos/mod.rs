@@ -51,7 +51,6 @@ mod menu {
     };
     use std::{
         ffi::{CString, c_char},
-        path::PathBuf,
         process::ExitCode,
         sync::{Arc, Mutex, PoisonError, atomic::Ordering, mpsc},
     };
@@ -114,39 +113,13 @@ mod menu {
     }
 
     fn retry(actions: &mpsc::Receiver<Command>) -> bool {
-        // Startup can fail before the host reads a saved Pause.
+        // Claiming the mailbox can fail before the host reads a saved Pause.
         matches!(
             actions
                 .iter()
                 .find(|a| matches!(a, Command::Start | Command::Quit)),
             Some(Command::Start)
         )
-    }
-
-    fn prepare_store(
-        stopped: &std::sync::atomic::AtomicBool,
-        activity: &Host,
-        actions: &mpsc::Receiver<Command>,
-        publish: impl Fn(Display),
-    ) -> Option<PathBuf> {
-        use boubou_runtime::models::cache::{account_root, migrate};
-        loop {
-            let error = match account_root().and_then(|root| {
-                migrate(&root, &|| boubou_runtime::check_cancel(stopped))?;
-                Ok(root)
-            }) {
-                Ok(root) => return Some(root),
-                Err(error) => error,
-            };
-            activity.set_listener(Listener::Failed);
-            trace("local_store_failed", format_args!("{error:#}"));
-            publish(Err("Cannot open the model cache."));
-            if !retry(actions) {
-                return None;
-            }
-            activity.set_listener(Listener::Starting);
-            publish(Ok(Status::Standby));
-        }
     }
 
     struct Desktop {
@@ -174,18 +147,17 @@ mod menu {
                 ));
                 return;
             }
+            let Ok(root) = boubou_runtime::models::cache::account_root() else {
+                publish(Err("Cannot locate BouBou data."));
+                return;
+            };
             if unsafe { bou_paused() } {
                 let _ = self.commands.send(Command::Pause);
                 publish(Ok(Status::Paused));
             }
-            let activity = self.activity.clone();
+            let runtime = Arc::new(boubou_runtime::Runtime::desktop(&root));
+            self.activity = runtime.activity.clone();
             self.background = Some(Background::start(move |stopped| {
-                let Some(root) = prepare_store(stopped, &activity, &receive, &publish) else {
-                    return;
-                };
-                let mut runtime = boubou_runtime::Runtime::desktop(&root);
-                runtime.activity = activity;
-                let runtime = Arc::new(runtime);
                 std::thread::scope(|scope| {
                     let api = runtime.clone();
                     scope.spawn(move || {
@@ -404,30 +376,6 @@ mod menu {
         assert!(state.retries.is_empty());
         let menu = snapshot(app.activity.snapshot(), &state.display, Page::Home, false);
         assert_eq!(menu.rows()[3].action, Some(Action::Retry(0)));
-    }
-
-    #[test]
-    fn retry_continues_startup_after_the_store_is_repaired() {
-        let Some(home) = boubou_runtime::test_support::isolated_host().unwrap() else {
-            return;
-        };
-        let root = boubou_runtime::models::cache::account_root().unwrap();
-        assert!(root.starts_with(home));
-        let blocked = root.join("qwen");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(&blocked, []).unwrap();
-        let (tx, rx) = mpsc::channel();
-        let activity = Host::default();
-        let opened = prepare_store(&false.into(), &activity, &rx, |status| {
-            if status.is_err() {
-                assert_eq!(activity.snapshot().listener, Listener::Failed);
-                std::fs::remove_file(&blocked).unwrap();
-                tx.send(Command::Start).unwrap();
-            }
-        });
-        assert_eq!(opened, Some(root));
-        assert!(!blocked.exists());
-        assert_eq!(activity.snapshot().listener, Listener::Starting);
     }
 
     #[test]

@@ -84,7 +84,7 @@ fn reference_speech_checks_fields_and_recording_before_preparation() {
     let mut broken = frame.repeat(126);
     broken[60 * frame.len()] = 0;
     invalid(&broken);
-    assert!(!cache.join("qwen").exists());
+    assert!(!cache.join("models").exists());
 
     // Only a valid request reaches the empty offline cache.
     for (model, code, wav) in [

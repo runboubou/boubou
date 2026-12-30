@@ -565,7 +565,6 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "boubou-runtime",
- "dirs",
  "form_urlencoded",
  "httparse",
  "jsonschema",

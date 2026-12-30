@@ -37,7 +37,7 @@ async function dataRoot() {
     }
     return join(LOCALAPPDATA, "BouBou");
   }
-  if (process.platform === "darwin") return join(homedir(), "Library/Application Support/boubou/desktop");
+  if (process.platform === "darwin") return join(homedir(), "Library/Application Support/boubou");
   try {
     const path = join(homedir(), ".local/state/boubou/location");
     const file = await lstat(path);

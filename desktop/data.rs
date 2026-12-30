@@ -74,7 +74,6 @@ fn remove_with(
     for name in SETUP {
         sweep.remove(&data.join(name));
     }
-    sweep.clear(data, |name| name == "api-key");
     let service = data.join("serve");
     if sweep.enters(&service) {
         // The service writes one .new file per credential and never stages its locks.
@@ -95,7 +94,7 @@ fn remove_with(
                 Ok(()) => break,
                 Err(_) if Instant::now() < sweep.until => thread::sleep(Duration::from_millis(100)),
                 Err(_) => {
-                    sweep.left.push(data.join("qwen"));
+                    sweep.left.push(data.join("models"));
                     break;
                 }
             }

@@ -3,37 +3,6 @@ use super::*;
 use std::time::SystemTime;
 
 #[test]
-fn only_the_account_inherits_its_previous_key_and_lan_identity() -> Result<()> {
-    let Some(home) = boubou_runtime::test_support::isolated_host()? else {
-        return Ok(());
-    };
-    let store = boubou_runtime::models::cache::account_root()?;
-    let old = dirs::cache_dir().unwrap().join("boubou");
-    assert!(old.starts_with(&home) && store.starts_with(&home));
-    let key = credentials::key(&old)?;
-    let lan = Ipv4Addr::new(192, 168, 0, 7);
-    identity(&old, lan, None)?;
-    let address = lan.to_string();
-    let file = Path::new("serve").join(&address).join("certificate.der");
-    let expected = fs::read(old.join(&file))?;
-
-    let separate = home.join("custom");
-    assert!(credentials::key(&separate)? != key);
-    credentials::inherit_lan(&separate, &address, "certificate.der")?;
-    assert!(!separate.join(&file).exists());
-
-    let door = offline(&store);
-    assert!(credentials::key(&store)? == key);
-    assert!(!store.join(&file).exists());
-    drop(door);
-    credentials::inherit_lan(&store, &address, "certificate.der")?;
-    identity(&store, lan, None)?;
-    assert_eq!(fs::read(store.join(&file))?, expected);
-    assert_eq!(fs::read(old.join(&file))?, expected);
-    Ok(())
-}
-
-#[test]
 fn a_lan_listener_keeps_loopback_exclusive() {
     let network = credentials::network_address();
     let listeners = listen(0, network).unwrap();

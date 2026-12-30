@@ -478,7 +478,7 @@ def check_troubles(exe, data, env):
                 raise AssertionError("The app must hold the mailbox lock while it answers")
         except BlockingIOError:
             pass
-        if (data / "BouBou/qwen/hub").exists():
+        if (data / "BouBou/models/hub").exists():
             raise AssertionError("A paused game downloaded models")
     close(owner, window)
 
@@ -564,7 +564,7 @@ def check(exe, data):
     client = local_client(data / "BouBou", 2682)
     api.json_response(client, "GET", "/v1/models", 401)
     api.json_response(client, "GET", "/v1/models", 200)
-    if (data / "BouBou/qwen/hub").exists():
+    if (data / "BouBou/models/hub").exists():
         raise AssertionError("Desktop discovery downloaded models")
 
     # After Explorer restarts, the shell has forgotten the icon until the owner adds it again.

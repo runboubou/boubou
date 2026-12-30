@@ -20,7 +20,7 @@ fn a_single_nondefault_voice_installs_the_binding_but_not_other_voices() -> Resu
     );
     test_support::write_program(&dir.join("boubou-pocket"), "#!/bin/sh\nexit 1\n");
     for asset in other.assets() {
-        let path = dir.join("qwen").join(asset.path);
+        let path = dir.join("models").join(asset.path);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::File::create(path)?.set_len(asset.size)?;
     }
@@ -31,7 +31,7 @@ fn a_single_nondefault_voice_installs_the_binding_but_not_other_voices() -> Resu
 }
 
 #[test]
-fn offline_voice_admission_reuses_files_only_from_previous_defaults() -> Result<()> {
+fn local_admission_never_combines_files_from_separate_stores() -> Result<()> {
     let Some(dir) = isolated_host()? else {
         return Ok(());
     };
@@ -42,52 +42,29 @@ fn offline_voice_admission_reuses_files_only_from_previous_defaults() -> Result<
         ..POCKET
     };
     let model = Model::Speech(Bound::builtin(&VOICE));
-    let account = crate::models::cache::account_root()?;
-    let api = dirs::cache_dir().unwrap().join("boubou");
-    let cli = Inventory::new(&api);
-    fs::create_dir_all(&cli.root)?;
-    let host = Inventory::new(&account);
-    for (asset, root) in model.assets().into_iter().zip([&host.root, &cli.root]) {
-        let path = root.join(asset.path);
+    let stores = ["first", "second"].map(|name| dir.join(name));
+    let write = |store: &Path, asset: Asset<&str>| -> Result<()> {
+        let path = store.join("models").join(asset.path);
         fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, b"a")?;
+        Ok(fs::write(path, b"a")?)
+    };
+    for (store, asset) in stores.iter().zip(model.assets()) {
+        write(store, asset)?;
     }
-    assert!(!cli.present(&model, false));
-    let runtime = Runtime::new(&api, true);
-    assert!(
-        runtime
-            .prepare(&model, &|| Ok(()))
-            .unwrap_err()
-            .is::<crate::InferenceError>()
-    );
-    assert!(!runtime.installed(&model));
-    let desktop = Runtime::desktop(&account);
-    assert!(desktop.installed(&model));
-    assert!(desktop.can_reuse(&model));
-    assert!(!cli.can_reuse(&model));
-    let custom = Runtime::desktop(&dir);
-    assert!(!custom.can_reuse(&model));
-    assert!(matches!(
-        custom
-            .prepare(&model, &|| Ok(()))
-            .unwrap_err()
-            .downcast_ref(),
-        Some(crate::InferenceError::MissingFiles)
-    ));
-    let lock = crate::models::cache::preparation_lock(&host.root)?;
-    assert!(matches!(
-        desktop
-            .prepare(&model, &|| Ok(()))
-            .unwrap_err()
-            .downcast_ref(),
-        Some(crate::Unavailable::Busy)
-    ));
-    drop(lock);
+    let [offline, desktop] = [Runtime::new(&stores[0], true), Runtime::desktop(&stores[1])];
+    let refused = |host: &Runtime| {
+        assert!(!host.installed(&model) && !host.can_reuse(&model));
+        assert!(matches!(
+            host.prepare(&model, &|| Ok(())).unwrap_err().downcast_ref(),
+            Some(crate::InferenceError::MissingFiles)
+        ));
+    };
+    refused(&offline);
+    refused(&desktop);
+    write(&stores[1], model.assets()[0])?;
     desktop.prepare(&model, &|| Ok(()))?;
     assert!(desktop.installed(&model));
-    assert!(!cli.present(&model, false));
-    fs::remove_dir_all(cli.root)?;
-    Runtime::new(&account, true).verify(&model, &|| Ok(()))?;
+    refused(&offline);
     Ok(())
 }
 
@@ -114,7 +91,7 @@ fn discovery_does_not_replace_offline_verification_or_worker_readiness() -> Resu
     let files = model
         .assets()
         .into_iter()
-        .map(|asset| dir.join("qwen").join(asset.path))
+        .map(|asset| dir.join("models").join(asset.path))
         .collect::<Vec<_>>();
     for path in &files {
         fs::create_dir_all(path.parent().unwrap())?;
@@ -144,35 +121,26 @@ fn discovery_does_not_replace_offline_verification_or_worker_readiness() -> Resu
 }
 
 #[test]
-fn migration_respects_the_removal_lock_and_recovers_a_complete_partial() -> Result<()> {
+fn local_reuse_respects_the_removal_lock_and_recovers_a_complete_partial() -> Result<()> {
     let Some(dir) = isolated_host()? else {
         return Ok(());
     };
-    let root = dirs::cache_dir().unwrap().join("boubou/qwen");
-    assert!(root.starts_with(&dir));
-    let held = crate::models::cache::preparation_lock(&root)?;
-    let source = root.join(STT.files[0].path);
-    fs::create_dir_all(source.parent().unwrap())?;
-    fs::write(&source, b"a")?;
-    let cache = crate::models::cache::account_root()?;
-    assert!(cache.starts_with(&dir));
-    let inventory = crate::models::cache::Inventory::new(&cache);
-    let model = Model::Recognition(Bound::builtin(&STT));
-    let import = || inventory.open(&model, Access::Reuse, std::time::Duration::ZERO, &|| Ok(()));
-    assert!(matches!(
-        import().unwrap_err().downcast_ref(),
-        Some(crate::Unavailable::Busy)
-    ));
-    drop(held);
-    import()?;
-    // An unreadable old cache cannot block recovery from our own complete partial.
-    use std::os::unix::fs::PermissionsExt;
+    let inventory = Inventory::new(&dir);
     let installed = inventory.root.join(STT.files[0].path);
     let mut partial = installed.as_os_str().to_owned();
     partial.push(".part");
-    fs::rename(&installed, &partial)?;
-    fs::set_permissions(&source, fs::Permissions::from_mode(0o000))?;
-    import()?;
+    fs::create_dir_all(installed.parent().unwrap())?;
+    fs::write(&partial, b"a")?;
+    let model = Model::Recognition(Bound::builtin(&STT));
+    let reuse = || inventory.open(&model, Access::Reuse, std::time::Duration::ZERO, &|| Ok(()));
+    let removal = crate::models::cache::preparation_lock(&inventory.root)?;
+    assert!(matches!(
+        reuse().unwrap_err().downcast_ref(),
+        Some(crate::Unavailable::Busy)
+    ));
+    assert!(!installed.exists());
+    drop(removal);
+    reuse()?;
     assert_eq!(fs::read(installed)?, b"a");
     Ok(())
 }

@@ -8,9 +8,9 @@ use crate::{
     InferenceError, Unavailable,
     activity::{Phase, phase},
 };
-#[cfg(unix)]
-pub use account::previous_cli;
-pub use account::{account_root, migrate};
+pub use account::account_root;
+#[cfg(target_os = "linux")]
+pub use account::claim;
 use anyhow::{Context, Result, ensure};
 use download::Download;
 pub(crate) use download::abandonable;
@@ -55,7 +55,7 @@ impl Verified {
 type Probe<'a> = &'a dyn Fn(&Model, &fs::File) -> Result<()>;
 
 pub(super) fn root(cache: &Path) -> PathBuf {
-    cache.join("qwen")
+    cache.join("models")
 }
 
 /// Network bytes still needed for each digest. Files can change after the estimate,
@@ -149,7 +149,6 @@ fn pin(asset: Asset<&str>) -> Result<Download<'_>> {
 /// Discovery reads metadata. Dispatch verifies all selected digests.
 pub(crate) struct Inventory {
     pub(crate) root: PathBuf,
-    previous: Vec<PathBuf>,
     /// Wake unanswered prompts after another consumer publishes local files.
     pub(crate) published: AtomicU64,
     // A hint only. Discard old negative results to bound unlisted origins.
@@ -170,10 +169,8 @@ struct Stamp {
 
 impl Inventory {
     pub(crate) fn new(cache: &Path) -> Self {
-        let root = root(cache);
         Self {
-            previous: account::previous(&root),
-            root,
+            root: root(cache),
             published: AtomicU64::new(0),
             rejected: Mutex::default(),
         }
@@ -183,7 +180,6 @@ impl Inventory {
     // starting with the requested snapshot. Never scan user directories.
     fn copies<'a>(
         &'a self,
-        root: &'a Path,
         asset: Asset<&'a str>,
     ) -> impl Iterator<Item = (PathBuf, fs::Metadata)> + 'a {
         static PATHS: LazyLock<HashMap<&str, BTreeSet<&str>>> = LazyLock::new(|| {
@@ -210,14 +206,14 @@ impl Inventory {
                     .filter(move |path| path != &skip),
             )
             .filter_map(move |relative| {
-                integrity::safe_destination(root, &relative).ok()?;
-                let path = root.join(&relative);
+                integrity::safe_destination(&self.root, &relative).ok()?;
+                let path = self.root.join(&relative);
                 let meta = path.symlink_metadata().ok()?;
                 if !meta.is_file() || meta.len() != asset.size {
                     return None;
                 }
                 // Unusable alternate copies must not prevent a fresh download.
-                if root != self.root || relative != requested {
+                if relative != requested {
                     download::open(&path).ok()?;
                 }
                 Some((path, meta))
@@ -233,10 +229,7 @@ impl Inventory {
             for asset in model.assets() {
                 let relative = location(asset);
                 integrity::safe_destination(root, &relative)?;
-                done += if self
-                    .stores()
-                    .any(|source| self.candidates(source, asset).next().is_some())
-                {
+                done += if self.copies(asset).next().is_some() {
                     asset.size
                 } else {
                     root.join(format!("{}.part", relative.display()))
@@ -249,20 +242,17 @@ impl Inventory {
         Ok((done, total))
     }
 
-    pub(crate) fn check_space(&self, selection: &super::catalog::Selection) -> Result<u64> {
+    pub(crate) fn check_space(&self, selection: &super::catalog::Selection) -> Result<()> {
         let (done, total) = self.progress(selection)?;
         if done < total {
             fs::create_dir_all(&self.root)?;
             download::check_space(&self.root, total - done)?;
         }
-        Ok(total - done)
+        Ok(())
     }
 
     pub(crate) fn present(&self, model: &Model, any_voice: bool) -> bool {
-        let present = |asset: Asset<&str>| {
-            self.stores()
-                .any(|root| self.copies(root, asset).next().is_some())
-        };
+        let present = |asset: Asset<&str>| self.copies(asset).next().is_some();
         match model {
             Model::Speech(b) if any_voice => b.available(present),
             _ => {
@@ -272,20 +262,13 @@ impl Inventory {
         }
     }
 
-    fn stores(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(&self.root)
-            .chain(&self.previous)
-            .map(PathBuf::as_path)
-    }
-
     // A queued game may probe after each heartbeat. Never hash an unchanged
     // corrupt file in a loop, and never hold the guard during file I/O.
     fn candidates<'a>(
         &'a self,
-        root: &'a Path,
         asset: Asset<&'a str>,
     ) -> impl Iterator<Item = (PathBuf, Stamp)> + 'a {
-        self.copies(root, asset).filter_map(move |(path, meta)| {
+        self.copies(asset).filter_map(move |(path, meta)| {
             #[cfg(unix)]
             use std::os::unix::fs::MetadataExt;
             let stamp = Stamp {
@@ -306,15 +289,15 @@ impl Inventory {
         })
     }
 
-    /// Reuse only sources the caller can import, excluding known damaged copies.
+    /// A metadata check that excludes known damaged copies.
     pub(crate) fn can_reuse(&self, model: &Model) -> bool {
         if model.preview_only() {
             return false;
         }
-        model.assets().into_iter().all(|asset| {
-            self.stores()
-                .any(|root| self.candidates(root, asset).next().is_some())
-        })
+        model
+            .assets()
+            .into_iter()
+            .all(|asset| self.candidates(asset).next().is_some())
     }
 
     /// Verify a changed candidate off the menu thread before retiring an offer.
@@ -329,10 +312,8 @@ impl Inventory {
                 return false;
             }
             let Ok(spec) = pin(asset) else { return false };
-            self.stores().any(|root| {
-                self.reusable(root, asset, &spec, check)
-                    .is_ok_and(|file| file.is_some())
-            })
+            self.reusable(asset, &spec, check)
+                .is_ok_and(|file| file.is_some())
         })
     }
 
@@ -353,7 +334,7 @@ impl Inventory {
 
     fn missing_assets<'a>(
         &self,
-        assets: impl Iterator<Item = Asset<&'a str>> + Clone,
+        assets: impl Iterator<Item = Asset<&'a str>>,
         ready: &mut Verified,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<Missing>> {
@@ -361,10 +342,8 @@ impl Inventory {
         let mut seen = BTreeMap::new();
         let mut missing: Option<Missing> = None;
         let mut room = 0;
-        let mut remaining: u64 = assets.clone().map(|asset| asset.size).sum();
         for asset in assets {
             check()?;
-            remaining -= asset.size;
             // The first snapshot receives the download. Later ones reuse it.
             if let Some(size) = seen.insert(asset.sha256, asset.size) {
                 ensure!(
@@ -394,30 +373,15 @@ impl Inventory {
                 }
             }
             // Read the partial before the final path, so a rename in between is not missed.
-            let mut bytes = kept();
-            let mut file = self.reusable(root, asset, &spec, check)?;
-            if file.is_none() && !self.previous.is_empty() {
-                file = self.import(
-                    asset,
-                    &spec,
-                    Access::Download(0),
-                    Duration::MAX,
-                    remaining + room,
-                    check,
-                )?;
-                bytes = kept();
-                if file.is_none() && bytes == 0 {
-                    file = self.reusable(root, asset, &spec, check)?;
-                }
-            }
-            if let Some(file) = file {
+            let kept = kept();
+            if let Some(file) = self.reusable(asset, &spec, check)? {
                 ready.insert(asset, file);
                 continue;
             }
             let needed = missing.get_or_insert_default();
-            room += asset.size - bytes;
+            room += asset.size - kept;
             // A full partial that failed verification starts over.
-            let resumable = if bytes < asset.size { bytes } else { 0 };
+            let resumable = if kept < asset.size { kept } else { 0 };
             needed
                 .0
                 .insert(asset.sha256.to_owned(), asset.size - resumable);
@@ -511,7 +475,7 @@ impl Inventory {
         // Allow an exact hit only. Never publish, copy or probe without a guard.
         let keep = download::retain(&self.root, &waiting(wait, check));
         let access = match keep {
-            Ok(_) => data.map_or(Access::Download(0), Access::Import),
+            Ok(_) => data.map_or(Access::Download, Access::Import),
             Err(ref error)
                 if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
                     matches!(
@@ -616,12 +580,11 @@ impl Inventory {
 
     fn reusable(
         &self,
-        root: &Path,
         asset: Asset<&str>,
         spec: &Download<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<fs::File>> {
-        for (path, stamp) in self.candidates(root, asset) {
+        for (path, stamp) in self.candidates(asset) {
             if let Some(file) = download::verified(&path, spec, check)? {
                 return Ok(Some(file));
             }
@@ -630,87 +593,6 @@ impl Inventory {
                 rejected.clear();
             }
             rejected.insert(path, stamp);
-        }
-        Ok(None)
-    }
-
-    /// Lock the old store before the new one. Release both before any network
-    /// operation or approval. Only prepare a prefix if a download can use it.
-    fn import(
-        &self,
-        asset: Asset<&str>,
-        spec: &Download<'_>,
-        access: Access<'_>,
-        lock_wait: Duration,
-        remaining: u64,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Option<fs::File>> {
-        for old in &self.previous {
-            if matches!(access, Access::Inspect) {
-                if let Some(file) = self.reusable(old, asset, spec, check)? {
-                    return Ok(Some(file));
-                }
-                continue;
-            }
-            let relative = location(asset);
-            let partial = format!("{}.part", relative.display());
-            let source = old.join(&partial);
-            let has_partial = || {
-                integrity::safe_destination(old, &relative).is_ok()
-                    && source.symlink_metadata().is_ok_and(|m| {
-                        m.is_file()
-                            && (m.len() == spec.size
-                                || matches!(access, Access::Download(_) | Access::Approved(_)))
-                    })
-                    && download::open(&source).is_ok()
-            };
-            if self.candidates(old, asset).next().is_none() && !has_partial() {
-                continue;
-            }
-            let wait = waiting(lock_wait, check);
-            let source_lock = download::previous(old, asset.sha256, &wait)?;
-            let _new = download::preparation(&self.root, asset.sha256, &wait)?;
-            check()?;
-            integrity::safe_destination(&self.root, &relative)?;
-            if let Some(file) = self.reusable(&self.root, asset, spec, check)? {
-                return Ok(Some(file));
-            }
-            let mut cached = self.reusable(old, asset, spec, check)?;
-            if cached.is_none() && source_lock.is_some() && has_partial() {
-                cached =
-                    match download::inherit_partial(&source, &self.root.join(partial), spec, check)
-                    {
-                        // Another old store may already contain the complete file.
-                        Err(error) if error.is::<NoSpace>() => continue,
-                        result => result?,
-                    };
-            }
-            if let Some(mut source) = cached {
-                // Copying an already usable file must not crowd out missing files.
-                let keep_free = match access {
-                    Access::Download(bytes) => remaining.max(bytes),
-                    _ => remaining,
-                };
-                if download::check_space(&self.root, asset.size.saturating_add(keep_free)).is_err()
-                {
-                    return Ok(Some(source));
-                }
-                let path = self.root.join(relative);
-                let file = match download::fetch_observed(
-                    spec,
-                    path.parent().unwrap(),
-                    None,
-                    Some(&mut source),
-                    &|_| check(),
-                ) {
-                    // Space is checked before copying. The verified open file
-                    // remains usable even if the disk cannot hold a second copy.
-                    Err(error) if error.is::<NoSpace>() => return Ok(Some(source)),
-                    result => result?,
-                };
-                self.published.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(file));
-            }
         }
         Ok(None)
     }
@@ -725,11 +607,8 @@ impl Inventory {
     ) -> Result<Vec<(Asset<&'a str>, fs::File)>> {
         let root = &self.root;
         let mut files = Vec::new();
-        let total: u64 = assets.iter().map(|asset| asset.size).sum();
-        let mut remaining = total;
         for &asset in assets {
             check()?;
-            remaining -= asset.size;
             let destination = location(asset);
             let relative = destination.as_path();
             integrity::safe_destination(root, relative)?;
@@ -747,12 +626,8 @@ impl Inventory {
                 ..pin(asset)?
             };
             let path = root.join(relative);
-            let open = || self.reusable(root, asset, &spec, check);
+            let open = || self.reusable(asset, &spec, check);
             let file = if let Some(file) = open()? {
-                file
-            } else if let Some(file) =
-                self.import(asset, &spec, access, lock_wait, remaining, check)?
-            {
                 file
             } else {
                 let network = access
@@ -768,19 +643,18 @@ impl Inventory {
                     files.push((asset, file));
                     continue;
                 }
-                let mut source = access;
-                let cached: Option<&mut dyn Read> = if let Access::Import(bytes) = &mut source {
-                    Some(bytes)
-                } else {
-                    None
+                let data = match access {
+                    Access::Import(bytes) => Some(bytes),
+                    _ => None,
                 };
                 // Count the requested files together, including those already here.
                 let done = files.iter().map(|(a, _)| a.size).sum::<u64>();
+                let total = assets.iter().map(|a| a.size).sum();
                 let file = download::fetch_observed(
                     &spec,
                     path.parent().unwrap(),
                     network,
-                    cached,
+                    data,
                     &|received| {
                         if let Some(bytes) = received {
                             phase(Phase::Downloading(done + bytes, total));
@@ -809,10 +683,9 @@ impl Inventory {
 pub(crate) enum Access<'a> {
     /// Inspect the selected cache without writing to it.
     Inspect,
-    /// May import a local copy or recover a complete partial.
+    /// May recover a complete partial.
     Reuse,
-    /// Leave room for the session's outstanding downloads when importing older files.
-    Download(u64),
+    Download,
     Approved(&'a Missing),
     Import(&'a [u8]),
 }
@@ -823,7 +696,7 @@ impl Access<'_> {
             Self::Inspect => anyhow::bail!(InferenceError::MissingFiles),
             Self::Reuse | Self::Import(_) => Ok(None),
             Self::Approved(approved) => Ok(Some(approved.limit(digest))),
-            Self::Download(_) => Ok(Some(u64::MAX)),
+            Self::Download => Ok(Some(u64::MAX)),
         }
     }
 }
@@ -876,6 +749,10 @@ pub fn remove_models(cache: &Path) -> Result<()> {
     let root = root(cache);
     if root.exists() {
         integrity::safe_destination(&root, Path::new("install.lock"))?;
+        // Do not create an installation lock for an unrelated directory.
+        if !root.join("install.lock").try_exists()? && installed_files(cache).next().is_none() {
+            return Ok(());
+        }
         let _lock = download::preparation_lock(&root)?;
         for path in installed_files(cache) {
             fs::remove_file(&path)?;

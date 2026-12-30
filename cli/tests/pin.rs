@@ -61,7 +61,7 @@ fn reissue_is_local_deterministic_and_never_replaces_a_file() {
     let home = dir.path();
     let record = vad();
     // Seed the stored mapping by SHA-256 of the pin. No model download or launch is needed.
-    let store = home.join("cache/qwen/records");
+    let store = home.join("cache/models/records");
     fs::create_dir_all(&store).unwrap();
     let mapping = store.join(VAD_DIGEST);
     fs::write(&mapping, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -152,7 +152,7 @@ fn offline_repair_keeps_the_selected_speaker_and_backend() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let record = speech();
-    let store = home.join("deploy space/qwen/records");
+    let store = home.join("deploy space/models/records");
     fs::create_dir_all(&store).unwrap();
     let mapping = store.join("7f9ca550162f94bcff1a4f0227f402be0c9415670f64a655760bf5abd7af9525");
     fs::write(mapping, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -326,7 +326,7 @@ fn cli_with_onnx(home: &Path) -> Command {
 #[cfg(unix)]
 fn account(home: &Path) -> std::path::PathBuf {
     home.join(if cfg!(target_os = "macos") {
-        "Library/Application Support/boubou/desktop"
+        "Library/Application Support/boubou"
     } else {
         "data/boubou"
     })
@@ -362,129 +362,38 @@ fn an_explicit_default_cache_can_override_boubou_home() {
 
 #[cfg(unix)]
 #[test]
-fn forgetting_a_legacy_pin_with_an_explicit_account_path_sticks() {
-    if passed_alone() {
-        return;
-    }
+fn only_the_selected_models_directory_supplies_pins() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();
-    let disk = home.join("other");
-    let store = disk.join("qwen/records");
-    fs::create_dir_all(&store).unwrap();
-    let cache = home.join(if cfg!(target_os = "macos") {
-        "Library/Caches"
-    } else {
-        "cache"
-    });
-    fs::create_dir_all(&cache).unwrap();
-    std::os::unix::fs::symlink(&disk, cache.join("boubou")).unwrap();
+    let root = account(&home);
     let record = vad();
-    let mapping = store.join(VAD_DIGEST);
-    fs::write(&mapping, serde_json::to_vec(&record).unwrap()).unwrap();
-
-    let cli = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_boubou"));
-        command
-            .env_remove("BOUBOU_HOME")
-            .env("HOME", &home)
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CACHE_HOME", home.join("cache"));
-        command
+    let bytes = serde_json::to_vec(&record).unwrap();
+    let seed = |store: &Path| {
+        let records = store.join("records");
+        fs::create_dir_all(&records).unwrap();
+        let pin = records.join(VAD_DIGEST);
+        fs::write(&pin, &bytes).unwrap();
+        pin
     };
-    #[cfg(target_os = "linux")]
-    {
-        // A graphical login can choose the data directory before a shell
-        // exposes the previous CLI cache for the first time.
-        let programs = home.join(".local/opt");
-        fs::create_dir_all(&programs).unwrap();
-        std::os::unix::fs::symlink(&disk, programs.join("boubou")).unwrap();
-        let empty = home.join("empty");
-        fs::create_dir_all(empty.join("boubou")).unwrap();
-        let out = cli()
-            .env("XDG_CACHE_HOME", empty)
-            .args(["forget", &record.id])
-            .output()
-            .unwrap();
-        assert!(!out.status.success());
-        assert!(home.join(".local/state/boubou/location").is_file());
-        assert!(!home.join(".local/state/boubou/previous-cache").exists());
-        assert!(!disk.join("location").exists());
-    }
-    let list = || cli().args(["list", "--pins"]).output().unwrap();
-    assert_eq!(String::from_utf8(list().stdout).unwrap().trim(), record.id);
-    let out = cli()
+    let unrelated = seed(&root.join("qwen"));
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_boubou"));
+    cli.env_remove("BOUBOU_HOME")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .args(["list", "--pins"]);
+    let empty = cli.output().unwrap();
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    let current = seed(&root.join("models"));
+    let listed = cli.output().unwrap();
+    assert!(listed.status.success());
+    assert_eq!(String::from_utf8(listed.stdout).unwrap().trim(), record.id);
+    let other = cli
         .arg("--cache-dir")
-        .arg(account(&home))
-        .args(["forget", &record.id])
+        .arg(home.join("other data"))
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let after = list();
-    assert!(
-        after.status.success() && after.stdout.is_empty(),
-        "{after:?}"
-    );
-    assert!(mapping.exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn an_offline_run_imports_pinned_files_from_the_previous_cli_store() {
-    if !boubou_runtime::models::pin::supported() || passed_alone() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().canonicalize().unwrap();
-    let digest = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
-    let mut manifest = vad().manifest().unwrap();
-    manifest.files[0].size = 1;
-    manifest.files[0].sha256 = digest.into();
-    let record = manifest.record().unwrap();
-    fs::write(home.join("vad.json"), serde_json::to_vec(&record).unwrap()).unwrap();
-    let blobs = home.join(if cfg!(target_os = "macos") {
-        "Library/Caches/boubou/qwen/blobs"
-    } else {
-        "cache/boubou/qwen/blobs"
-    });
-    fs::create_dir_all(&blobs).unwrap();
-    fs::write(blobs.join(digest), b"a").unwrap();
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 16_000,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut wav = hound::WavWriter::create(home.join("speech.wav"), spec).unwrap();
-    wav.write_sample(0i16).unwrap();
-    wav.finalize().unwrap();
-
-    // The first command imports records but leaves unused blobs in the old cache.
-    let records = blobs.with_file_name("records");
-    fs::create_dir_all(&records).unwrap();
-    fs::write(
-        records.join(VAD_DIGEST),
-        serde_json::to_vec(&vad()).unwrap(),
-    )
-    .unwrap();
-    let first = cli_with_onnx(&home)
-        .args(["forget", &vad().id])
-        .output()
-        .unwrap();
-    assert!(first.status.success(), "{first:?}");
-    let out = cli_with_onnx(&home)
-        .env("XDG_DATA_HOME", home.join("other-data"))
-        .env("XDG_CACHE_HOME", home.join("other-cache"))
-        .args(["run", "@vad.json", "speech.wav", "--offline"])
-        .output()
-        .unwrap();
-    // The one-byte fixture is no graph. It fails inspection after the import.
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(error.contains("do not match this reader"), "{error}");
-    let imported = account(&home).join("qwen/blobs").join(digest);
-    assert_eq!(fs::read(imported).unwrap(), b"a");
-    assert_eq!(fs::read(blobs.join(digest)).unwrap(), b"a");
+    assert!(other.status.success() && other.stdout.is_empty());
+    assert_eq!(fs::read(unrelated).unwrap(), bytes);
+    assert_eq!(fs::read(current).unwrap(), bytes);
+    assert!(!home.join(".local/state/boubou").exists());
 }

@@ -56,7 +56,7 @@ boubou_api() {
   root=${BOUBOU_HOME:-}
   if [ -z "$root" ]; then
     case "$(uname)" in
-      Darwin) root="$HOME/Library/Application Support/boubou/desktop" ;;
+      Darwin) root="$HOME/Library/Application Support/boubou" ;;
       Linux)
         if [ -f "$HOME/.local/state/boubou/location" ]; then
           root=$(cat "$HOME/.local/state/boubou/location") || return 1
@@ -158,7 +158,7 @@ Keep one WebSocket open for conversation, continuous listening, interruption and
 
 ## Host access
 
-- **Local clients.** Use [account credentials](#connect-from-the-same-account) on all platforms. Clients that previously used HTTP, `ws://` or a placeholder key must switch. Remove `--require-key` from launch scripts. The flag is no longer accepted.
+- **Local clients.** Use [account credentials](#connect-from-the-same-account) with HTTPS or WSS on all platforms.
 - **Private network.** On macOS or Linux, run `boubou serve --headless --lan`. Clients need the key and the printed HTTPS address. BouBou requests a browser-trusted certificate through `lan.runboubou.com`. Add `--self-signed` to avoid that contact, then [trust the certificate](examples/README.md).
 - **Fewer operations.** Pass a list such as `--apis generation,speech`. Realtime includes all its stages.
 

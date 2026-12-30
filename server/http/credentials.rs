@@ -229,78 +229,6 @@ fn random_key() -> Result<String> {
     boubou_runtime::platform::random_hex::<32>()
 }
 
-/// Only the default account can inherit the former Unix service identity.
-#[cfg(unix)]
-fn previous_service(cache: &Path) -> Result<Option<PathBuf>> {
-    use boubou_runtime::models::cache::{account_root, previous_cli};
-    if !account_root().is_ok_and(|data| data == cache) {
-        return Ok(None);
-    }
-    let Some(dir) = previous_cli()? else {
-        return Ok(None);
-    };
-    let folder = dir.join("serve");
-    if dir == cache || !folder.try_exists()? {
-        return Ok(None);
-    }
-    let meta = folder.symlink_metadata()?;
-    ensure!(
-        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() },
-        "Invalid previous service folder."
-    );
-    Ok(Some(folder))
-}
-
-/// Keep the advertised name and address certificate on the first LAN start.
-/// Never enumerate files from the old store or import them with models.
-#[cfg(unix)]
-pub(super) fn inherit_lan(cache: &Path, name: &str, certificate: &str) -> Result<()> {
-    let folder = cache.join("serve").join(name);
-    let key = folder.join("key.der");
-    if key.try_exists()? {
-        return Ok(());
-    }
-    let Some(old) = previous_service(cache)? else {
-        return Ok(());
-    };
-    let old = old.join(name);
-    if !old.join("key.der").try_exists()? {
-        return Ok(());
-    }
-    let _source = hold(&old)?;
-    let _target = hold(&folder)?;
-    if key.try_exists()? {
-        return Ok(());
-    }
-    let bytes = read_secret(&old.join("key.der"))?;
-    rcgen::KeyPair::try_from(bytes.as_slice())?;
-    if old.join(certificate).try_exists()? {
-        publish(
-            &folder.join(certificate),
-            &read_secret(&old.join(certificate))?,
-        )?;
-    }
-    publish(&key, &bytes)
-}
-
-fn previous_key(cache: &Path) -> Result<Option<String>> {
-    if cache.join("serve/127.0.0.1").try_exists()? {
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    let old = match previous_service(cache)? {
-        Some(folder) => folder.join("key"),
-        None => return Ok(None),
-    };
-    #[cfg(windows)]
-    let old = cache.join("api-key");
-    if old.try_exists()? {
-        Ok(Some(read_key(&old)?))
-    } else {
-        Ok(None)
-    }
-}
-
 /// Serialize binding the socket through publishing a ready connection. A
 /// concurrent start can then verify the owner even on the first launch.
 pub(super) fn start(folder: &Path) -> Result<File> {
@@ -330,10 +258,7 @@ pub(super) fn key(cache: &Path) -> Result<String> {
 pub(super) fn load_key(cache: &Path) -> Result<String> {
     let stored = cache.join("serve/key");
     if !stored.try_exists()? {
-        let key = match previous_key(cache)? {
-            Some(key) => key,
-            None => random_key()?,
-        };
+        let key = random_key()?;
         #[cfg(windows)]
         let key = key + "\n";
         publish(&stored, key.as_bytes())?;

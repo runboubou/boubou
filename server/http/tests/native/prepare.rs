@@ -276,7 +276,7 @@ fn a_check_verifies_the_named_files_and_changes_nothing() {
     }
     let pinned = json!({"operation": "realtime", "stt": "bb1.e30"});
     refused(&check(link, &pinned), "stt", "invalid_request");
-    assert!(!cache.join("qwen").exists());
+    assert!(!cache.join("models").exists());
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 }
@@ -374,7 +374,7 @@ fn a_local_refusal_and_a_shutdown_each_end_the_stream_with_a_reason() {
     ));
     let consent = json!({"state": "awaiting_approval"});
     assert!(client.by_ref().take(5).any(|event| event == consent));
-    let lock = fs::File::create(cache.join("qwen/install.lock")).unwrap();
+    let lock = fs::File::create(cache.join("models/install.lock")).unwrap();
     lock.lock().unwrap();
     assert!(activity.control(control().unwrap().token, Command::Approve));
     // Approval itself can briefly set waiting. Observe a repeat under the lock.

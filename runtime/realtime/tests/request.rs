@@ -44,7 +44,7 @@ fn unavailable_desktop_voice_keeps_the_current_session_settings() -> Result<()> 
     let absent = dir.join("absent");
     fs::rename(&worker, &absent)?;
     for asset in Model::Speech(next).assets() {
-        let file = dir.join("qwen").join(asset.path);
+        let file = dir.join("models").join(asset.path);
         fs::create_dir_all(file.parent().unwrap())?;
         fs::File::create(file)?.set_len(asset.size)?;
     }

@@ -270,7 +270,7 @@ mod tests {
                 })
             );
         }
-        assert!(!cache.join("qwen").exists());
+        assert!(!cache.join("models").exists());
         std::fs::remove_dir_all(cache).unwrap();
     }
 }

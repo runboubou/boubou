@@ -103,7 +103,7 @@ def service(exe, cache, apis, offline=False):
 
 
 def inventory(cache):
-    root = cache / "qwen" / "hub"
+    root = cache / "models" / "hub"
     files = {}
     for path in root.rglob("*"):
         require(not path.is_symlink(), "linked model asset")

@@ -17,11 +17,10 @@ class NativeFiles(unittest.TestCase):
             location.parent.mkdir(parents=True)
             saved = home / "previous data "
             location.write_bytes(f"{saved}\n".encode())
-            previous = home / "old-cache/boubou"
-            location.with_name("previous-cache").write_bytes(f"{previous}\n".encode())
-            with patch.dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "xdg")):
-                for path in (home / "Library/Application Support/boubou/desktop", home / ".local/share/boubou",
-                             home / "xdg/boubou", home / ".cache/boubou", saved, previous):
+            with patch.dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "xdg"),
+                            LOCALAPPDATA=str(home / "local")):
+                for path in (home / "Library/Application Support/boubou", home / ".local/share/boubou",
+                             home / "xdg/boubou", home / "local/BouBou", saved):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     with self.assertRaises(smoke.SmokeError):
                         smoke.cold_cache(path)
@@ -31,7 +30,7 @@ class NativeFiles(unittest.TestCase):
     def test_inventory_checks_file_identity_and_digest(self):
         with TemporaryDirectory() as directory:
             cache = Path(directory)
-            folder = cache / "qwen/hub"
+            folder = cache / "models/hub"
             folder.mkdir(parents=True)
             file = folder / "model"
             file.write_bytes(b"first")
@@ -50,7 +49,7 @@ class NativeFiles(unittest.TestCase):
                 smoke.inventory(cache)
             file.unlink()
             other.rename(file)
-            (cache / "qwen/runtimes").mkdir()
+            (cache / "models/runtimes").mkdir()
             with self.assertRaises(smoke.SmokeError):
                 smoke.inventory(cache)
 

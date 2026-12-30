@@ -132,7 +132,7 @@ test("the installed account location works without BOUBOU_HOME", async (t) => {
     }
     await writeFile(location, root + "\n");
   } else {
-    const data = join(root, process.platform === "win32" ? "BouBou" : "Library/Application Support/boubou/desktop");
+    const data = join(root, process.platform === "win32" ? "BouBou" : "Library/Application Support/boubou");
     await mkdir(data, { recursive: true });
     await rename(dir, join(data, "serve"));
   }

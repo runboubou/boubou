@@ -101,12 +101,6 @@ fn interrupted() -> Result<Arc<AtomicBool>> {
     Ok(stopped)
 }
 
-fn same_store(dir: &std::path::Path, root: &std::path::Path) -> bool {
-    dir == root
-        || std::path::absolute(dir).is_ok_and(|path| path == root)
-        || matches!((dir.canonicalize(), root.canonicalize()), (Ok(dir), Ok(root)) if dir == root)
-}
-
 fn run() -> Result<()> {
     let matches = match command_line().try_get_matches() {
         Ok(matches) => matches,
@@ -130,26 +124,23 @@ fn run() -> Result<()> {
         writeln!(io::stdout())?;
         return Ok(());
     };
-    let writes = match &command {
-        Action::List { .. } | Action::Doctor(_) => false,
-        Action::Pin(pin) => !pin.stored(),
-        Action::Forget { id } => {
-            anyhow::ensure!(
-                boubou_runtime::models::pin::valid_id(id),
-                run::Usage::new("Use a stored model ID from `boubou list --pins`.")
-            );
-            true
-        }
-        _ => true,
-    };
-    let (cache, shared) = match (cli.cache_dir, cache::account_root()) {
-        (Some(dir), Ok(root)) if same_store(&dir, &root) => (root, true),
-        (Some(dir), _) => (dir, false),
-        (None, root) => (root?, true),
-    };
-    if writes && shared {
-        cache::migrate(&cache, &|| Ok(()))?;
+    if let Action::Forget { id } = &command {
+        anyhow::ensure!(
+            boubou_runtime::models::pin::valid_id(id),
+            run::Usage::new("Use a stored model ID from `boubou list --pins`.")
+        );
     }
+    let cache = match cli.cache_dir {
+        Some(dir) => dir,
+        #[cfg(target_os = "linux")]
+        None => match &command {
+            Action::List { .. } | Action::Doctor(_) => cache::account_root()?,
+            Action::Pin(pin) if pin.stored() => cache::account_root()?,
+            _ => cache::claim()?,
+        },
+        #[cfg(not(target_os = "linux"))]
+        None => cache::account_root()?,
+    };
     boubou_runtime::models::cache::listen(|label| {
         // A cache hit can check many voices from the same bundle.
         static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());

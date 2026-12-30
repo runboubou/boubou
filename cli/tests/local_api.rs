@@ -369,7 +369,7 @@ fn speech_refuses_invalid_fields_before_preparation() {
         400,
         "invalid_request",
     );
-    assert!(!server.cache().join("qwen").exists());
+    assert!(!server.cache().join("models").exists());
 }
 
 #[test]
@@ -417,7 +417,7 @@ fn speech_checks_model_kind_before_backend_and_never_registers_a_voice() {
         404,
         "not_found",
     );
-    assert!(!server.cache().join("qwen").exists());
+    assert!(!server.cache().join("models").exists());
 }
 
 #[test]

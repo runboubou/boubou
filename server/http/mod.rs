@@ -381,13 +381,6 @@ impl Door {
         // The optional LAN names service may be slow. Other local ports can start now.
         drop(start);
         #[cfg(unix)]
-        if let Some(address) = network {
-            if names_service.is_some() {
-                credentials::inherit_lan(cache, "name", "certificate.json")?;
-            }
-            credentials::inherit_lan(cache, &address.to_string(), "certificate.der")?;
-        }
-        #[cfg(unix)]
         let names = match (network, names_service) {
             (Some(_), Some(service)) => Some(names::start(cache, service)?),
             _ => None,
