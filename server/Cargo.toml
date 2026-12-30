@@ -28,7 +28,6 @@ socket2.workspace = true
 tungstenite.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-dirs.workspace = true
 libc.workspace = true
 sha2.workspace = true
 
@@ -44,4 +43,5 @@ jsonschema.workspace = true
 sha2.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+dirs.workspace = true
 rcgen = { workspace = true, features = ["pem", "x509-parser"] }

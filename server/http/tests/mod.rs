@@ -83,7 +83,18 @@ fn only_a_default_service_can_be_reused() -> Result<()> {
     assert!(local_credentials(&cache, port).is_ok());
     options.offline = true;
     assert!(!options.default_serve());
+    // An existing client may still be reading the old record during handover.
+    #[cfg(windows)]
+    let reader = {
+        let record = boubou_runtime::platform::files::open(&folder.join("connection.json"))?;
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            drop(record);
+        })
+    };
     credentials::publish_connection(&folder, options.default_serve())?;
+    #[cfg(windows)]
+    reader.join().unwrap();
     assert!(local_credentials(&cache, port).is_err());
     options.offline = false;
     options.apis = Some(Apis::default());

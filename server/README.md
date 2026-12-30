@@ -58,8 +58,8 @@ boubou_api() {
     case "$(uname)" in
       Darwin) root="$HOME/Library/Application Support/boubou/desktop" ;;
       Linux)
-        if [ -f "$HOME/.local/opt/boubou/location" ]; then
-          root=$(cat "$HOME/.local/opt/boubou/location") || return 1
+        if [ -f "$HOME/.local/state/boubou/location" ]; then
+          root=$(cat "$HOME/.local/state/boubou/location") || return 1
         else
           root="${XDG_DATA_HOME:-$HOME/.local/share}/boubou"
         fi ;;

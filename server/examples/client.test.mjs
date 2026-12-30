@@ -123,7 +123,7 @@ test("the installed account location works without BOUBOU_HOME", async (t) => {
     [fileURLToPath(new URL("client.mjs", import.meta.url)), address, "generate", "@model.json", "Hi"], { cwd: root, env });
   await writeFile(join(root, "model.json"), JSON.stringify(record));
   if (process.platform === "linux") {
-    const folder = join(root, ".local/opt/boubou");
+    const folder = join(root, ".local/state/boubou");
     await mkdir(folder, { recursive: true });
     const location = join(folder, "location");
     for (const bad of [root + "\r\n", root + "\n\n", "\uFEFF" + root, "/" + "测".repeat(1365), Buffer.from([47, 255])]) {

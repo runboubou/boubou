@@ -14,7 +14,6 @@ use std::{
     fs,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    thread,
     time::Duration,
 };
 
@@ -33,11 +32,15 @@ fn previous(root: &Path) -> Result<Vec<PathBuf>> {
     let mut sources = Vec::new();
     for old in stores {
         let dir = old.join("records");
-        if !dir.is_dir() {
+        // An optional, older store must not redirect or disable the current one.
+        if !dir.is_dir() || integrity::safe_destination(&old, Path::new("records/new")).is_err() {
             continue;
         }
-        integrity::safe_destination(&old, Path::new("records/new"))?;
-        for entry in fs::read_dir(dir)? {
+        let entries = match fs::read_dir(dir) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => continue,
+            other => other?,
+        };
+        for entry in entries {
             let entry = entry?;
             if entry
                 .file_name()
@@ -61,6 +64,12 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn denied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied)
+}
+
 // An existing selection wins a conflict. A damaged copy cannot hide an
 // intact one, even for a read-only command before migration.
 fn readable(
@@ -70,16 +79,25 @@ fn readable(
     valid: impl Fn(&[u8]) -> bool,
     limit: usize,
 ) -> Result<PathBuf> {
+    let intact = |source: &Path| -> Result<bool> {
+        match read(source, limit) {
+            // Never overwrite an unreadable current choice with a legacy one.
+            Err(e) if denied(&e) => Ok(source == path),
+            bytes => Ok(valid(&bytes?)),
+        }
+    };
     let mut selected = path.to_owned();
     let relative = path.strip_prefix(root)?;
     for old in stores {
         let present = selected.try_exists()?;
-        if present && valid(&read(&selected, limit)?) {
+        if present && intact(&selected)? {
             break;
         }
-        integrity::safe_destination(old, relative)?;
+        if integrity::safe_destination(old, relative).is_err() {
+            continue;
+        }
         let source = old.join(relative);
-        if source.try_exists()? && (!present || valid(&read(&source, limit)?)) {
+        if source.try_exists()? && (!present || intact(&source)?) {
             selected = source;
         }
     }
@@ -323,7 +341,15 @@ pub(super) fn migrate(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<()>
     }
     for (path, (from, size)) in entries {
         check()?;
-        let mut file = download::open(&from)?;
+        let mut file = match download::open(&from) {
+            // An unreadable old pin must not block startup or hide a healthy copy.
+            // Preserve its ID for repair or explicit removal, never its contents.
+            Err(e) if denied(&e) => {
+                write(&path, &[], wait, check)?;
+                continue;
+            }
+            file => file?,
+        };
         let mut bytes = vec![0; size as usize];
         file.read_exact(&mut bytes)?;
         #[cfg(unix)]
@@ -515,30 +541,9 @@ fn write(path: &Path, bytes: &[u8], wait: Duration, check: &dyn Fn() -> Result<(
     file.sync_all()?;
     drop(file);
     check()?;
-    publish(&partial, path, &waiting(wait, check))?;
+    crate::platform::files::replace(&partial, path, &waiting(wait, check))?;
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
-/// Windows cannot replace a damaged record while a reader has it open. Reads are short.
-fn publish(partial: &Path, path: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
-    const ACCESS_DENIED: i32 = 5;
-    const SHARING_VIOLATION: i32 = 32;
-    let mut attempts = 0;
-    while let Err(error) = fs::rename(partial, path) {
-        let held = cfg!(windows)
-            && matches!(
-                error.raw_os_error(),
-                Some(ACCESS_DENIED | SHARING_VIOLATION)
-            );
-        attempts += 1;
-        if !held || attempts == 100 {
-            return Err(error.into());
-        }
-        check()?;
-        thread::sleep(Duration::from_millis(10));
-    }
     Ok(())
 }
 
@@ -546,6 +551,7 @@ fn publish(partial: &Path, path: &Path, check: &dyn Fn() -> Result<()>) -> Resul
 mod tests {
     use super::*;
     use crate::models::pin::{Manifest, Origin, Part};
+    use std::thread;
 
     fn save(root: &Path, record: &Record, check: &dyn Fn() -> Result<()>) -> Result<()> {
         Pending::new(root, vec![record.clone()], Duration::MAX, check)?.publish(check)
@@ -705,6 +711,11 @@ mod tests {
         let [name, conflict, broken, repair] = ["a", "b", "c", "d"].map(|c| c.repeat(64));
         save(&root, &two, &check)?;
         remember(&root, &conflict, None, &two.id, &check)?;
+        fs::create_dir_all(&old)?;
+        std::os::unix::fs::symlink(root.join("records"), old.join("records"))?;
+        account::migrate(&cache, &check)?;
+        assert!(!root.join(MERGED).exists());
+        fs::remove_file(old.join("records"))?;
         save(&old, &one, &check)?;
         for key in [&name, &conflict, &repair] {
             remember(&old, key, None, &one.id, &check)?;
@@ -727,6 +738,13 @@ mod tests {
         fs::write(reference(&root, &repair)?, pointer(&name, &two.id))?;
         assert_eq!(lookup(&root, &repair)?, one);
 
+        use std::os::unix::fs::PermissionsExt;
+        let current = reference(&root, &conflict)?;
+        fs::set_permissions(&current, fs::Permissions::from_mode(0o000))?;
+        let unreadable = record(5).id;
+        let hidden = location(&old, &unreadable)?;
+        fs::write(&hidden, b"private")?;
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000))?;
         let filler = root.join("records/filler");
         fs::File::create(&filler)?.set_len(MAX_TOTAL)?;
         let error = account::migrate(&cache, &check).unwrap_err();
@@ -745,6 +763,7 @@ mod tests {
             account::migrate(&cache, &check)?;
             first.join().unwrap()
         })?;
+        fs::set_permissions(&current, fs::Permissions::from_mode(0o600))?;
         assert_eq!(lookup(&root, &name)?, one);
         assert_eq!(lookup(&root, &conflict)?, two);
         assert!(lookup(&root, &broken).is_err());
@@ -755,6 +774,10 @@ mod tests {
         assert!(!location(&root, &record(4).id)?.exists());
         assert!(load(&root, &damaged.id).is_err());
         assert!(!root.join("records/notes").exists() && !root.join("api-key").exists());
+        if fs::File::open(&hidden).is_err() {
+            assert!(fs::read(location(&root, &unreadable)?)?.is_empty());
+        }
+        forget(&root, &unreadable, &check)?;
         forget(&root, &damaged.id, &check)?;
         forget(&root, &one.id, &check)?;
         account::migrate(&cache, &check)?;

@@ -377,7 +377,7 @@ fn forgetting_a_legacy_pin_with_an_explicit_account_path_sticks() {
         "cache"
     });
     fs::create_dir_all(&cache).unwrap();
-    std::os::unix::fs::symlink(disk, cache.join("boubou")).unwrap();
+    std::os::unix::fs::symlink(&disk, cache.join("boubou")).unwrap();
     let record = vad();
     let mapping = store.join(VAD_DIGEST);
     fs::write(&mapping, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -391,6 +391,25 @@ fn forgetting_a_legacy_pin_with_an_explicit_account_path_sticks() {
             .env("XDG_CACHE_HOME", home.join("cache"));
         command
     };
+    #[cfg(target_os = "linux")]
+    {
+        // A graphical login can choose the data directory before a shell
+        // exposes the previous CLI cache for the first time.
+        let programs = home.join(".local/opt");
+        fs::create_dir_all(&programs).unwrap();
+        std::os::unix::fs::symlink(&disk, programs.join("boubou")).unwrap();
+        let empty = home.join("empty");
+        fs::create_dir_all(empty.join("boubou")).unwrap();
+        let out = cli()
+            .env("XDG_CACHE_HOME", empty)
+            .args(["forget", &record.id])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(home.join(".local/state/boubou/location").is_file());
+        assert!(!home.join(".local/state/boubou/previous-cache").exists());
+        assert!(!disk.join("location").exists());
+    }
     let list = || cli().args(["list", "--pins"]).output().unwrap();
     assert_eq!(String::from_utf8(list().stdout).unwrap().trim(), record.id);
     let out = cli()
@@ -443,7 +462,22 @@ fn an_offline_run_imports_pinned_files_from_the_previous_cli_store() {
     wav.write_sample(0i16).unwrap();
     wav.finalize().unwrap();
 
+    // The first command imports records but leaves unused blobs in the old cache.
+    let records = blobs.with_file_name("records");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(
+        records.join(VAD_DIGEST),
+        serde_json::to_vec(&vad()).unwrap(),
+    )
+    .unwrap();
+    let first = cli_with_onnx(&home)
+        .args(["forget", &vad().id])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
     let out = cli_with_onnx(&home)
+        .env("XDG_DATA_HOME", home.join("other-data"))
+        .env("XDG_CACHE_HOME", home.join("other-cache"))
         .args(["run", "@vad.json", "speech.wav", "--offline"])
         .output()
         .unwrap();

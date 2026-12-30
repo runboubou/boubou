@@ -39,7 +39,7 @@ async function dataRoot() {
   }
   if (process.platform === "darwin") return join(homedir(), "Library/Application Support/boubou/desktop");
   try {
-    const path = join(homedir(), ".local/opt/boubou/location");
+    const path = join(homedir(), ".local/state/boubou/location");
     const file = await lstat(path);
     if (!file.isFile() || file.size > 4096) throw new Error("Invalid BouBou data location.");
     const location = await readFile(path);

@@ -94,7 +94,7 @@ Desktop, `run` and `serve` share one data directory per OS account. Use `boubou 
 | Windows | `%LOCALAPPDATA%\BouBou` |
 | Linux | `$XDG_DATA_HOME/boubou` or `~/.local/share/boubou` |
 
-On Linux the first write records the absolute data path in `~/.local/opt/boubou/location`. Later launches use that file even when a graphical login and a shell have different XDG settings.
+On Linux the first write needs a writable `~/.local/state/boubou`. BouBou saves the data path in `location` and any previous CLI store path in `previous-cache`. A graphical login and a shell can then find the same models and credentials with different XDG settings.
 
 The first write imports saved model selections from earlier defaults. Files are verified as needed. The original store remains available for rollback. If a name already points to another revision, that choice stays in place. Use the exact ID to select the other revision.
 

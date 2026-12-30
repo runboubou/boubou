@@ -20,7 +20,7 @@ pub fn account_root() -> Result<PathBuf> {
         parent.join("desktop")
     };
     #[cfg(target_os = "linux")]
-    let data = linux::resolve(&linux::launcher()?)?;
+    let data = linux::resolve(&linux::state_dir()?)?;
     #[cfg(target_os = "linux")]
     integrity::safe_destination(&data, Path::new("qwen/install.lock"))?;
     Ok(data)
@@ -34,8 +34,17 @@ pub fn migrate(cache: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
         "The BouBou data location changed. Try again."
     );
     #[cfg(target_os = "linux")]
-    linux::claim(&linux::launcher()?, cache, check)?;
+    linux::claim(&linux::state_dir()?, cache, check)?;
     records::migrate(&root(cache), check)
+}
+
+/// Locate assets and service credentials that have not been used since migration.
+pub fn previous_cli() -> Result<Option<PathBuf>> {
+    #[cfg(target_os = "linux")]
+    if let Some(old) = linux::read(&linux::state_dir()?, "previous-cache")? {
+        return Ok(Some(old));
+    }
+    Ok(dirs::cache_dir().map(|dir| dir.join("boubou")))
 }
 
 // Only the new default can read the old defaults. Preserve the previous
@@ -45,7 +54,7 @@ pub(super) fn previous(store: &Path) -> Vec<PathBuf> {
     if cfg!(windows) || !account_root().is_ok_and(|data| root(&data) == store) {
         return previous;
     }
-    let cli = dirs::cache_dir().map(|dir| dir.join("boubou"));
+    let cli = previous_cli().ok().flatten();
     let desktop = store
         .parent()
         .filter(|dir| cfg!(target_os = "linux") && dir.ends_with("boubou"))
@@ -76,10 +85,12 @@ mod linux {
         time::Duration,
     };
 
-    pub(super) fn launcher() -> Result<PathBuf> {
+    // Keep discovery independent of both the active program directory and
+    // session-specific XDG overrides. The model store still honors XDG_DATA_HOME.
+    pub(super) fn state_dir() -> Result<PathBuf> {
         Ok(dirs::home_dir()
             .context("Cannot locate the home directory.")?
-            .join(".local/opt/boubou"))
+            .join(".local/state/boubou"))
     }
 
     fn path(text: &str) -> Result<&Path> {
@@ -91,49 +102,72 @@ mod linux {
         Ok(path)
     }
 
-    pub(super) fn resolve(dir: &Path) -> Result<PathBuf> {
-        integrity::safe_destination(dir, Path::new("location"))?;
-        let file = dir.join("location");
+    pub(super) fn read(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+        integrity::safe_destination(dir, Path::new(name))?;
+        let file = dir.join(name);
         if !file.try_exists()? {
-            return Ok(dirs::data_dir()
-                .context("Cannot locate XDG data.")?
-                .join("boubou"));
+            return Ok(None);
         }
         let mut text = String::new();
         download::open(&file)?
             .take(4097)
             .read_to_string(&mut text)?;
-        Ok(path(text.strip_suffix('\n').unwrap_or(&text))?.to_owned())
+        Ok(Some(
+            path(text.strip_suffix('\n').unwrap_or(&text))?.to_owned(),
+        ))
+    }
+
+    pub(super) fn resolve(dir: &Path) -> Result<PathBuf> {
+        if let Some(data) = read(dir, "location")? {
+            return Ok(data);
+        }
+        Ok(dirs::data_dir()
+            .context("Cannot locate XDG data.")?
+            .join("boubou"))
+    }
+
+    fn remember(
+        dir: &Path,
+        name: &str,
+        value: &Path,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let file = dir.join(name);
+        if file.try_exists()? {
+            return Ok(());
+        }
+        integrity::safe_destination(dir, Path::new(name))?;
+        let partial = file.with_extension("part");
+        let mut output = download::lock(&partial, true, &waiting(Duration::from_secs(30), check))?;
+        if file.try_exists()? {
+            return Ok(());
+        }
+        let text = value.to_str().context("BouBou needs a UTF-8 data path.")?;
+        path(text)?;
+        output.set_len(0)?;
+        writeln!(output, "{text}")?;
+        output.sync_all()?;
+        fs::rename(partial, file)?;
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
     }
 
     pub(super) fn claim(dir: &Path, cache: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
-        let file = dir.join("location");
-        let partial = dir.join("location.part");
-        let writer = if file.try_exists()? {
-            None
-        } else {
-            Some(download::lock(
-                &partial,
-                true,
-                &waiting(Duration::from_secs(30), check),
-            )?)
-        };
-        // A concurrent first launch may have published a different XDG root.
+        // A different login may discover the old CLI store after the data
+        // path was chosen. Keep the first real source for deferred imports.
+        if !dir.join("previous-cache").try_exists()?
+            && let Some(old) = dirs::cache_dir().map(|dir| dir.join("boubou"))
+            && old != cache
+            && (old.join("qwen").is_dir() || old.join("serve").is_dir())
+        {
+            remember(dir, "previous-cache", &old, check)?;
+        }
+        remember(dir, "location", cache, check)?;
+        // A concurrent launch may have published a different XDG data path.
         ensure!(
             resolve(dir)? == cache,
             "The BouBou data location changed. Try again."
         );
-        if let Some(mut output) = writer
-            && !file.try_exists()?
-        {
-            let text = cache.to_str().context("BouBou needs a UTF-8 data path.")?;
-            path(text)?;
-            output.set_len(0)?;
-            writeln!(output, "{text}")?;
-            output.sync_all()?;
-            fs::rename(&partial, file)?;
-            fs::File::open(dir)?.sync_all()?;
-        }
         Ok(())
     }
 
@@ -142,7 +176,7 @@ mod linux {
         let Some(home) = crate::test_support::isolated_host()? else {
             return Ok(());
         };
-        let dir = launcher()?;
+        let dir = state_dir()?;
         assert!(dir.starts_with(home));
         let first = resolve(&dir)?;
         assert!(!dir.exists());

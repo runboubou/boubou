@@ -355,11 +355,30 @@ fn migration_extends_only_matching_prefixes_and_verifies_complete_files() -> Res
     // A matching size is just a preflight hint. The bytes still need verification.
     assert!(
         inventory
-            .import(weights, &pin(weights)?, None, 0, &|| Ok(()))?
+            .import(
+                weights,
+                &pin(weights)?,
+                Access::Inspect,
+                Duration::ZERO,
+                0,
+                &|| Ok(())
+            )?
             .is_none()
     );
     assert_eq!(inventory.progress(&target)?.0, 0);
 
+    let reuse = || {
+        inventory.files(
+            &[asset],
+            &Verified::default(),
+            Duration::ZERO,
+            &|| Ok(()),
+            Access::Reuse,
+        )
+    };
+    // A content request cannot make use of an incomplete prefix.
+    assert!(reuse().unwrap_err().is::<InferenceError>());
+    assert!(!partial.exists());
     let missing =
         || inventory.missing_assets([asset].into_iter(), &mut Verified::default(), &|| Ok(()));
     fs::create_dir_all(partial.parent().unwrap())?;
@@ -387,6 +406,7 @@ fn migration_extends_only_matching_prefixes_and_verifies_complete_files() -> Res
     assert_eq!(std::io::read_to_string(&files[0].1)?, "abcdef");
     assert!(!installed.exists());
     drop(files);
+    assert_eq!(std::io::read_to_string(&reuse()?[0].1)?, "abcdef");
     assert_eq!(missing()?, None);
     assert_eq!(fs::read(&installed)?, b"abcdef");
     assert!(!partial.exists());

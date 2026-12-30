@@ -154,8 +154,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(next, path)?;
-    Ok(())
+    boubou_runtime::platform::files::replace(&next, path, &|| Ok(()))
 }
 
 #[cfg(unix)]
@@ -233,14 +232,15 @@ fn random_key() -> Result<String> {
 /// Only the default account can inherit the former Unix service identity.
 #[cfg(unix)]
 fn previous_service(cache: &Path) -> Result<Option<PathBuf>> {
-    let Some(dir) = dirs::cache_dir() else {
+    use boubou_runtime::models::cache::{account_root, previous_cli};
+    if !account_root().is_ok_and(|data| data == cache) {
+        return Ok(None);
+    }
+    let Some(dir) = previous_cli()? else {
         return Ok(None);
     };
-    let folder = dir.join("boubou/serve");
-    if !boubou_runtime::models::cache::account_root().is_ok_and(|data| data == cache)
-        || folder == cache.join("serve")
-        || !folder.try_exists()?
-    {
+    let folder = dir.join("serve");
+    if dir == cache || !folder.try_exists()? {
         return Ok(None);
     }
     let meta = folder.symlink_metadata()?;
@@ -269,6 +269,9 @@ pub(super) fn inherit_lan(cache: &Path, name: &str, certificate: &str) -> Result
     }
     let _source = hold(&old)?;
     let _target = hold(&folder)?;
+    if key.try_exists()? {
+        return Ok(());
+    }
     let bytes = read_secret(&old.join("key.der"))?;
     rcgen::KeyPair::try_from(bytes.as_slice())?;
     if old.join(certificate).try_exists()? {

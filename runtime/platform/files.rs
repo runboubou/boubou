@@ -2,11 +2,34 @@
 #[cfg(windows)]
 pub mod private;
 
+use anyhow::Result;
 #[cfg(windows)]
-use anyhow::{Result, ensure};
+use anyhow::ensure;
 #[cfg(windows)]
 use std::fs::File;
-use std::{fs, io, path::Path};
+use std::{fs, io, path::Path, thread, time::Duration};
+
+/// Publish a staged record or credential. On Windows a short-lived reader
+/// can deny replacement. Keep the old file intact and bound the wait.
+pub fn replace(partial: &Path, path: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let mut attempts = 0;
+    while let Err(error) = fs::rename(partial, path) {
+        let held = cfg!(windows)
+            && matches!(
+                error.raw_os_error(),
+                Some(ACCESS_DENIED | SHARING_VIOLATION)
+            );
+        attempts += 1;
+        if !held || attempts == 100 {
+            return Err(error.into());
+        }
+        check()?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
 
 // Check the drive before any file access and every parent before descending.
 // A local-looking path can otherwise traverse a junction or a mapped share.

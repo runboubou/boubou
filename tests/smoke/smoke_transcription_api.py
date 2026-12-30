@@ -54,10 +54,11 @@ def cold_cache(cache):
         base = Path(os.environ.get(name, ""))
         if base.is_absolute():
             defaults.append(base / "boubou")
-    location = home / ".local/opt/boubou/location"
-    if location.exists():
-        require(regular(location) and location.stat().st_size <= 4096, "invalid account data location")
-        defaults.append(Path(location.read_bytes().decode().removesuffix("\n")))
+    for name in ("location", "previous-cache"):
+        location = home / ".local/state/boubou" / name
+        if location.exists():
+            require(regular(location) and location.stat().st_size <= 4096, "invalid account data location")
+            defaults.append(Path(location.read_bytes().decode().removesuffix("\n")))
     resolved = cache.resolve()
     require(resolved != Path(resolved.anchor) and not any(resolved.is_relative_to(path.resolve()) for path in defaults),
             "use an isolated cache, not the default cache")

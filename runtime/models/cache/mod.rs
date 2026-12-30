@@ -8,6 +8,8 @@ use crate::{
     InferenceError, Unavailable,
     activity::{Phase, phase},
 };
+#[cfg(unix)]
+pub use account::previous_cli;
 pub use account::{account_root, migrate};
 use anyhow::{Context, Result, ensure};
 use download::Download;
@@ -395,7 +397,14 @@ impl Inventory {
             let mut bytes = kept();
             let mut file = self.reusable(root, asset, &spec, check)?;
             if file.is_none() && !self.previous.is_empty() {
-                file = self.import(asset, &spec, Some(Duration::MAX), remaining + room, check)?;
+                file = self.import(
+                    asset,
+                    &spec,
+                    Access::Download(0),
+                    Duration::MAX,
+                    remaining + room,
+                    check,
+                )?;
                 bytes = kept();
                 if file.is_none() && bytes == 0 {
                     file = self.reusable(root, asset, &spec, check)?;
@@ -625,30 +634,34 @@ impl Inventory {
         Ok(None)
     }
 
-    /// Without a writer deadline, inspect published files read-only.
-    /// Otherwise lock the old store before the new one and release both
-    /// before any network operation or approval.
+    /// Lock the old store before the new one. Release both before any network
+    /// operation or approval. Only prepare a prefix if a download can use it.
     fn import(
         &self,
         asset: Asset<&str>,
         spec: &Download<'_>,
-        lock_wait: Option<Duration>,
-        keep_free: u64,
+        access: Access<'_>,
+        lock_wait: Duration,
+        remaining: u64,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<fs::File>> {
         for old in &self.previous {
-            let Some(lock_wait) = lock_wait else {
+            if matches!(access, Access::Inspect) {
                 if let Some(file) = self.reusable(old, asset, spec, check)? {
                     return Ok(Some(file));
                 }
                 continue;
-            };
+            }
             let relative = location(asset);
             let partial = format!("{}.part", relative.display());
             let source = old.join(&partial);
             let has_partial = || {
                 integrity::safe_destination(old, &relative).is_ok()
-                    && source.is_file()
+                    && source.symlink_metadata().is_ok_and(|m| {
+                        m.is_file()
+                            && (m.len() == spec.size
+                                || matches!(access, Access::Download(_) | Access::Approved(_)))
+                    })
                     && download::open(&source).is_ok()
             };
             if self.candidates(old, asset).next().is_none() && !has_partial() {
@@ -674,6 +687,10 @@ impl Inventory {
             }
             if let Some(mut source) = cached {
                 // Copying an already usable file must not crowd out missing files.
+                let keep_free = match access {
+                    Access::Download(bytes) => remaining.max(bytes),
+                    _ => remaining,
+                };
                 if download::check_space(&self.root, asset.size.saturating_add(keep_free)).is_err()
                 {
                     return Ok(Some(source));
@@ -733,16 +750,9 @@ impl Inventory {
             let open = || self.reusable(root, asset, &spec, check);
             let file = if let Some(file) = open()? {
                 file
-            } else if let Some(file) = self.import(
-                asset,
-                &spec,
-                (!matches!(access, Access::Inspect)).then_some(lock_wait),
-                match access {
-                    Access::Download(bytes) => remaining.max(bytes),
-                    _ => remaining,
-                },
-                check,
-            )? {
+            } else if let Some(file) =
+                self.import(asset, &spec, access, lock_wait, remaining, check)?
+            {
                 file
             } else {
                 let network = access
