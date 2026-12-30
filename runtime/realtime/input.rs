@@ -2,6 +2,8 @@
 //! original place among edits, including while the detector is busy.
 use super::*;
 
+const TRANSCRIPTION_FAILED: &str = "input_audio_transcription_failed";
+
 impl Input {
     fn command(&self) -> Option<&Command> {
         if let Self::Request(request) = self {
@@ -11,18 +13,27 @@ impl Input {
         }
     }
 
-    fn invalid_audio(&self) -> bool {
-        matches!(
-            self.command(),
-            Some(Command::Invalid {
-                input: InvalidInput::Append | InvalidInput::Commit,
-                ..
-            })
-        )
+    fn rejects_audio(&self) -> bool {
+        matches!(self, Self::Discard(..))
+            || matches!(
+                self.command(),
+                Some(Command::Invalid {
+                    input: InvalidInput::Append | InvalidInput::Commit,
+                    ..
+                })
+            )
     }
 
-    pub(super) fn audio(&self) -> bool {
+    fn audio(&self) -> bool {
         matches!(self.command(), Some(Command::Append(_)))
+    }
+
+    fn listening(&self) -> bool {
+        matches!(self, Self::Listening { .. })
+    }
+
+    fn pending_audio(&self) -> bool {
+        self.listening() || self.audio()
     }
 
     pub(super) fn recognition(&self) -> bool {
@@ -33,7 +44,7 @@ impl Input {
         match self.command() {
             Some(Command::Commit { .. } | Command::Clear) => true,
             Some(Command::Update(edit)) => edit.resets_input(settings),
-            _ => self.invalid_audio() || matches!(self, Self::Discard(..)),
+            _ => self.rejects_audio(),
         }
     }
 
@@ -89,7 +100,7 @@ impl Session {
     /// commands bypass the waiting queue.
     pub fn can_queue(&self, bytes: usize) -> bool {
         let state = self.0.borrow();
-        let (slot, remaining) = state.queue_room();
+        let (slot, remaining) = state.queue_room(false);
         slot && bytes <= remaining && state.check_reader().is_ok()
     }
 }
@@ -99,7 +110,7 @@ impl State {
         if self.preparing.is_some()
             || self.recognition.is_some()
             || (input.recognition() && self.advancing())
-            || matches!(input, Input::Listening)
+            || input.listening()
             || (input.audio() && self.checking.is_some())
         {
             return true;
@@ -200,6 +211,20 @@ impl State {
                 _ => (),
             }
         }
+        // Clear can cancel pending detection, including a damaged clip.
+        // Never reach through a commit or a change of capture settings.
+        if matches!(input.command(), Some(Command::Clear))
+            && self.settings.detect.is_some()
+            && self.can_capture(0)
+            && self
+                .waiting
+                .iter()
+                .all(|i| i.rejects_audio() || !i.capture_boundary(&self.settings))
+        {
+            self.stop_listening();
+            self.drain_audio(true)?;
+            return self.dispatch(input, 0);
+        }
         if self.can_capture(position) {
             match input.command() {
                 Some(Command::Append(_))
@@ -207,7 +232,7 @@ impl State {
                         .waiting
                         .iter()
                         .rev()
-                        .take_while(|i| !matches!(i, Input::Listening))
+                        .take_while(|i| !i.listening())
                         .all(|i| !i.audio() && (self.checking.is_none() || !i.edit())) =>
                 {
                     return self.dispatch(input, position);
@@ -216,7 +241,7 @@ impl State {
                     if edit.audio_only()
                         && edit.resets_input(&self.settings)
                         && self.waiting.len() == 1
-                        && matches!(self.waiting.front(), Some(Input::Listening))
+                        && self.waiting.front().is_some_and(Input::listening)
                         && !self.audio.may_end(&self.models)
                         && !self.blocked(&input) =>
                 {
@@ -226,20 +251,18 @@ impl State {
                     self.waiting.retain(|i| !i.audio());
                     return self.dispatch(input, 0);
                 }
-                _ if input.invalid_audio() => {
-                    if self.checking.is_some() && self.audio.may_end(&self.models) {
-                        self.input(Input::Failed("input_audio_transcription_failed"))?;
-                        position = self.waiting.len();
-                    } else {
-                        self.checking = None;
-                        for pending in &mut self.waiting {
-                            if matches!(pending, Input::Listening) || pending.audio() {
-                                *pending = Input::Failed("input_audio_transcription_failed");
-                            }
-                        }
-                    }
+                _ if input.rejects_audio() && self.settings.detect.is_some() => {
+                    self.fail_pending_audio(true);
+                    position = self.waiting.len();
                 }
                 Some(Command::Commit { .. }) => {
+                    // Check admission before taking the samples away from a
+                    // reply waiting on detection. A commit absorbs queued PCM.
+                    let (slot, remaining) = self.queue_room(true);
+                    if !slot || input.bytes() > remaining {
+                        self.enqueue(input, position);
+                        return Ok(());
+                    }
                     self.stop_listening();
                     self.waiting.retain_mut(|i| {
                         let Input::Request(Request {
@@ -261,12 +284,12 @@ impl State {
         if !self.blocked(&input) && self.waiting.is_empty() {
             return self.dispatch(input, 0);
         }
-        if matches!(input, Input::Capture(_) | Input::Failed(_)) {
-            position = self
-                .waiting
-                .iter()
-                .position(|i| matches!(i, Input::Listening))
-                .unwrap_or(position);
+        if matches!(input, Input::Capture(_) | Input::Failed(_))
+            && let Some(at) = self.waiting.iter().position(Input::listening)
+        {
+            // The detector's own result now guards this position.
+            self.waiting[at] = Input::Listening { damaged: false };
+            position = at;
         }
         self.enqueue(input, position);
         Ok(())
@@ -280,19 +303,72 @@ impl State {
         }
     }
 
+    // Errors belong to the capture path too. Waiting for conversation
+    // edits to apply them can prevent the next voice interruption.
+    pub(super) fn drain_audio(&mut self, clearing: bool) -> Result<()> {
+        while self.checking.is_none()
+            && let Some(at) = self
+                .waiting
+                .iter()
+                .position(|i| i.audio() || self.settings.detect.is_some() && i.rejects_audio())
+            && self.can_capture(at)
+            && let Some(input) = self.waiting.remove(at)
+        {
+            self.check_reader()?;
+            if clearing && input.audio() {
+                if self.waiting.range(at..).any(Input::rejects_audio) {
+                    self.barrier(at, TRANSCRIPTION_FAILED);
+                }
+            } else {
+                self.dispatch(input, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Leave a failure where a bare reply is waiting for unscored audio.
+    // If a complete turn is still possible, let detection settle first.
+    fn fail_pending_audio(&mut self, allow_endpoint: bool) {
+        if !allow_endpoint || !self.audio.may_end(&self.models) {
+            self.checking = None;
+        }
+        let mut previous_failure = false;
+        self.waiting.retain_mut(|pending| {
+            if self.checking.is_some()
+                && let Input::Listening { damaged } = pending
+            {
+                *damaged = true;
+            } else if pending.pending_audio() {
+                if previous_failure {
+                    return false;
+                }
+                *pending = Input::Failed(TRANSCRIPTION_FAILED);
+            }
+            previous_failure = matches!(pending, Input::Failed(TRANSCRIPTION_FAILED));
+            true
+        });
+    }
+
     // Keep a failed clip behind any earlier boundary. Consecutive refusals
     // share one slot, even if the queue is full.
     fn reject_audio(&mut self, kind: InvalidInput) {
-        let code = "input_audio_transcription_failed";
         if self.can_capture(self.waiting.len()) {
-            self.waiting.retain(|i| !i.audio());
-            self.discard_audio(kind);
-            self.barrier(self.waiting.len(), code);
-        } else if let Some(last @ (Input::Failed(_) | Input::Discard(..))) = self.waiting.back_mut()
-        {
-            *last = Input::Discard(kind, code);
+            if self.settings.detect.is_some() {
+                self.fail_pending_audio(matches!(kind, InvalidInput::Append));
+            } else {
+                self.waiting.retain(|i| !i.audio());
+            }
+            if self.checking.is_none() {
+                self.discard_audio(kind);
+                self.barrier(self.waiting.len(), TRANSCRIPTION_FAILED);
+                return;
+            }
+        }
+        if let Some(last @ (Input::Failed(_) | Input::Discard(..))) = self.waiting.back_mut() {
+            *last = Input::Discard(kind, TRANSCRIPTION_FAILED);
         } else {
-            self.waiting.push_back(Input::Discard(kind, code));
+            self.waiting
+                .push_back(Input::Discard(kind, TRANSCRIPTION_FAILED));
         }
     }
 
@@ -306,14 +382,17 @@ impl State {
         }
     }
 
-    fn queue_room(&self) -> (bool, usize) {
-        let queued = self.waiting.iter().map(Input::bytes).sum::<usize>()
-            + self.preparing.as_ref().map_or(0, |p| p.plan.bytes)
+    fn queue_room(&self, committing: bool) -> (bool, usize) {
+        let mut count = 0;
+        let mut bytes = self.preparing.as_ref().map_or(0, |p| p.plan.bytes)
             + self.recognition.as_ref().map_or(0, |r| r.capture.bytes);
-        (
-            self.waiting.len() < 64,
-            MAX_QUEUED_BYTES.saturating_sub(queued),
-        )
+        for input in &self.waiting {
+            if !committing || !input.pending_audio() {
+                count += 1;
+                bytes += input.bytes();
+            }
+        }
+        (count < 64, MAX_QUEUED_BYTES.saturating_sub(bytes))
     }
 
     fn enqueue(&mut self, input: Input, at: usize) {
@@ -321,7 +400,7 @@ impl State {
             self.barrier(at, code);
             return;
         }
-        let (slot, remaining) = self.queue_room();
+        let (slot, remaining) = self.queue_room(false);
         let oversized = input.bytes() > remaining;
         if !oversized
             && let Some(Command::Append(more)) = input.command()
@@ -344,7 +423,7 @@ impl State {
         match input {
             Input::Capture(c) => {
                 self.preview.take_if(|p| p.matches(&c));
-                self.barrier(at, "input_audio_transcription_failed");
+                self.barrier(at, TRANSCRIPTION_FAILED);
                 self.emit(
                     c.request,
                     Output::TranscriptionFailed {
@@ -409,10 +488,7 @@ impl State {
                         at
                     };
                 }
-                if input.audio()
-                    || matches!(input, Input::Listening)
-                    || input.capture_boundary(&self.settings)
-                {
+                if input.pending_audio() || input.capture_boundary(&self.settings) {
                     capture.get_or_insert(at);
                 }
             }
@@ -422,7 +498,11 @@ impl State {
 
     fn stop_listening(&mut self) {
         self.checking = None;
-        self.waiting.retain(|i| !matches!(i, Input::Listening));
+        if let Some(at) = self.waiting.iter().position(Input::listening)
+            && let Some(Input::Listening { damaged: true }) = self.waiting.remove(at)
+        {
+            self.barrier(at, TRANSCRIPTION_FAILED);
+        }
     }
 
     pub(super) fn clear_audio(&mut self) {
@@ -443,9 +523,8 @@ impl State {
                 .range(position..)
                 .find(|i| i.capture_boundary(&self.settings))
         {
-            if next.invalid_audio() {
-                self.waiting
-                    .insert(position, Input::Failed("input_audio_transcription_failed"));
+            if self.settings.detect.is_some() && next.rejects_audio() {
+                self.barrier(position, TRANSCRIPTION_FAILED);
                 return Ok(());
             }
             if !matches!(next.command(), Some(Command::Update(_))) {
@@ -453,7 +532,8 @@ impl State {
             }
         }
         if self.checking.is_none() && (self.settings.detect.is_some() || boundary.is_some()) {
-            self.waiting.insert(position, Input::Listening);
+            self.waiting
+                .insert(position, Input::Listening { damaged: false });
         }
         if boundary.is_some() {
             self.checking = None;
@@ -543,8 +623,7 @@ impl State {
             }
             Err(code) => {
                 self.discard_preview();
-                self.waiting
-                    .insert(at, Input::Failed("input_audio_transcription_failed"));
+                self.waiting.insert(at, Input::Failed(TRANSCRIPTION_FAILED));
                 self.refuse(request, code, "audio");
             }
         }
@@ -676,7 +755,7 @@ impl State {
             .take_while(|i| !matches!(i, Input::Capture(_)))
             .any(|i| matches!(i.command(), Some(Command::Reply(r)) if r.needs_input()));
         if !standalone && (reply == ReplyMode::Manual || awaiting || code != "no_speech") {
-            self.failed_input = Some("input_audio_transcription_failed");
+            self.failed_input = Some(TRANSCRIPTION_FAILED);
         }
         self.emit(request, Output::TranscriptionFailed { item_id, code });
     }
