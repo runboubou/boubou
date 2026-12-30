@@ -332,7 +332,6 @@ impl State {
         if !allow_endpoint || !self.audio.may_end(&self.models) {
             self.checking = None;
         }
-        // Only the last of adjacent failures can reach the next reply.
         for at in (0..self.waiting.len()).rev() {
             let pending = &mut self.waiting[at];
             if self.checking.is_some()
@@ -340,13 +339,20 @@ impl State {
             {
                 *damaged = true;
             } else if pending.pending_audio() {
-                *pending = Input::Failed(TRANSCRIPTION_FAILED);
+                self.retire_audio(at, true);
             }
-            if matches!(pending, Input::Failed(_))
-                && matches!(self.waiting.get(at + 1), Some(Input::Failed(_)))
-            {
-                self.waiting.remove(at);
-            }
+        }
+    }
+
+    fn retire_audio(&mut self, at: usize, rejected: bool) {
+        let removed = self.waiting.remove(at);
+        // Removing a capture can bring two failures together. Reinsert
+        // the later one through barrier so only the latest reason survives.
+        if let Some(&Input::Failed(code)) = self.waiting.get(at) {
+            self.waiting.remove(at);
+            self.barrier(at, code);
+        } else if rejected || matches!(removed, Some(Input::Listening { damaged: true })) {
+            self.barrier(at, TRANSCRIPTION_FAILED);
         }
     }
 
@@ -499,10 +505,8 @@ impl State {
 
     fn stop_listening(&mut self) {
         self.checking = None;
-        if let Some(at) = self.waiting.iter().position(Input::listening)
-            && let Some(Input::Listening { damaged: true }) = self.waiting.remove(at)
-        {
-            self.barrier(at, TRANSCRIPTION_FAILED);
+        if let Some(at) = self.waiting.iter().position(Input::listening) {
+            self.retire_audio(at, false);
         }
     }
 
