@@ -2,8 +2,11 @@
 use crate::run::{self, Usage, read, stderr};
 use anyhow::{Context, Result, bail, ensure};
 use boubou_runtime::{
-    Runtime,
-    models::pin::{self, Manifest, Part, Record, hub::Choice},
+    InferenceError, Runtime,
+    models::pin::{
+        self, Manifest, Part, Record,
+        hub::{Choice, Local},
+    },
 };
 use std::{
     io::{self, IsTerminal, Write},
@@ -61,13 +64,26 @@ impl Pin {
             stderr(summary(&record.manifest()?))?;
             record
         } else {
-            let manifest = resolve_hub("pin", source, &self.voices, true, &check)?;
-            let record = manifest.record()?;
-            let model = record.model(None, None)?;
-            stderr(summary(&manifest))?;
-            model.check_capacity()?;
-            runtime.prepare_bundle(&model, &check)?;
-            record
+            let request = Choice {
+                source: source.to_owned(),
+                voices: self.voices,
+            };
+            if request.voices.len() > 1 {
+                prepare(&runtime, "pin", &request, None, &check)?
+            } else {
+                let name = Local::open(cache, request).map_err(usage)?;
+                if let Some(saved) = lookup(&name, cache, false)? {
+                    stderr(summary(&saved.manifest()?))?;
+                    runtime
+                        .verify(&saved.model(None, None)?, &check)
+                        .map_err(|e| repair(e, &saved.id, cache))?;
+                    saved
+                } else {
+                    let record = prepare(&runtime, "pin", name.request(), None, &check)?;
+                    remember(&name, &record.id, &check)?;
+                    record
+                }
+            }
         };
         check()?;
         let mut bytes = serde_json::to_vec(&record)?;
@@ -93,6 +109,114 @@ pub fn is_hub_source(source: &str) -> bool {
     source.starts_with("hf.co/")
         || source.starts_with("https://huggingface.co/")
         || source.starts_with("https://hf.co/")
+}
+
+pub fn hub_name(cache: &Path, source: &str, voice: Option<&str>) -> Result<Option<Local>> {
+    let source = pin::alias(source);
+    let external = source == "phonon:31m-en" && voice.is_some_and(|v| v.contains('='));
+    if !is_hub_source(source) && !external {
+        return Ok(None);
+    }
+    let choice = Choice {
+        source: source.to_owned(),
+        voices: voice.map(String::from).into_iter().collect(),
+    };
+    Local::open(cache, choice).map(Some).map_err(usage)
+}
+
+fn usage(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<pin::hub::Invalid>() {
+        Ok(invalid) => Usage::dynamic(invalid.to_string()).into(),
+        Err(error) => error,
+    }
+}
+
+pub fn lookup(name: &Local, cache: &Path, offline: bool) -> Result<Option<Record>> {
+    let hint = || {
+        format!(
+            "Run `boubou pull {}{}` while online",
+            arguments(name.request()),
+            cache_option(cache)
+        )
+    };
+    match name.saved().map_err(usage) {
+        Ok(None) if offline => bail!("No local selection for this name. {}", hint()),
+        Err(e) if matches!(e.downcast_ref(), Some(InferenceError::MissingFiles)) => {
+            Err(e).with_context(hint)
+        }
+        result => result,
+    }
+}
+
+pub fn repair(error: anyhow::Error, id: &str, cache: &Path) -> anyhow::Error {
+    if matches!(error.downcast_ref(), Some(InferenceError::MissingFiles)) {
+        error.context(format!(
+            "Run `boubou pull {id}{}` to repair this exact version",
+            cache_option(cache)
+        ))
+    } else {
+        error
+    }
+}
+
+/// A verified model can still run or be exported if this cache cannot save another name.
+pub fn remember(name: &Local, id: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    match name.remember(id, check) {
+        Err(e) if !e.is::<boubou_runtime::Cancelled>() => {
+            stderr(format!("Could not save the Hub name for {id}. {e:#}\n"))
+        }
+        result => result,
+    }
+}
+
+pub fn pull(
+    runtime: &Runtime,
+    name: &Local,
+    backend: Option<&str>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Record> {
+    let record = match name.saved().map_err(usage) {
+        Ok(Some(saved)) => {
+            let request = name.request().for_update(&saved.manifest()?)?;
+            prepare(runtime, "pull", &request, backend, check).map_err(|e| {
+                let message = format!(
+                    "Could not update {}. Kept {}",
+                    arguments(&request),
+                    saved.id
+                );
+                if e.is::<Usage>() {
+                    anyhow::anyhow!("{message}. {e}")
+                } else {
+                    e.context(message)
+                }
+            })?
+        }
+        Ok(None) => prepare(runtime, "pull", name.request(), backend, check)?,
+        Err(error) if matches!(error.downcast_ref(), Some(InferenceError::MissingFiles)) => {
+            stderr("Rebuilding the missing or damaged model selection.\n")?;
+            prepare(runtime, "pull", name.request(), backend, check)?
+        }
+        Err(error) => return Err(error),
+    };
+    name.remember(&record.id, check)?;
+    Ok(record)
+}
+
+fn prepare(
+    runtime: &Runtime,
+    command: &str,
+    request: &Choice,
+    backend: Option<&str>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Record> {
+    let manifest = resolve_hub(command, request, true, check)?;
+    let selected = summary(&manifest);
+    let record = manifest.record()?;
+    let model = record.model(backend, None)?;
+    stderr(selected)?;
+    model.check_capacity()?;
+    runtime.prepare_bundle(&model, check)?;
+    Ok(record)
 }
 
 fn stored_record(runtime: &Runtime, cache: &Path, id: &str) -> Result<Record> {
@@ -134,18 +258,11 @@ pub fn local_record(
 
 pub fn resolve_hub(
     command: &str,
-    source: &str,
-    voices: &[String],
+    choice: &Choice,
     allow_prompt: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Manifest> {
-    for voice in voices {
-        let (name, value) = voice.split_once('=').unwrap_or((voice, voice));
-        ensure!(
-            !name.trim().is_empty() && !value.trim().is_empty() && !value.starts_with("http://"),
-            Usage::new("Use --voice with a speaker name or Label=hf.co/owner/repo/file.")
-        );
-    }
+    let Choice { source, voices } = choice;
     let interactive = allow_prompt
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()
@@ -160,12 +277,7 @@ pub fn resolve_hub(
             check,
         )
     };
-    pin::hub::resolve(source, voices, &mut choose, check).map_err(|error| {
-        match error.downcast::<pin::hub::Invalid>() {
-            Ok(invalid) => Usage::dynamic(invalid.to_string()).into(),
-            Err(error) => error,
-        }
-    })
+    pin::hub::resolve(source, voices, &mut choose, check).map_err(usage)
 }
 
 fn choose_from(

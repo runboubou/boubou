@@ -1,5 +1,8 @@
 //! Exercise record handling with isolated synthetic metadata and no Hub or workers.
-use boubou_runtime::models::pin::{Manifest, Origin, Part, Record};
+use boubou_runtime::models::pin::{
+    Manifest, Origin, Part, Record,
+    hub::{Choice, Local},
+};
 use std::{
     fs,
     path::Path,
@@ -79,7 +82,28 @@ fn reissue_is_local_deterministic_and_never_replaces_a_file() {
     );
     let before = run(home, &["list", "--pins"], 0);
     assert_eq!(String::from_utf8_lossy(&before.stdout).trim(), record.id);
+    // A stored ID alone cannot identify which Hub request selected it.
+    let source = "hf.co/org/demo";
+    let page = "https://huggingface.co/ORG/Demo/tree/main";
+    let miss = run(home, &["doctor", source], 1);
+    assert!(miss.stdout.is_empty());
+    let request = Choice {
+        source: source.into(),
+        voices: vec![],
+    };
+    let name = Local::open(&home.join("cache"), request).unwrap();
+    name.remember(&record.id, &|| Ok(())).unwrap();
+    let report = run(home, &["doctor", page], 1);
+    assert!(String::from_utf8_lossy(&report.stdout).contains(&record.id));
+    let bad = run(
+        home,
+        &["run", page, "--backend", "unknown", "private-user-input"],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("Unsupported backend"));
+
     run(home, &["forget", &record.id], 0);
+    assert!(run(home, &["doctor", page], 1).stdout.is_empty());
     assert!(run(home, &["list", "--pins"], 0).stdout.is_empty());
     assert!(run(home, &["forget", "../bad"], 2).stdout.is_empty());
     assert!(!mapping.exists());
@@ -153,7 +177,6 @@ fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
         &["run", "@vad", "private-user-input"],
         &["run", "@vad", "private-user-input", "-o", "out.wav"],
         &["run", "@stt", "private-user-input"],
-        &["run", "hf.co/org/Export", "--offline", "private-user-input"],
         &[
             "run",
             "qwen3.5:2b",
@@ -193,10 +216,21 @@ fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
             "A=bm_bob",
         ],
         &["run", "phonon", "--voice", "A=af_sol", "private-user-input"],
+        &["doctor", "phonon", "--voice", "A=af_sol"],
+        &["pull", "phonon", "--offline", "--voice", "Missing="],
         &["doctor", "@"],
-        &["pull", "hf.co/org/Export"],
+        &["pull", "hf.co/org/Export@main"],
     ] {
         assert!(run(home, args, 2).stdout.is_empty(), "{args:?}");
+    }
+    for args in [
+        &["run", "hf.co/org/Export", "--offline", "private-user-input"][..],
+        &["pull", "hf.co/org/Export", "--offline"],
+        &["doctor", "hf.co/org/Export"],
+    ] {
+        let result = run(home, args, 1);
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("boubou pull hf.co/org/Export"));
     }
     let output = run(
         home,

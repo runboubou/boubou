@@ -13,13 +13,13 @@ use std::{fmt::Write, io, path::Path};
 
 #[derive(clap::Args)]
 pub struct Selection {
-    /// Listed ID, short alias, @record.json or stored bd1. ID.
+    /// Listed ID, short alias, @record.json, stored bd1. ID or Hugging Face source.
     #[arg(value_parser = parse_target)]
     model: String,
     /// Require this model's exact backend.
     #[arg(long)]
     backend: Option<String>,
-    /// Select a named voice offered by this model.
+    /// Select a voice or use Label=SOURCE with a base model.
     #[arg(long)]
     voice: Option<String>,
 }
@@ -31,17 +31,14 @@ fn parse_target(value: &str) -> Result<String, String> {
         }
         return Ok(value.to_string());
     }
-    if runtime_pin::valid_id(value) {
+    if runtime_pin::valid_id(value) || pin::is_hub_source(value) {
         return Ok(value.to_string());
     }
     let canonical = runtime_pin::alias(value);
     match builtin(canonical, None) {
         Ok(_) => Ok(value.to_string()),
         Err(Unsupported::Hardware(reason)) => Err(reason.into()),
-        _ if pin::is_hub_source(value) => {
-            Err("pin a Hugging Face source first with `boubou pin`".into())
-        }
-        _ => Err("use a model from `boubou list`, a short alias, @file or a stored bd1. ID".into()),
+        _ => Err("use a built-in name, hf.co/ source, @file or a stored bd1. ID".into()),
     }
 }
 
@@ -65,6 +62,23 @@ pub fn builtin(id: &str, backend: Option<&str>) -> Result<Model, Unsupported> {
 }
 
 impl Selection {
+    fn local(
+        &mut self,
+        runtime: &Runtime,
+        cache: &Path,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<Record>> {
+        if let Some(name) = pin::hub_name(cache, &self.model, self.voice.as_deref())?
+            && let Some(record) = pin::lookup(&name, cache, true)?
+        {
+            // The record already selects the voice. Repair by ID, without refreshing the name.
+            self.model = record.id.clone();
+            self.voice = None;
+            return Ok(Some(record));
+        }
+        pin::local_record(runtime, cache, &self.model, check)
+    }
+
     pub fn resolve(&self, record: Option<&Record>) -> Result<Model> {
         let backend = self.backend.as_deref();
         let voice = self.voice.as_deref();
@@ -175,15 +189,27 @@ impl Serve {
     }
 }
 
-pub fn pull(selection: Selection, cache: &Path, offline: bool) -> Result<()> {
+pub fn pull(mut selection: Selection, cache: &Path, offline: bool) -> Result<()> {
     let runtime = Runtime::new(cache, offline);
     let check = run::interruptible()?;
-    let record = pin::local_record(&runtime, cache, &selection.model, &check)?;
+    if !offline
+        && let Some(name) = pin::hub_name(cache, &selection.model, selection.voice.as_deref())?
+    {
+        let record = pin::pull(&runtime, &name, selection.backend.as_deref(), &check)?;
+        return run::stderr(format!("Verified files for {}.\n", record.id));
+    }
+    let record = selection.local(&runtime, cache, &check)?;
     let model = selection.resolve(record.as_ref())?;
     if record.is_some() {
         model.check_capacity()?;
     }
-    runtime.prepare(&model, &check)?;
+    runtime.prepare(&model, &check).map_err(|e| {
+        if offline && runtime_pin::valid_id(&selection.model) {
+            pin::repair(e, model.id(), cache)
+        } else {
+            e
+        }
+    })?;
     if record.is_some() {
         run::stderr(format!("Verified files for {}.\n", model.id()))
     } else {
@@ -194,10 +220,10 @@ pub fn pull(selection: Selection, cache: &Path, offline: bool) -> Result<()> {
     }
 }
 
-pub fn doctor(selection: Selection, cache: &Path) -> Result<()> {
+pub fn doctor(mut selection: Selection, cache: &Path) -> Result<()> {
     let runtime = Runtime::new(cache, true);
     let check = run::interruptible()?;
-    let record = pin::local_record(&runtime, cache, &selection.model, &check)?;
+    let record = selection.local(&runtime, cache, &check)?;
     let model = selection.resolve(record.as_ref());
     let write = run::writer(io::stdout(), &check)?;
     let mut report = String::new();

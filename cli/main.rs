@@ -48,11 +48,11 @@ enum Action {
         #[arg(long, requires = "pins", conflicts_with = "cache_dir")]
         desktop: bool,
     },
-    /// Run one model directly. Download missing files unless offline.
+    /// Run a model directly. Reuse a saved Hub selection without going online.
     Run(run::Run),
     /// Pin a Hugging Face model or voice into a deterministic JSON record.
     Pin(pin::Pin),
-    /// Forget a stored bd1. ID on this host. Keep shared model files.
+    /// Forget a stored bd1. ID and its names. Keep shared model files.
     Forget {
         /// A local bd1. ID from boubou list --pins.
         id: String,
@@ -62,7 +62,7 @@ enum Action {
     },
     /// Run the local server for apps.
     Serve(models::Serve),
-    /// Download and verify the selected model and what runs it.
+    /// Download and verify a model, or update a saved Hub selection.
     Pull {
         #[command(flatten)]
         model: models::Selection,
