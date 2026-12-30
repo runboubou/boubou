@@ -18,8 +18,16 @@ pub(super) struct Pending {
 impl Pending {
     // Preserve the input barrier in queue order. A press that was already
     // stale cannot invalidate an unrelated question.
-    fn cancel(&mut self, current: Option<u64>, at: Instant) -> bool {
+    fn cancel(&mut self, cause: Interrupt, current: Option<u64>, at: Instant) -> bool {
         let result = match self.action {
+            // Stop revokes a returned press. Keep a lost input in press
+            // order, behind any independent record that retired its source.
+            Ok(Request::Record {
+                source: Some(n), ..
+            }) if cause == Interrupt::Stop && self.user_seq.is_some() && current == Some(n) => {
+                self.user_seq = current;
+                refusal("stale_source", "source")
+            }
             Ok(Request::Reply {
                 source: Some(n), ..
             }) if self.user_seq.is_some() => {
@@ -263,7 +271,7 @@ impl Binding {
                 false
             } else if let Some(previous) = request.checked_sub(self.pending[0].seq)
                 && let Some(target) = self.pending.get_mut(previous as usize)
-                && target.cancel(self.voice.current(), at)
+                && target.cancel(Interrupt::Cancel, self.voice.current(), at)
             {
                 true
             } else if let Some(i) = self
@@ -338,7 +346,7 @@ impl Binding {
             self.cancel_presses(self.cut, now);
             self.interrupt(host, Interrupt::Stop, self.heard)?;
             for pending in self.pending.iter_mut().take_while(|p| p.seq <= self.cut) {
-                pending.cancel(source, self.heard);
+                pending.cancel(Interrupt::Stop, source, self.heard);
             }
         }
         self.cancellations(host, now)?;
@@ -399,6 +407,8 @@ impl Binding {
         if active
             && !held
             && self.voice.clip.is_none()
+            && self.pending.is_empty()
+            && self.out.queued() < HOST_BYTES
             && self.requests.active.is_empty()
             && let Some(job) = self.requests.background.pop_front()
         {
@@ -415,6 +425,9 @@ impl Binding {
                 job.bytes,
                 Some(job.deadline),
             )?;
+            // A supplied line can emit a whole response synchronously. Drain
+            // it before another command or playback correction needs room.
+            self.poll(host, held)?;
         }
         Ok(())
     }

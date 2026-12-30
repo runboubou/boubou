@@ -185,7 +185,16 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
 
 #[test]
 fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
-    for source in ["live", "expired", "revoked", "clock_change"] {
+    for (source, kind) in [
+        ("live", "record"),
+        ("expired", "record"),
+        ("revoked", "record"),
+        ("clock_change", "record"),
+        ("live", "reply"),
+        ("expired", "reply"),
+        ("revoked", "reply"),
+        ("clock_change", "reply"),
+    ] {
         let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
         c.send(json!({"seq":1,"type":"record","user_text":"Keep this."}));
         c.count();
@@ -209,14 +218,21 @@ fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
             sample.wall += Duration::from_secs(4);
             assert!(c.game.binding.as_mut().unwrap().voice.arm_at(sample));
         }
+        let words = if kind == "record" {
+            json!({"seq":3,"type":"record","source":2,"user_text":"Newer."})
+        } else {
+            json!({"seq":3,"type":"reply","source":2,"response":{"user_text":"Newer."}})
+        };
         c.cut = 3;
-        c.write(&[
-            json!({"seq":3,"type":"reply","source":2,"response":{"user_text":"Newer."}}),
-            json!({"seq":4,"type":"reply","response":{}}),
-        ]);
+        c.write(&[words, json!({"seq":4,"type":"reply","response":{}})]);
         let mail = c.step();
         let mail = finish_batch(&mut c, mail);
-        assert_eq!(record(&mail, 3, "done")["status"], "cancelled");
+        let stopped = record(&mail, 3, "done");
+        if kind == "record" {
+            assert_eq!(stopped["code"], "stale_source");
+        } else {
+            assert_eq!(stopped["status"], "cancelled");
+        }
         if source != "live" {
             let (_, Work::Count(prompt)) = c.player.job() else {
                 panic!()
@@ -814,4 +830,54 @@ fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
         }
         assert!(c.player.jobs.next().is_none());
     }
+}
+
+#[test]
+fn large_idle_lines_leave_room_for_the_next_question_and_playback_corrections() {
+    for large_text in [false, true] {
+        let mut c = Client::open(json!({"llm":LLM,"tts":TTS}));
+        let after = c.step()["state"]["position"].clone();
+        let line = "Listen. ".repeat(256);
+        c.send(json!({"seq":1,"type":"reply","response":{"after":after,"say":line}}));
+        c.synthesize(&line, 24000);
+        c.player.heard = 24000;
+        let mut response =
+            json!({"say":"Later.","conversation":"none","output_modalities":["text"]});
+        if large_text {
+            response["say"] = "a".repeat(APP_BYTES - 1024).into();
+        } else {
+            response["metadata"] = json!({"data":"x".repeat(APP_BYTES / 2)});
+        }
+        c.send(json!({"seq":2,"type":"reply","background":true,"response":response}));
+        let mail = c.send(json!({"seq":3,"type":"reply","response":{"user_text":"Now?"}}));
+        let done = record(&mail, 2, "done");
+        if large_text {
+            assert_eq!(done["code"], "result_too_large");
+        } else {
+            assert_eq!(done["text"], "Later.");
+        }
+        let (_, Work::Count(prompt)) = c.player.job() else {
+            panic!()
+        };
+        assert_eq!(prompt.messages.last().unwrap()["content"], "Now?");
+    }
+}
+
+#[test]
+fn yielding_mid_batch_does_not_start_idle_work_ahead_of_the_player() {
+    let mut c = Client::open(json!({"llm":LLM}));
+    c.player.full = true;
+    c.write(&[
+        json!({"seq":1,"type":"reply","background":true,"response":{"conversation":"none",
+            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Idle"}]}]}}),
+        json!({"seq":2,"type":"reply","response":{"user_text":"Play"}}),
+    ]);
+    c.step();
+    assert!(c.player.jobs.next().is_none());
+    c.player.full = false;
+    c.step();
+    let (_, Work::Count(prompt)) = c.player.job() else {
+        panic!()
+    };
+    assert_eq!(prompt.messages[0]["content"], "Play");
 }

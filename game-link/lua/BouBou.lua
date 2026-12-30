@@ -179,7 +179,8 @@ function json.decode(s)
         local c = peek()
         if c == '"' then return str() end
         if c == "{" or c == "[" then
-            valid(depth < 127)
+            -- Tool arguments wrap each independently parsed parameter in an object.
+            valid(depth < 128)
             local list = c == "["
             local value = list and json.array() or {}
             local close = list and "]" or "}"
@@ -377,7 +378,7 @@ function BouBou.open(config, folder)
         config = selection
     end
     local queueReplies = config.interrupt_response == false
-    local setup, voice = ',"config":' .. json.encode(config), config.stt ~= nil and not prepare
+    local setup, voice = ',"config":' .. encode(config, 1), config.stt ~= nil and not prepare
     local link = { state = { ready = false, status = "setup" } }
     local now, s, closed
     local function reopen(reason)
@@ -390,12 +391,13 @@ function BouBou.open(config, folder)
             end
             return
         end
+        local load = fresh(now)
+        assert(#setup <= room(load, "", voice), "configuration too large")
         s = {
-            load = fresh(now), host = "", pub = 0, peer = 0, sent = 0, ack = 0, through = 0, cut = 0,
+            load = load, host = "", pub = 0, peer = 0, sent = 0, ack = 0, through = 0, cut = 0,
             active = {}, out = {}, bytes = 0, queue = {}, queued = 0, foreground = 0,
             heard = now, poll = now, beat = now, dirty = true, input = 0, paused = s and s.paused or false
         }
-        assert(#setup <= room(s.load, "", voice), "configuration too large")
         link.state = { ready = false, status = "setup" }
         if lost and link.onLost then link.onLost(reason, lost) end
     end
@@ -423,6 +425,11 @@ function BouBou.open(config, folder)
             s.queued = s.queued - job.size
             s.sent, s.bytes, s.out[seq] = seq, s.bytes + size, text
             job.handle.id, s.active[seq] = seq, job.handle
+            if job.user and not job.handle.source then s.lastTyped = seq end
+            if s.queuedQuestion == job.handle then
+                s.queuedQuestion = nil
+                if s.lostInput then s.replacement = seq end
+            end
             items[#items + 1] = text
             if seq == s.ack + 1 then s.waiting, s.poll = now, now end
         end
@@ -449,19 +456,35 @@ function BouBou.open(config, folder)
             command.source = source.id
         end
         local kind = command.type
-        local ok, encoded = pcall(json.encode, command)
+        -- The host parses the whole frame, including the records array.
+        local ok, encoded = pcall(encode, command, 2)
         if not ok then return nil, "invalid_value" end
         local tail = encoded:sub(2)
         local size = #sequence(MAX) + #tail
         if size + control > s.room then return nil, "too_large" end
         if kind ~= "cancel" and s.queued + size > s.room then return nil, "full" end
-        local after = command.after or (command.response and command.response.after)
+        local body, item = command.response or command, command.item
+        local after = body.after
         local request = {
             kind = kind, load = s.load, host = s.host, state = memo, source = source,
             background = command.background, grant = command.grant,
             position = after or (source and source.position) or dialoguePosition()
         }
         local job = { handle = request, tail = tail, size = size }
+        -- The host cannot guard against falling back to older input if a
+        -- question is cancelled before publication. Keep its place locally.
+        job.user = (body.user_text ~= nil and body.user_text ~= json.null)
+            or (type(item) == "table" and rawget(item, "role") == "user")
+        if job.user then
+            if not source then
+                s.queuedQuestion, s.lostInput, s.replacement = request, nil, nil
+            elseif (not s.queuedQuestion or s.queuedQuestion.source) and source.id > (s.lastTyped or 0) then
+                s.queuedQuestion = request
+            end
+        elseif kind == "reply" and after == nil and body.say == nil and body.input == nil then
+            if s.lostInput then return nil, "invalid_conversation_item" end
+            job.target = s.queuedQuestion
+        end
         table.insert(s.queue, kind == "cancel" and 1 or #s.queue + 1, job)
         s.queued, s.dirty = s.queued + size, true
         if source then s.source = nil end
@@ -534,8 +557,22 @@ function BouBou.open(config, folder)
             or request.background == true or (queueReplies and request.kind == "reply")))
     end
 
+    local function eligible(source)
+        return source.id == link.state.source and source.grant == s.grant and now < source.expires
+    end
+
     local function drop(index)
         local job = table.remove(s.queue, index)
+        if s.queuedQuestion == job.handle then
+            s.queuedQuestion = nil
+            if not job.handle.source or eligible(job.handle.source) then
+                s.lostInput, s.replacement = true, nil
+                -- Cancelling typed words can leave a returned press eligible.
+                for i = #s.queue, index, -1 do
+                    if s.queue[i].user then s.queuedQuestion = s.queue[i].handle break end
+                end
+            end
+        end
         job.handle.cancelled = true
         s.queued = s.queued - job.size
     end
@@ -546,7 +583,13 @@ function BouBou.open(config, folder)
             return nil, "not_pending"
         end
         for i, job in ipairs(s.queue) do
-            if job.handle == request then drop(i) return true end
+            if job.handle == request then
+                for j = #s.queue, i + 1, -1 do
+                    if s.queue[j].target == request then drop(j) end
+                end
+                drop(i)
+                return true
+            end
         end
         if not request.id or s.active[request.id] ~= request then return nil, "not_pending" end
         local cancel, err = submit({ type = "cancel", request = request.id })
@@ -590,6 +633,11 @@ function BouBou.open(config, folder)
         end
         local request = s.active[event.request]
         if not request then return end
+        -- Only a confirmed replacement can clear a local loss if the
+        -- returned press might have expired before reaching the host.
+        if s.replacement == event.request and (event.type == "input" or event.type == "recorded") then
+            s.lostInput, s.replacement = nil, nil
+        end
         if event.type == "input" then
             if link.onInput then link.onInput(request, event) end
             return
@@ -611,8 +659,7 @@ function BouBou.open(config, folder)
             if link.onTranscript then link.onTranscript(request, event.text, event.language) end
         elseif event.type == "done" then
             local source = request.source
-            if event.status == "refused" and source and source.id == link.state.source
-                and source.grant == s.grant and now < source.expires then
+            if event.status == "refused" and source and eligible(source) then
                 s.source = source
             end
             event.completed = event.status == "completed" and event.admitted == true

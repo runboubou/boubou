@@ -17,6 +17,10 @@ local function codec()
         assert(not pcall(json.decode, bad))
     end
     assert(not pcall(json.encode, { [1] = 1, [3] = 3 }))
+    -- A string supplied for one tool parameter can decode to 127 arrays.
+    local argument = string.rep("[", 127) .. "1" .. string.rep("]", 127)
+    assert(json.decode('{"items":' .. argument .. '}').items)
+    assert(not pcall(json.decode, '{"items":[' .. argument .. ']}'))
     local caption = string.rep(emoji, 9000)
     local encoded = json.encode(caption)
     assert(#encoded == 108002 and json.decode(encoded) == caption)
@@ -821,6 +825,90 @@ local function documentedSetup()
     assert(b.writes == writes)
 end
 
+local function nesting()
+    local b, link = session()
+    local value = true
+    for _ = 1, 122 do value = { value } end
+    local first = assert(link.reply({ user_text = "one", metadata = { data = value } }))
+    local next, err = link.reply({ user_text = "two", metadata = { data = { value } } })
+    assert(not next and err == "invalid_value")
+    link.stop()
+    assert(b:app().cut == first.id and #b:app().records == 1)
+end
+
+local function unpublishedInput()
+    local function blocked(link)
+        local request, err = link.reply({})
+        assert(not request and err == "invalid_conversation_item")
+    end
+    local b, link = session()
+    local old = assert(link.record({ user_text = "old" }))
+    b.blocked = true
+    local lost = assert(link.reply({ user_text = "new" }))
+    local dependent = assert(link.reply({}))
+    assert(link.cancel(lost) == true and not link.current(dependent))
+    blocked(link)
+    assert(link.say("Notice", { conversation = "none" }))
+    assert(link.reply({ input = { { role = "user", content = "private" } }, conversation = "none" }))
+    assert(link.reply({ after = "p1" }))
+    b:send(b.ready, { { seq = 1, type = "recorded", request = old.id, position = "p2" } }, old.id)
+    blocked(link)
+    local next = assert(link.reply({ user_text = "next" }))
+    local kept = assert(link.record({ item = { type = "message", role = "user", content = "keep" } }))
+    local reply = assert(link.reply({}))
+    assert(link.cancel(next) and link.current(reply))
+    b.blocked = false
+    b:tick()
+    assert(not lost.id and not dependent.id and kept.id and reply.id == kept.id + 1)
+
+    local function transcript()
+        local box, client = session(true)
+        box:arm()
+        box.down = true
+        local press = assert(box:tick(17))
+        box.down, box.ready.source = false, press.id
+        box:send(box.ready, { { type = "transcript", request = 1, seq = 1, text = "new", position = "p1" } }, 1)
+        box.blocked = true
+        return box, client, press
+    end
+
+    for _, case in ipairs({ "record", "reply", "item", "typed", "earlier", "revoked", "expired" }) do
+        local box, client, press = transcript()
+        if case == "earlier" then assert(client.record({ user_text = "keep" })) end
+        local options = { source = press, user_text = "new" }
+        if case == "typed" then options.source = nil end
+        if case == "item" then options = { source = press, item = { role = "user", content = "new" } } end
+        local send = (case == "typed" or case == "reply") and client.reply or client.record
+        local request = assert(send(options))
+        if case == "revoked" then box.paused = true box:tick() end
+        if case == "expired" then
+            for _ = 1, 5 do box.now = box.now + 900 box:send(box.ready) end
+        end
+        client.stop()
+        client.stop()
+        assert(request.cancelled and not request.id)
+        box.blocked = false
+        if case == "earlier" or case == "revoked" or case == "expired" then
+            assert(client.reply({}))
+        else
+            blocked(client)
+            assert(client.reply({ after = "p1" }))
+            blocked(client)
+            assert(client.record({ user_text = "replacement" }) and client.reply({}))
+        end
+    end
+
+    local box, client, press = transcript()
+    local typed = assert(client.reply({ user_text = "unsent" }))
+    local kept = assert(client.record({ source = press, user_text = "new" }))
+    assert(client.cancel(typed))
+    box.blocked = false
+    box:tick()
+    blocked(client)
+    box:send(box.ready, { { type = "recorded", seq = 2, request = kept.id, position = "p2" } }, kept.id)
+    assert(client.reply({}))
+end
+
 local function pressure()
     local b, link = session()
     b.blocked = true
@@ -886,6 +974,7 @@ end
 
 local function example(mode, full)
     Keyboard = { KEY_F7 = 65, KEY_F8 = 66 }
+    function getKeyName(key) return key == Keyboard.KEY_F8 and "Action" or "Stop" end
     local b, demo = mailbox()
     b.player = player()
     function b:keys(down, stop)
@@ -898,7 +987,7 @@ local function example(mode, full)
     function isKeyDown(code) return code == Keyboard.KEY_F8 and b.down or code == Keyboard.KEY_F7 and b.stop end
     Events = {
         OnTickEvenPaused = { Add = function(f) b.step = f end },
-        OnMainMenuEnter = { Add = function(f) b.exit = f end },
+        OnPostSave = { Add = function(f) b.exit = f end },
         OnPlayerDeath = { Add = function(f) b.death = f end }
     }
     function require(name)
@@ -983,6 +1072,9 @@ local function examples(full)
             assert(first.response.say and first.response.after == "p1" and not first.response.user_text)
         else
             assert(first.response.user_text and not first.response.say and first.response.output_modalities[1] == "text")
+            b:send(b.ready, { { seq = 1, request = first.seq, type = "done", status = "incomplete",
+                admitted = true, text = "Pack a" } }, first.seq)
+            assert(b.player.note == "Reply incomplete")
         end
         b:keys(false, true)
         assert(b:app().cut == (mode == "all" and 2 or 1))
@@ -1050,7 +1142,7 @@ local function retry()
             b:start({ ready = false, status = status == "lost" and "loading" or status })
             if status == "lost" then b:tick(5000) end
             local old, load = b.link, b.load
-            assert(old.state.status == status and b.player.note:find("F8 to retry", 1, true))
+            assert(old.state.status == status and b.player.note:find("Action to retry", 1, true))
             -- Neither a held key nor a press during pause or Stop is deliberate.
             b:tick()
             b:keys(false)
@@ -1170,6 +1262,7 @@ local function setupLimit()
             assert(ok and b:app().config.llm == config.llm)
         else
             assert(not ok and tostring(err):find("configuration too large", 1, true) and b.writes == writes)
+            assert(not pcall(link.tick, b.now + 1) and b.writes == writes)
         end
     end
 end
@@ -1194,6 +1287,8 @@ setup()
 leaving()
 documentedSetup()
 setupLimit()
+nesting()
+unpublishedInput()
 pressure()
 examples(false)
 examples(true)
