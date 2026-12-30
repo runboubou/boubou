@@ -236,16 +236,27 @@ class WindowsSpeechEvidence(unittest.TestCase):
 
     def test_the_last_relevant_commit_or_the_tag_must_have_passed(self):
         relevant = self.commit("engines/a.rs")
-        for name in ("engines/README.md", "server/examples/a.py"):
+        for name in ("engines/README.md", "server/examples/a.py", "tests/unit/test.py"):
             self.commit(name)
         tag = self.commit("docs/a.md")
         self.assertEqual(self.check(relevant), (True, [relevant]))
+        self.assertEqual(self.check(relevant, "workflow_dispatch"), (True, [relevant]))
         self.assertEqual(self.check(tag), (True, [relevant, tag]))
         self.assertEqual(self.check(self.first), (False, [relevant, tag]))
         self.assertEqual(self.check(relevant, "pull_request"), (False, [relevant, tag]))
 
+    def test_comments_and_other_events_do_not_change_the_push_paths(self):
+        speech = self.speech.replace("      - '!server", "    # Exclusions\n      - '!server")
+        speech = speech.replace("  workflow_dispatch:", "  pull_request:\n    paths:\n      - 'docs/**'")
+        self.commit(self.WORKFLOW, speech)
+        relevant = self.commit("tests/smoke/api.py")
+        self.commit("engines/audio/README.md")
+        self.commit("docs/a.md")
+        self.assertEqual(self.check(relevant), (True, [relevant]))
+
     def test_an_unreadable_path_list_asks_for_no_run(self):
         for old, new in (("- 'engines/**'", "- engines/**"), ("    paths:", "    paths-ignore:"),
+                         ("  workflow_dispatch:", "      - 'server/examples/client.py'\n  workflow_dispatch:"),
                          (f"- '{self.WORKFLOW}'", "- '.github/workflows/other.yml'")):
             with self.subTest(new=new):
                 self.assertIn(old, self.speech)

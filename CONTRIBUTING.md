@@ -33,7 +33,7 @@ The Python tests in `tests/unit/` check the scripts in `tests/smoke/` without lo
 
 ## Which checks run
 
-Pull requests use fixtures and empty caches. Exercise changed bindings on real
+Pull requests use fixtures without downloading models. Exercise changed bindings on real
 hardware before handoff. Audio, model and interruption changes still need a
 short test on a real Mac.
 
@@ -47,9 +47,10 @@ short test on a real Mac.
 
 [Team checks](.github/workflows/team.yml) cover Quality, archive builds and
 Windows Clippy and tests for `main` and same-repository PRs from
-[trusted maintainers](.github/scripts/trusted_review_gate.py#L13-L18). GitHub
-covers other contributions and any missing or unsuccessful team checks.
-Interactive Windows checks stay on hosted runners.
+[trusted maintainers](.github/scripts/trusted_review_gate.py#L13-L18). Only
+a pass for the same commit, platform and check replaces a hosted job.
+GitHub runs the checks for other contributors and fills any gaps. Worker
+isolation and interactive Windows checks stay on hosted runners.
 
 Realtime exercises Whisper Base and Large V3 Turbo with Qwen and Pocket,
 including interruption. If a conversation exceeds the hosted Mac's memory,
