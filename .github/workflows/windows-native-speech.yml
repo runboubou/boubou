@@ -33,9 +33,6 @@ jobs:
   runtime:
     runs-on: windows-2025
     timeout-minutes: 60
-    env:
-      # Cached Whisper objects must run on a different runner's CPU.
-      GGML_NATIVE: 'OFF'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +51,11 @@ jobs:
       - name: Build the optimized CPU workers and bind the CLI to their receipt
         run: |
           . ./.github/scripts/windows_toolchain.ps1
+          # Match the installer. Whisper detects CPU features on the build machine.
+          if (Test-Path target/x86_64-pc-windows-msvc/release) {
+            cargo clean --locked --release --target x86_64-pc-windows-msvc -p whisper-rs-sys
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           python -B desktop/packaging/windows/runtime.py build workers --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B desktop/packaging/windows/runtime.py receipt workers/tree --unsigned
