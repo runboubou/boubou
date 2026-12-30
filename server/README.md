@@ -7,30 +7,74 @@ BouBou serves text and audio on `127.0.0.1:2682`. Your app chooses the model on 
 If generation is unavailable (for example, Windows CUDA without a supported GPU), start with [Whisper transcription](examples/README.md).
 
 - **Desktop on Windows or a Mac with Apple silicon.** Open BouBou. It asks before downloading a model.
-- **Standalone.** [Build the CLI and workers](../engines/README.md#build-the-workers). Download the model, then keep the service running. Quit Desktop first or choose another `--port`.
+- **Standalone.** [Build the CLI and workers](../engines/README.md#build-the-workers). Download the model, then keep the service running.
 
   ```sh
   boubou pull qwen3.5:2b
   boubou serve
   ```
 
-If `boubou serve` already owns the port, Desktop waits for it to exit. Clients keep using the standalone service until then.
+A plain `boubou serve` exits successfully if it verifies that Desktop or a default standalone service is already serving the same account. A custom store, `--offline`, `--lan` or a restricted API selection requires its own available port. If a standalone service starts first, Desktop leaves it running. It cannot show that process’s work or approve downloads for it. Desktop takes the port when the service stops. Game Link can continue in either case.
 
-On Windows use `127.0.0.1` and provide the key on every request. In PowerShell, use the Desktop path below or substitute the path printed by `boubou serve`.
-
-```powershell
-$env:BOUBOU_KEY = (Get-Content "$env:LOCALAPPDATA\BouBou\api-key").Trim()
-```
+For a separate service, choose another `--port`. Use `--cache-dir PATH` or `BOUBOU_HOME` to isolate its models and credentials.
 
 ## Send your first prompt
 
 Run this from the repository root with Node 22.18 or later. No packages are required.
 
 ```sh
-node server/examples/client.mjs http://127.0.0.1:2682 generate qwen3.5:2b "Explain gravity"
+node server/examples/client.mjs generate qwen3.5:2b "Explain gravity"
 ```
 
 If Desktop needs files, approve the download in its menu bar or tray. The command succeeds when it prints the answer and exits with code 0. See the [examples](examples/README.md) for model records and calls from an app.
+
+## Connect from the same account
+
+Read `serve/connection.json` under the [account data directory](../cli/README.md#model-storage). For the default listener, version 1 contains only these fields.
+
+```json
+{
+  "version": 1,
+  "url": "https://127.0.0.1:2682",
+  "certificate": "127.0.0.1/certificate.pem",
+  "key": "key",
+  "default_serve": true
+}
+```
+
+Validate the version, loopback address and relative names. Only the CLI uses `default_serve` to check launch options before probing the live API. Read both files beside the record. Trust only this certificate for this address. Send the trimmed key as `Authorization: Bearer <key>` over HTTPS or WSS. Windows requires `Host: 127.0.0.1:PORT` and a matching HTTPS Origin if supplied. On a custom port use the address printed by `boubou serve` and the same two files. It leaves the default record alone.
+
+Disable proxies, redirects and automatic retries. Reload the files on a new connection after rotation. A record can outlive the service. A failed connection never authorizes sending content over plain HTTP or to a different host. Keep the key out of URLs and logs. No system trust changes are needed.
+
+### Call the local API with curl
+
+In Bash or zsh, use this helper for the examples below. It passes the header on standard input.
+
+```sh
+boubou_api() {
+  local root endpoint
+  root=${BOUBOU_HOME:-}
+  if [ -z "$root" ]; then
+    case "$(uname)" in
+      Darwin) root="$HOME/Library/Application Support/boubou/desktop" ;;
+      Linux)
+        if [ -f "$HOME/.local/opt/boubou/location" ]; then
+          root=$(cat "$HOME/.local/opt/boubou/location") || return 1
+        else
+          root="${XDG_DATA_HOME:-$HOME/.local/share}/boubou"
+        fi ;;
+      *) return 1 ;;
+    esac
+  fi
+  endpoint=$1
+  shift
+  printf 'Authorization: Bearer %s\n' "$(cat "$root/serve/key")" |
+    curl -q -fsS --noproxy '*' --cacert "$root/serve/127.0.0.1/certificate.pem" \
+      -H @- "https://127.0.0.1:2682$endpoint" "$@"
+}
+
+boubou_api /v1/capabilities
+```
 
 ## Choose a route
 
@@ -51,10 +95,10 @@ The Node client handles these steps. For a direct call, read `GET /v1/capabiliti
 
 ### Desktop preparation
 
-Post just the selection for the next request. On keyed hosts add `Authorization: Bearer <key>`.
+Post just the selection for the next request with the [curl helper](#call-the-local-api-with-curl).
 
 ```sh
-curl -q -iNsS http://127.0.0.1:2682/v1/models/prepare \
+boubou_api /v1/models/prepare -iN \
   -H 'Content-Type: application/json' -H 'Accept: application/x-ndjson;approval=1' \
   -d '{"operation":"generation","model":"qwen3.5:2b"}'
 ```
@@ -69,10 +113,10 @@ Run `boubou pull MODEL` on the host with the same `BOUBOU_HOME` or `--cache-dir`
 
 ## Plain generation
 
-After preparing or checking the model, request one JSON reply. Add the authorization header on keyed hosts.
+After preparing or checking the model, request one JSON reply.
 
 ```sh
-curl -q -sS http://127.0.0.1:2682/api/generate \
+boubou_api /api/generate \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen3.5:2b","prompt":"Explain gravity","stream":false}'
 ```
@@ -85,9 +129,28 @@ Transcription returns a final result for each file. For live captions, use [Real
 
 Speech returns a WAV by default. For playback during synthesis, set `"stream":true` and choose a backend whose `incremental` is true in `GET /v1/models`. Some models generate more slowly than they play, so buffer if gaps matter. Discard output that ends early. See `createSpeech` in [OpenAPI](openapi.json) for model limits.
 
+With the [curl helper](#call-the-local-api-with-curl), list models and speak one line with Pocket TTS. Prepare the model and voice first.
+
+```sh
+boubou_api /v1/models
+boubou_api /v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"pocket-tts:english_2026-10","voice":"alba","input":"The last ferry leaves at sunset."}' \
+  -o ferry.wav
+```
+
 ### Voice cloning
 
-Send the recording, its exact transcript and the new text together as multipart data to `/v1/audio/speech`. Start with the [curl example](../README.md#connect-your-app). Choose a model with `reference_language_codes` in `GET /v1/models` and use one of those codes. The app handles consent and storage. BouBou keeps no reusable voice, so send the recording every time.
+For reference speech, send 3–30 seconds of
+WAV, FLAC, MP3, Ogg (Vorbis or Opus) or M4A (AAC-LC) audio with its words
+and the new text. Choose a model with `reference_language_codes` in `GET /v1/models`. The app handles consent and storage. BouBou keeps no reusable voice.
+
+```sh
+boubou_api /v1/audio/speech \
+  -F model=qwen3-tts:0.6b-base -F input='The ferry is here.' \
+  -F file=@reference.m4a -F reference_text='We can see the boats from the shore.' \
+  -F language=en -o arrival.wav
+```
 
 ## Realtime
 
@@ -95,7 +158,7 @@ Keep one WebSocket open for conversation, continuous listening, interruption and
 
 ## Host access
 
-- **Local clients.** On macOS and Linux, native loopback clients need no key by default, including those of other local users. Use `--require-key` to change that. Browser and Node `fetch` always need the key. `boubou serve` prints its location. Desktop on macOS stores it in `~/Library/Caches/boubou/serve/key`.
+- **Local clients.** Use [account credentials](#connect-from-the-same-account) on all platforms. Clients that previously used HTTP, `ws://` or a placeholder key must switch. Remove `--require-key` from launch scripts. The flag is no longer accepted.
 - **Private network.** On macOS or Linux, run `boubou serve --headless --lan`. Clients need the key and the printed HTTPS address. BouBou requests a browser-trusted certificate through `lan.runboubou.com`. Add `--self-signed` to avoid that contact, then [trust the certificate](examples/README.md).
 - **Fewer operations.** Pass a list such as `--apis generation,speech`. Realtime includes all its stages.
 

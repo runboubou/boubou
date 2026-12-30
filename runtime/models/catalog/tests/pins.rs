@@ -3,7 +3,7 @@ use crate::{
     InferenceError, Unavailable,
     activity::{Command, Phase, Source},
     models::{
-        cache::{NoSpace, desktop_root, listen, preparation_lock},
+        cache::{NoSpace, account_root, listen, preparation_lock},
         pin::{Manifest, Origin, Part, Record, supported},
     },
 };
@@ -249,35 +249,34 @@ fn desktop_refuses_a_full_record_store_before_consent() -> Result<()> {
         })
         .unwrap_err();
     assert!(error.is::<NoSpace>());
-    assert!(format!("{error:#}").contains("boubou forget ID"));
+    let message = format!("{error:#}");
+    assert!(message.contains("boubou forget ID") && message.contains("boubou list --pins"));
+    assert!(!message.contains("--desktop") && !message.contains(&*dir.to_string_lossy()));
     Ok(())
 }
 
 #[test]
 fn online_content_neither_imports_nor_reserves_download_space_for_pins() -> Result<()> {
     let Some(dir) = host()? else { return Ok(()) };
-    let desktop = desktop_root()?;
-    let api = dirs::cache_dir().unwrap().join("boubou");
-    assert!(desktop.starts_with(&dir) && api.starts_with(&dir));
-    let model = install(&desktop, 1.)?.model(None, Some("Second"))?;
+    let old = dirs::cache_dir().unwrap().join("boubou/qwen");
+    let api = account_root()?;
+    assert!(old.starts_with(&dir) && api.starts_with(&dir));
+    let model = install(&old, 1.)?.model(None, Some("Second"))?;
     let Model::Speech(voice) = &model else {
         unreachable!()
     };
     let host = Runtime::new(&api, false);
     assert!(host.can_reuse(&model));
-    assert!(host.executor.missing_voice(voice));
+    assert!(!host.executor.missing_voice(voice));
     let selection = Selection::resolve_with([("tts", model.id())], |_, _, _| Ok(model.clone()))?;
     host.executor.files.check_space(&selection)?;
-    let error = host.verify(&model, &|| Ok(())).unwrap_err();
-    assert!(matches!(
-        error.downcast_ref(),
-        Some(InferenceError::MissingFiles)
-    ));
+    host.verify(&model, &|| Ok(()))?;
     assert!(!api.join("qwen").exists());
     Runtime::desktop(&api).prepare(&model, &|| Ok(()))?;
     assert!(!host.executor.missing_voice(voice));
     host.verify(&model, &|| Ok(()))?;
 
+    fs::remove_dir_all(old.join("blobs"))?;
     let speaker = model.assets().pop().unwrap();
     let file = api.join("qwen/blobs").join(speaker.sha256);
     fs::write(file, vec![0; speaker.size as usize])?;
@@ -285,7 +284,6 @@ fn online_content_neither_imports_nor_reserves_download_space_for_pins() -> Resu
     assert!(host.executor.missing_voice(voice));
 
     // Name the damaged file, not its digest.
-    fs::remove_dir_all(desktop.join("blobs"))?;
     let error = Runtime::desktop(&api)
         .prepare(&model, &|| Ok(()))
         .unwrap_err();
@@ -336,23 +334,5 @@ fn an_unstaged_pin_fails_before_a_built_in_download() -> Result<()> {
         matches!(error.downcast_ref(), Some(InferenceError::MissingFiles)),
         "{error:#}"
     );
-    Ok(())
-}
-
-#[test]
-fn a_full_desktop_store_names_its_own_cache() -> Result<()> {
-    let Some(_) = host()? else { return Ok(()) };
-    let root = desktop_root()?;
-    let model = install(&root, 1.)?.model(None, None)?;
-    fs::create_dir(root.join("records"))?;
-    fs::File::create(root.join("records/filler"))?.set_len(16 << 20)?;
-    let cache = root.parent().unwrap();
-    let error = Runtime::desktop(cache)
-        .prepare(&model, &|| Ok(()))
-        .unwrap_err();
-    let space = error.downcast_ref::<NoSpace>().unwrap().to_string();
-    assert!(space.contains("boubou list --pins --desktop"), "{space}");
-    assert!(space.contains("boubou forget ID --desktop"), "{space}");
-    assert!(!space.contains(&*cache.to_string_lossy()), "{space}");
     Ok(())
 }

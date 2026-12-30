@@ -41,7 +41,13 @@ Use a CLI build with `run` and the [matching workers](engines/README.md#build-th
 
 ## Connect your app
 
-On a Mac with Apple silicon or a Windows PC, open BouBou. From the CLI on those systems or x86-64 Linux, run `boubou serve`. Connect to `http://127.0.0.1:2682/v1`. Your app picks the model on each request. Discovery starts no models. On Windows, [use the local key](server/README.md#start-a-local-server) for every request.
+Open BouBou on a Mac with Apple silicon or on Windows. You can also run `boubou serve` on either platform or x86-64 Linux. Apps in the same OS account share the [local API](server/README.md) and model files.
+
+Try the [example client](server/examples/README.md) from the repository root with Node 22.18 or later. It reads the local credentials and checks that the model is ready before sending your prompt.
+
+```sh
+node server/examples/client.mjs generate qwen3.5:2b "Explain gravity"
+```
 
 | Task | Local API | Result |
 | --- | --- | --- |
@@ -51,41 +57,7 @@ On a Mac with Apple silicon or a Windows PC, open BouBou. From the CLI on those 
 | Find speech in a recording | `POST /v1/audio/detections` | Speech intervals |
 | Ask a text question, use tools or talk by voice | [`WebSocket /v1/realtime`](server/realtime/README.md) | Text, proposed calls or audio |
 
-Use the [Node example](server/examples/README.md) to check the host and prepare a built-in or pinned model before sending content.
-
-<details>
-<summary>Try it on a Mac or Linux with curl</summary>
-
-List the models, then read one line with Pocket TTS. With Desktop, [prepare the selected model and voice](server/README.md#desktop-preparation) before sending text. The [native workers](engines/README.md) run offline once the requested files are installed.
-
-```sh
-curl -fsS http://127.0.0.1:2682/v1/models
-curl -fsS http://127.0.0.1:2682/v1/audio/speech \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"pocket-tts:english_2026-10","voice":"alba","input":"The last ferry leaves at sunset."}' \
-  -o ferry.wav
-```
-
-For [voice cloning](server/README.md#voice-cloning), send 3–30 seconds of
-WAV, FLAC, MP3, Ogg (Vorbis or Opus) or M4A (AAC-LC) audio with its words
-and the new text. The app handles consent and storage.
-
-```sh
-curl -fsS http://127.0.0.1:2682/v1/audio/speech \
-  -F model=qwen3-tts:0.6b-base -F input='The ferry is here.' \
-  -F file=@reference.m4a -F reference_text='We can see the boats from the shore.' \
-  -F language=en -o arrival.wav
-```
-
-</details>
-
-Choose the models independently for each [Realtime connection](server/realtime/README.md). A text chat needs only `llm`. Here is a voice connection with all three stages.
-
-```text
-ws://127.0.0.1:2682/v1/realtime?stt=whisper-base&llm=Qwen3.5-4B-Q4_K_M&tts=pocket-tts:english_2026-10
-```
-
-See [Game Link](game-link/README.md) for the local mailbox and the [API guide](https://runboubou.com/docs/api/) for examples.
+Choose models independently for each operation. See [curl examples](server/README.md#call-the-local-api-with-curl) for direct requests and [Game Link](game-link/README.md) for the local mod interface.
 
 ## Voice as an interface
 

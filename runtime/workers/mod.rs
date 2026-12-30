@@ -100,14 +100,16 @@ impl Executor {
                 Ok((m, launch))
             })
             .collect::<Result<Vec<_>>>()?;
-        if self.mode == Mode::Online {
-            self.files.check_space(choices)?;
-        }
+        let download = if self.mode == Mode::Online {
+            self.files.check_space(choices)?
+        } else {
+            0
+        };
         // An unstaged pin must fail before a built-in download starts.
         commands.sort_by_key(|(model, _)| model.pin().is_none());
         let needed = choices.peak();
         for (model, launch) in &mut commands {
-            self.attach_files(model, launch, needed, verified, check)
+            self.attach_files(model, launch, needed, verified, download, check)
                 .with_context(|| model.clone())?;
         }
         check()?;
@@ -194,7 +196,7 @@ impl Executor {
                     }
                 }
                 let mut launch = Launch::verify(model, false, check)?;
-                self.attach_files(model, &mut launch, needed, &Verified::default(), check)?;
+                self.attach_files(model, &mut launch, needed, &Verified::default(), 0, check)?;
                 if matches!(model, Model::Speech(_)) {
                     budget::check(
                         needed,

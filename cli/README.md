@@ -83,7 +83,22 @@ On another host, use `boubou pull @speech.json` to stage the default speaker. Re
 
 - `boubou pin ID -o copy.json` exports the saved record without contacting the Hub.
 - `boubou forget ID` releases the ID and its saved names. Shared files stay on disk. Keep the original JSON to restore it with `boubou pull @file.json` or `boubou pull --offline @file.json` if the assets are still cached.
-- Use `boubou list --pins --desktop` and `boubou forget ID --desktop` for Desktop's separate store. Omit `--cache-dir` and unset `BOUBOU_HOME` when choosing Desktop.
+
+## Model storage
+
+Desktop, `run` and `serve` share one data directory per OS account. Use `boubou list --pins` and `boubou forget ID` for the shared store. The separate `--desktop` switch is gone.
+
+| System | Default directory |
+| --- | --- |
+| macOS | `~/Library/Application Support/boubou/desktop` |
+| Windows | `%LOCALAPPDATA%\BouBou` |
+| Linux | `$XDG_DATA_HOME/boubou` or `~/.local/share/boubou` |
+
+On Linux the first write records the absolute data path in `~/.local/opt/boubou/location`. Later launches use that file even when a graphical login and a shell have different XDG settings.
+
+The first write imports saved model selections from earlier defaults. Files are verified as needed. The original store remains available for rollback. If a name already points to another revision, that choice stays in place. Use the exact ID to select the other revision.
+
+To work separately, set `BOUBOU_HOME` or pass `--cache-dir PATH`. The flag takes precedence. A different directory has its own models and service credentials.
 
 ## Run alongside apps
 

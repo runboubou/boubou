@@ -75,6 +75,17 @@ fn remove_with(
         sweep.remove(&data.join(name));
     }
     sweep.clear(data, |name| name == "api-key");
+    let service = data.join("serve");
+    if sweep.enters(&service) {
+        // The service writes one .new file per credential and never stages its locks.
+        let owned = |name: &str, files: &[&str]| {
+            name == "lock" || files.contains(&name.strip_suffix(".new").unwrap_or(name))
+        };
+        sweep.clear(&service.join("127.0.0.1"), |name| {
+            owned(name, &["key.der", "certificate.pem"])
+        });
+        sweep.clear(&service, |name| owned(name, &["key", "connection.json"]));
+    }
     sweep.clear(&data.join("logs"), |name| LOGS.contains(&name));
     sweep.shared(data);
 

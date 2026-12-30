@@ -25,19 +25,19 @@ class SpeechSmoke(unittest.TestCase):
             other = dict(alba, id="marius", name="Marius")
             with self.subTest(installed=installed), patch.object(shared, "file_models", return_value=models), \
                  patch.object(shared, "json_response", return_value={"voices": [alba, other]}):
-                smoke.check_catalog(1234, "key", installed=installed)
+                smoke.check_catalog(None, installed=installed)
                 with patch.dict(alba, installed=not installed), self.assertRaises(smoke.SmokeError):
-                    smoke.check_catalog(1234, "key", installed=installed)
+                    smoke.check_catalog(None, installed=installed)
                 with patch.dict(alba, extra=True), self.assertRaises(smoke.SmokeError):
-                    smoke.check_catalog(1234, "key", installed=installed)
+                    smoke.check_catalog(None, installed=installed)
                 with patch.dict(other, installed=0), self.assertRaises(smoke.SmokeError):
-                    smoke.check_catalog(1234, "key", installed=installed)
+                    smoke.check_catalog(None, installed=installed)
                 other["installed"] = not installed
                 if installed:
-                    smoke.check_catalog(1234, "key", installed=True)
+                    smoke.check_catalog(None, installed=True)
                 else:
                     with self.assertRaises(smoke.SmokeError):
-                        smoke.check_catalog(1234, "key", installed=False)
+                        smoke.check_catalog(None, installed=False)
 
     def test_speech_lifecycle_checks_native_files_and_warm_restart(self):
         events = []
@@ -45,9 +45,9 @@ class SpeechSmoke(unittest.TestCase):
         def service(executable, cache, offline, **kwargs):
             self.assertEqual(kwargs["api"], "speech")
             events.append(("start", offline))
-            yield 1234, "key"
+            yield None
             events.append(("stop", offline))
-        def exercise(port, key, *, stream, installed=True, timeout=shared.HTTP_TIMEOUT):
+        def exercise(client, *, stream, installed=True, timeout=shared.HTTP_TIMEOUT):
             events.append(("exercise", stream, installed, timeout))
         with patch.object(shared, "service", service), \
              patch.object(smoke, "exercise", exercise), \
@@ -62,7 +62,7 @@ class SpeechSmoke(unittest.TestCase):
     def test_speech_rejects_inventory_change_on_shutdown(self):
         @contextlib.contextmanager
         def service(*args, **kwargs):
-            yield 1234, "key"
+            yield None
         with patch.object(shared, "service", service), patch.object(smoke, "exercise"), \
              patch.object(smoke, "inventory", side_effect=[{1, 2, 3}, {}]), patch.object(shared, "verify_native"):
             with self.assertRaisesRegex(smoke.SmokeError, "cold shutdown"):
@@ -81,10 +81,12 @@ class SpeechSmoke(unittest.TestCase):
 
     def test_speech_ready_line_is_bound_to_local_service_and_cache(self):
         cache = Path("/tmp/owned-cache")
-        line = f"Ready. Serving local at http://127.0.0.1:1234/v1. Apps read the API key from {cache}/serve/key."
+        line = (f"Ready. Serving local at https://127.0.0.1:1234/v1. Apps read the API key from {cache}/serve/key "
+                f"and trust the certificate in {cache}/serve/127.0.0.1/certificate.pem.")
         self.assertEqual(shared.ready_port(line, cache), 1234)
         for invalid in [line.replace("127.0.0.1", "192.0.2.1"), line.replace("/serve/key", "/other/key"),
-                        line.replace("local", smoke.POCKET)]:
+                        line.replace("local", smoke.POCKET), line.replace("https:", "http:"),
+                        line.replace("certificate.pem", "other.pem"), line.replace(":1234", ":65536")]:
             with self.assertRaises(smoke.SmokeError):
                 shared.ready_port(invalid, cache)
 
@@ -108,29 +110,32 @@ class SpeechSmoke(unittest.TestCase):
             def read(self, size):
                 return self.data[:size]
 
-        with patch.object(smoke.http.client, "HTTPConnection") as connection:
-            client = connection.return_value
+        with patch.object(shared.ssl, "SSLContext"), patch.object(Path, "read_text"), \
+                patch.object(smoke.http.client, "HTTPSConnection") as connection:
+            client = shared.Client(Path("/cache"), 1234, "private")
+            conn = connection.return_value
             for stream, data, kind in [(False, wav_bytes.getvalue(), "audio/wav"),
                                        (True, struct.pack("<h", 1000), "audio/pcm")]:
-                client.getresponse.return_value = Response(data, kind)
-                smoke.speech(1234, "private", stream=stream, backend="xn")
-                connection.assert_called_with("127.0.0.1", 1234, timeout=shared.HTTP_TIMEOUT)
-                request = json.loads(client.request.call_args.kwargs["body"])
+                conn.getresponse.return_value = Response(data, kind)
+                smoke.speech(client, stream=stream, backend="xn")
+                connection.assert_called_with("127.0.0.1", 1234, timeout=shared.HTTP_TIMEOUT, context=client.tls)
+                self.assertEqual(conn.request.call_args.kwargs["headers"]["Authorization"], "Bearer private")
+                request = json.loads(conn.request.call_args.kwargs["body"])
                 self.assertEqual(request["model"], smoke.POCKET)
                 self.assertEqual(request.get("backend"), "xn" if stream else None)
                 self.assertEqual(request.get("language"), "en" if stream else None)
                 self.assertEqual(request.get("voice"), "alba" if stream else None)
             for field, value in [("Boubou-Voice", "default"), ("Boubou-Backend", "torch"),
                                  ("Content-Type", "text/plain"), ("Content-Length", "100")]:
-                client.getresponse.return_value = Response(wav_bytes.getvalue(), "audio/wav")
-                client.getresponse.return_value.headers[field] = value
+                conn.getresponse.return_value = Response(wav_bytes.getvalue(), "audio/wav")
+                conn.getresponse.return_value.headers[field] = value
                 with self.subTest(field=field), self.assertRaises(smoke.SmokeError):
-                    smoke.speech(1234, "private", stream=False, backend="xn")
+                    smoke.speech(client, stream=False, backend="xn")
             for data, chunked in [(b"\0\0", True), (struct.pack("<h", 1000), False)]:
-                client.getresponse.return_value = Response(data, "audio/pcm")
-                client.getresponse.return_value.chunked = chunked
+                conn.getresponse.return_value = Response(data, "audio/pcm")
+                conn.getresponse.return_value.chunked = chunked
                 with self.assertRaises(smoke.SmokeError):
-                    smoke.speech(1234, "private", stream=True, backend="xn")
+                    smoke.speech(client, stream=True, backend="xn")
 
 
 if __name__ == "__main__":

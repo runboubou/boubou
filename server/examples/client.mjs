@@ -1,13 +1,16 @@
-// Send one prompt or recording to a trusted BouBou host. Needs Node 22.18 or later. Reads BOUBOU_KEY.
-// node client.mjs http://127.0.0.1:2682 generate qwen3.5:2b "Explain gravity"
-// node client.mjs http://127.0.0.1:2682 transcribe "@stt.json" sample.wav
-import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import http from "node:http";
+// Send one prompt or recording to BouBou. Needs Node 22.18 or later.
+// node client.mjs generate qwen3.5:2b "Explain gravity"
+// node client.mjs transcribe "@stt.json" sample.wav
+import { isUtf8 } from "node:buffer";
+import { createHash, X509Certificate } from "node:crypto";
+import { lstat, readFile } from "node:fs/promises";
 import https from "node:https";
+import { homedir } from "node:os";
+import { isAbsolute, join, win32 } from "node:path";
 import { text } from "node:stream/consumers";
-import { types } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 
+const LOCAL = { version: 1, url: "https://127.0.0.1:2682", certificate: "127.0.0.1/certificate.pem", key: "key" };
 const APPROVAL = "application/x-ndjson;approval=1";
 const PREPARE = "/v1/models/prepare";
 const CHECK = "/v1/models/check";
@@ -25,6 +28,48 @@ const OPERATIONS = {
 
 const failure = (message, code, status) => Object.assign(new Error(message), { code, status });
 
+async function dataRoot() {
+  const { BOUBOU_HOME, LOCALAPPDATA, XDG_DATA_HOME } = process.env;
+  if (BOUBOU_HOME) return BOUBOU_HOME;
+  if (process.platform === "win32") {
+    if (!LOCALAPPDATA || !win32.isAbsolute(LOCALAPPDATA) || win32.parse(LOCALAPPDATA).root.length < 2) {
+      throw new Error("Cannot locate LocalAppData.");
+    }
+    return join(LOCALAPPDATA, "BouBou");
+  }
+  if (process.platform === "darwin") return join(homedir(), "Library/Application Support/boubou/desktop");
+  try {
+    const path = join(homedir(), ".local/opt/boubou/location");
+    const file = await lstat(path);
+    if (!file.isFile() || file.size > 4096) throw new Error("Invalid BouBou data location.");
+    const location = await readFile(path);
+    const root = location.toString().replace(/\n$/, "");
+    if (!isUtf8(location) || !isAbsolute(root) || Buffer.byteLength(root) >= 4096 || /[\r\n\0]/.test(root)) {
+      throw new Error("Invalid BouBou data location.");
+    }
+    return root;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return join(isAbsolute(XDG_DATA_HOME ?? "") ? XDG_DATA_HOME : join(homedir(), ".local/share"), "boubou");
+  }
+}
+
+async function localCredentials(url) {
+  const dir = join(await dataRoot(), "serve");
+  if (url.origin === LOCAL.url) {
+    const contents = await readFile(join(dir, "connection.json"), "utf8");
+    const invalid = "Invalid BouBou connection record.";
+    const record = parse(contents, invalid);
+    if (typeof record?.default_serve !== "boolean" || !isDeepStrictEqual(record, { ...LOCAL, default_serve: record.default_serve })) {
+      throw new Error(invalid);
+    }
+  }
+  const ca = new X509Certificate(await readFile(join(dir, LOCAL.certificate))).toString();
+  const key = (await readFile(join(dir, LOCAL.key), "utf8")).replace(/\r?\n$/, "");
+  if (!/^(?:[\da-f]{32}){1,2}$/i.test(key)) throw new Error("Invalid BouBou API key.");
+  return { ca, key };
+}
+
 // API v3 limits apply to the encoded request, before asking for a model download.
 function jsonBody(fields) {
   const body = JSON.stringify(fields);
@@ -37,11 +82,11 @@ function checkRecording(bytes, limit = 25 * 1024 * 1024) {
   if (bytes > limit) throw failure(`Recording exceeds ${limit} bytes.`, "file_too_large");
 }
 
-function parse(reply) {
+function parse(reply, message = "The host returned an unreadable reply.") {
   try {
     return JSON.parse(reply);
   } catch {
-    throw failure("The host returned an unreadable reply.", "invalid_response");
+    throw failure(message, "invalid_response");
   }
 }
 
@@ -56,26 +101,28 @@ function select(record) {
 }
 
 // Desktop may wait for its user. onState receives each new state, such as awaiting_approval.
-export function createClient(address, { key, signal, onState } = {}) {
+export function createClient(address = LOCAL.url, { key, signal, onState } = {}) {
   const url = new URL(address);
-  const loopback = /^(localhost|\[::1\]|127(\.\d+){3})$/.test(url.hostname);
-  if (url.href.replace(/\/(v1\/?)?$/, "") !== url.origin ||
-      !(url.protocol === "https:" || (url.protocol === "http:" && loopback))) {
-    throw new TypeError("Use an HTTPS or loopback HTTP address, optionally ending in /v1.");
+  const local = /^(localhost|\[::1\]|127(\.\d+){3})$/.test(url.hostname);
+  if (url.protocol !== "https:" || url.href.replace(/\/(v1\/?)?$/, "") !== url.origin ||
+      (local && !/^https:\/\/127\.0\.0\.1:[1-9]\d{0,4}(?:\/v1)?\/?$/.test(address))) {
+    throw new TypeError("Use an HTTPS address, optionally ending in /v1.");
   }
-  const ready = new Map();
+  if (!local && (typeof key !== "string" || !/^[!-~]+$/.test(key))) {
+    throw new TypeError("Supply the remote host's API key.");
+  }
+  let current;
 
-  // Unlike fetch, node:http never repeats a POST after 421 and never follows a redirect.
-  async function send(path, signal, body, type = "application/json") {
+  // Unlike fetch, node:https never repeats a POST after 421 and never follows a redirect.
+  async function send({ ca, key }, path, signal, body, type = "application/json") {
     const headers = {
-      ...(key && { Authorization: `Bearer ${key}` }),
+      Authorization: `Bearer ${key}`,
       ...(body && { "Content-Type": type }),
       ...(path === PREPARE && { Accept: APPROVAL }),
     };
-    const options = { method: body ? "POST" : "GET", headers, signal, agent: false };
-    const { request } = url.protocol === "https:" ? https : http;
+    const options = { method: body ? "POST" : "GET", headers, signal, agent: false, ca, rejectUnauthorized: true };
     const response = await new Promise((resolve, reject) => {
-      request(new URL(path, url), options, resolve).on("error", reject).end(body);
+      https.request(new URL(path, url), options, resolve).on("error", reject).end(body);
     });
     if (response.statusCode === 200) return response;
     const reply = await text(response);
@@ -86,8 +133,8 @@ export function createClient(address, { key, signal, onState } = {}) {
     throw failure(error?.message ?? `HTTP ${response.statusCode}`, error?.code, response.statusCode);
   }
 
-  async function prepare(operation, { id, pin }, backend, signal, fileBytes) {
-    const host = parse(await text(await send("/v1/capabilities", signal))) ?? {};
+  async function prepare(auth, operation, { id, pin }, backend, signal, fileBytes) {
+    const host = parse(await text(await send(auth, "/v1/capabilities", signal))) ?? {};
     const { path } = OPERATIONS[operation];
     const offer = host[operation];
     const desktop = host.prepare === PREPARE && host.check == null;
@@ -100,7 +147,7 @@ export function createClient(address, { key, signal, onState } = {}) {
     }
     if (fileBytes) checkRecording(fileBytes, offer.max_file_bytes);
     const selection = jsonBody({ operation, model: desktop ? (pin ?? id) : id, backend });
-    const response = await send(desktop ? PREPARE : CHECK, signal, selection);
+    const response = await send(auth, desktop ? PREPARE : CHECK, signal, selection);
     if (standalone) {
       const result = parse(await text(response));
       if (result?.status === "ready" && !result.error) return offer;
@@ -162,14 +209,18 @@ export function createClient(address, { key, signal, onState } = {}) {
 
   async function infer(operation, model, { backend, signal }, body, type, fileBytes) {
     signal.throwIfAborted();
+    // Keep the same credentials from discovery through upload. A rotation invalidates warm readiness.
+    const auth = local ? await localCredentials(url) : { key };
+    if (current?.ca !== auth.ca || current?.key !== auth.key) current = { ...auth, ready: new Map() };
+    const { ready } = current;
     const selection = JSON.stringify([operation, model.id, backend]);
     const cached = ready.get(selection);
     if (cached && fileBytes) checkRecording(fileBytes, cached.max_file_bytes);
     try {
-      const offer = cached ?? await prepare(operation, model, backend, signal, fileBytes);
+      const offer = cached ?? await prepare(auth, operation, model, backend, signal, fileBytes);
       signal.throwIfAborted();
       ready.set(selection, offer);
-      const reply = parse(await text(await send(OPERATIONS[operation].path, signal, body, type)));
+      const reply = parse(await text(await send(auth, OPERATIONS[operation].path, signal, body, type)));
       if (OPERATIONS[operation].complete(reply, model.id)) return reply;
       throw failure("The host returned an incomplete result.", "invalid_response");
     } catch (error) {
@@ -208,9 +259,10 @@ export function createClient(address, { key, signal, onState } = {}) {
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
-  const [address, method, model, input] = args;
-  if (args.length !== 4 || !["transcribe", "generate"].includes(method) || !input) {
-    console.error("Usage: node client.mjs ADDRESS transcribe|generate MODEL|@RECORD.json RECORDING|PROMPT");
+  const address = args.length === 4 ? args.shift() : undefined;
+  const [method, model, input] = args;
+  if (args.length !== 3 || !["transcribe", "generate"].includes(method) || !input) {
+    console.error("Usage: node client.mjs [HTTPS_ADDRESS] transcribe|generate MODEL|@RECORD.json RECORDING|PROMPT");
     process.exit(2);
   }
   const onState = (state) => console.error(state === "awaiting_approval" ? "Approve the download in BouBou." : state);

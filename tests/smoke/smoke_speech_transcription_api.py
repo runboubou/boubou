@@ -29,11 +29,11 @@ def main():
     cache = shared.cold_cache(args.cache)
     stt = shared.WHISPER
     print("cold combined launch", flush=True)
-    with shared.service(args.boubou, cache, False, api="speech,transcription") as (port, key):
-        speech.exercise(port, key, stream=False, stt=stt, installed=False, timeout=shared.START_TIMEOUT)
+    with shared.service(args.boubou, cache, False, api="speech,transcription") as client:
+        speech.exercise(client, stream=False, stt=stt, installed=False, timeout=shared.START_TIMEOUT)
         pocket = shared.inventory(cache)
         require(len(pocket) == 3, "speech fetched additional models")
-        transcribe(port, key, wav, stt, timeout=shared.START_TIMEOUT)
+        transcribe(client, wav, stt, timeout=shared.START_TIMEOUT)
         shared.verify_native(args.boubou, cache, speech.POCKET, stt)
         initial = shared.inventory(cache)
         require(len(initial) == len(pocket) + 1, "transcription fetched additional models")
@@ -45,11 +45,11 @@ def main():
     check_inventory()
     print("cold public listener released", flush=True)
     print("warm offline combined launch", flush=True)
-    with shared.service(args.boubou, cache, True, api="transcription,speech") as (port, key):
+    with shared.service(args.boubou, cache, True, api="transcription,speech") as client:
         check_inventory()
-        speech.exercise(port, key, stream=True, stt=stt)
+        speech.exercise(client, stream=True, stt=stt)
         check_inventory()
-        transcribe(port, key, wav, stt, backend="whisper.cpp")
+        transcribe(client, wav, stt, backend="whisper.cpp")
         check_inventory()
         print("warm public streaming PCM, transcription and route checks passed", flush=True)
     check_inventory()

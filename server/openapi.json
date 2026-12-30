@@ -4,21 +4,17 @@
     "title": "boubou serve",
     "version": "3",
     "summary": "Local voice and text generation API of `boubou serve`.",
-    "description": "Each request selects its own models. Use GET /models to find this host's supported built-in bindings, then specify a built-in name, short alias or prepared bd1. ID and optionally its exact backend. Full bb1. pins are accepted only by POST /models/prepare. A busy or unavailable model never selects a replacement. The default listener is 127.0.0.1:2682. Windows requires a key, a Host of 127.0.0.1 at the bound port and, when present, the matching HTTP Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection, generation and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights. Desktop content requests never download files. Standalone hosts on macOS and Linux can download missing built-in files on demand unless started with --offline. Windows uses only local files. Models selected by bd1. ID always need local files. Each POST checks the route, access, headers and declared body size before 100 Continue, which only admits the upload. Body fields and the model selection are checked after the upload. Work URLs accept an optional app_name label for Desktop activity. Use a public label because clients can log URLs. The label does not authorize requests."
+    "description": "Each request selects its own models. Use GET /models to find this host's supported built-in bindings, then specify a built-in name, short alias or prepared bd1. ID and optionally its exact backend. Full bb1. pins are accepted only by POST /models/prepare. A busy or unavailable model never selects a replacement. Use pinned HTTPS or WSS with the API key from the account’s serve/connection.json record. The default listener is 127.0.0.1:2682. Windows requires a Host of 127.0.0.1 at the bound port and, when present, the matching HTTPS Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection, generation and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights. Desktop content requests never download files. Standalone hosts on macOS and Linux can download missing built-in files on demand unless started with --offline. Windows uses only local files. Models selected by bd1. ID always need local files. Each POST checks the route, access, headers and declared body size before 100 Continue, which only admits the upload. Body fields and the model selection are checked after the upload. Work URLs accept an optional app_name label for Desktop activity. Use a public label because clients can log URLs. The label does not authorize requests."
   },
   "servers": [
     {
-      "url": "http://127.0.0.1:2682/v1",
+      "url": "https://127.0.0.1:2682/v1",
       "description": "Default API base. Use the listener address printed by boubou serve."
     }
   ],
   "security": [
-    {},
     {
       "bearer": []
-    },
-    {
-      "queryKey": []
     }
   ],
   "paths": {
@@ -422,7 +418,7 @@
     "/api/generate": {
       "servers": [
         {
-          "url": "http://127.0.0.1:2682",
+          "url": "https://127.0.0.1:2682",
           "description": "Default listener root. /api/generate is served outside /v1."
         }
       ],
@@ -996,7 +992,7 @@
       "get": {
         "operationId": "connectRealtime",
         "summary": "Open a Realtime session over WebSocket",
-        "description": "Use a WebSocket upgrade on loopback or WSS over the LAN. Name any nonempty combination of stt, llm and tts. Only the named stages are prepared. With stt, choose vad for speech spans and turn for completion checks. Earshot is the default vad. Omit turn to end on silence alone. Manual input bypasses both detectors. Use input_audio.transcribe for a single clip without changing the conversation or the streaming buffer. Use response.create to generate a reply or deliver a supplied line. Send each selection field once. The server authenticates and validates the selection before upgrading. Check session.created for the selected models and backends. Reconnect to change them. Read completed function_call proposals only in response.output of response.done. If speech fails, status_details.error.param can be tts and the verified batch can still arrive. The app decides whether to act.",
+        "description": "Use WSS on both loopback and the LAN. Name any nonempty combination of stt, llm and tts. Only the named stages are prepared. With stt, choose vad for speech spans and turn for completion checks. Earshot is the default vad. Omit turn to end on silence alone. Manual input bypasses both detectors. Use input_audio.transcribe for a single clip without changing the conversation or the streaming buffer. Use response.create to generate a reply or deliver a supplied line. Send each selection field once. The server authenticates and validates the selection before upgrading. Check session.created for the selected models and backends. Reconnect to change them. Read completed function_call proposals only in response.output of response.done. If speech fails, status_details.error.param can be tts and the verified batch can still arrive. The app decides whether to act.",
         "externalDocs": {
           "url": "https://github.com/runboubou/boubou/blob/main/server/realtime/README.md"
         },
@@ -1004,15 +1000,11 @@
           "Realtime"
         ],
         "security": [
-          {},
           {
             "bearer": []
           },
           {
             "realtimeOffer": []
-          },
-          {
-            "queryKey": []
           }
         ],
         "parameters": [
@@ -1296,20 +1288,14 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Use the key in the file named when boubou serve starts. Send it in exactly one Authorization header. A second credential is invalid. Browsers and Node's built-in fetch send Sec-Fetch-* headers and always need the key, even on loopback."
+        "description": "Use the key in the file named when boubou serve starts. Send it in exactly one Authorization header. A second credential is invalid. All clients need it, including local apps."
       },
       "realtimeOffer": {
         "type": "apiKey",
         "in": "header",
         "name": "Sec-WebSocket-Protocol",
         "description": "A browser can offer realtime and openai-insecure-api-key.<key> as WebSocket subprotocols. Only realtime is echoed."
-      },
-      "queryKey": {
-        "type": "apiKey",
-        "in": "query",
-        "name": "key",
-        "description": "Use a Bearer header whenever possible. A URL key requires TLS and may appear in client logs.",
-        "x-deprecated": true
+
       }
     },
     "parameters": {
@@ -3488,6 +3474,5 @@
     {
       "name": "Realtime"
     }
-  ],
-  "x-boubou-keyless": "On macOS and Linux a local native app may omit the key or send exactly Authorization: Bearer unused unless --require-key was set. The peer and socket must both be loopback, with one Host of localhost or a loopback IP at the listener port. Origin, Sec-Fetch-* or forwarding headers require a key."
+  ]
 }

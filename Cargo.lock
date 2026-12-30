@@ -414,8 +414,8 @@ dependencies = [
  "boubou-server",
  "clap",
  "ctrlc",
- "dirs",
  "hound",
+ "rustls",
  "serde_json",
  "tempfile",
 ]
@@ -567,7 +567,6 @@ dependencies = [
  "boubou-runtime",
  "dirs",
  "form_urlencoded",
- "fs2",
  "httparse",
  "jsonschema",
  "libc",

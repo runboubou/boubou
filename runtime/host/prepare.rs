@@ -85,10 +85,10 @@ impl Runtime {
         })
     }
 
-    /// A metadata hint for local startup, including copies in the other default cache.
+    /// A metadata hint for local startup, including previous account defaults.
     /// No files are fetched or copied. Opening still checks the worker and every digest.
     pub fn can_reuse(&self, model: &Model) -> bool {
-        self.executor.files.can_reuse(model, true)
+        self.executor.files.can_reuse(model)
     }
 
     /// A local session can skip file preparation only after any required
@@ -125,7 +125,7 @@ impl Runtime {
         let (access, wait) = match self.executor.mode {
             Mode::Desktop => (Access::Reuse, Duration::ZERO),
             Mode::Offline => (Access::Inspect, Duration::from_secs(300)),
-            Mode::Online => (Access::Download, Duration::from_secs(300)),
+            Mode::Online => (Access::Download(0), Duration::from_secs(300)),
         };
         self.executor.files.stage(
             model,

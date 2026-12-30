@@ -405,7 +405,7 @@ impl Executor {
         if self.mode == Mode::Online && model.pin().is_none() {
             return false;
         }
-        executable(&model).is_err() || !self.files.can_reuse(&model, self.mode != Mode::Online)
+        executable(&model).is_err() || !self.files.can_reuse(&model)
     }
 
     pub(crate) fn check_executable(
@@ -464,7 +464,7 @@ impl Executor {
         // reporting verification or hashing any executable or weights.
         if self.mode == Mode::Desktop {
             for model in models {
-                if self.files.check_probe(model).is_err() && self.files.can_reuse(model, true) {
+                if self.files.check_probe(model).is_err() && self.files.can_reuse(model) {
                     self.pool.reap_finished();
                     budget::check(
                         Peak::new(model, llama::PROBE_MEMORY),
@@ -543,6 +543,7 @@ impl Executor {
         launch: &mut Launch,
         needed: Peak,
         ready: &Verified,
+        download: u64,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         // A content request must not wait for another consumer's download.
@@ -550,7 +551,7 @@ impl Executor {
             Mode::Desktop => (Access::Reuse, Duration::ZERO),
             Mode::Offline => (Access::Reuse, Duration::from_secs(300)),
             Mode::Online if model.pin().is_some() => (Access::Inspect, Duration::ZERO),
-            Mode::Online => (Access::Download, Duration::from_secs(300)),
+            Mode::Online => (Access::Download(download), Duration::from_secs(300)),
         };
         let files = match self.files.open_with(model, access, wait, ready, check) {
             Err(e)

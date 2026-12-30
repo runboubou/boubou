@@ -40,11 +40,8 @@ fn capabilities(link: &str) -> Value {
     body(&request(link, &text))
 }
 
-fn stream(link: &str, body: Value, headers: &str) -> BufReader<TcpStream> {
-    let mut client = TcpStream::connect(address(link)).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+fn stream(link: &str, body: Value, headers: &str) -> BufReader<Client> {
+    let mut client = local_tls(link);
     client
         .write_all(message(link, &body.to_string(), headers).as_bytes())
         .unwrap();
@@ -56,7 +53,7 @@ fn stream(link: &str, body: Value, headers: &str) -> BufReader<TcpStream> {
 }
 
 /// A plain stream reports both a resource wait and pending approval as waiting.
-fn waiting(link: &str) -> BufReader<TcpStream> {
+fn waiting(link: &str) -> BufReader<Client> {
     let mut reply = stream(
         link,
         json!({"operation": "transcription", "model": RECOGNIZER}),
@@ -415,10 +412,7 @@ fn waiting_preparations_leave_connections_free_and_end_with_their_clients() {
     let link = &door.links.here;
     // Keep an invalid upload open after reading the refusal. Draining the socket
     // must not occupy a preparation slot.
-    let mut refused = TcpStream::connect(address(link)).unwrap();
-    refused
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut refused = local_tls(link);
     let invalid = "Content-Type: application/json\r\nContent-Length: 65537\r\n";
     refused.write_all(head(link, invalid).as_bytes()).unwrap();
     let mut reply = String::new();

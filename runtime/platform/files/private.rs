@@ -1,11 +1,12 @@
-//! Create and verify files accessible only to the current Windows user.
+//! Create and verify files and folders accessible only to the current Windows user.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::{
     ffi::c_void,
     fs::File,
-    os::windows::{ffi::OsStrExt, io::FromRawHandle},
+    io,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::FromRawHandle},
     path::Path,
     ptr::null_mut,
 };
@@ -22,9 +23,9 @@ use windows_sys::Win32::{
         TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-        FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FileDispositionInfo,
-        SetFileInformationByHandle,
+        CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FileDispositionInfo, SetFileInformationByHandle,
     },
     System::{
         SystemServices::ACCESS_ALLOWED_ACE_TYPE,
@@ -128,8 +129,10 @@ pub fn verify(file: &File) -> Result<()> {
     with_user(|user| private(file, user))
 }
 
-/// Create a new file and check the effective permissions before writing any data.
-pub fn create(path: &Path) -> Result<File> {
+fn with_attributes<T>(
+    path: &Path,
+    create: impl FnOnce(&TOKEN_USER, &[u16], &SECURITY_ATTRIBUTES) -> Result<T>,
+) -> Result<T> {
     with_user(|user| {
         let mut sid = null_mut();
         // SAFETY: the SID belongs to the live token buffer and sid is writable.
@@ -175,20 +178,52 @@ pub fn create(path: &Path) -> Result<File> {
         let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
         ensure!(!name.contains(&0), "Invalid file name");
         name.push(0);
+        create(user, &name, &attributes)
+    })
+}
+
+/// Create or verify a direct child of a validated local folder. Children need their own ACLs.
+pub fn directory(path: &Path) -> Result<()> {
+    with_attributes(path, |user, name, attributes| {
+        // SAFETY: name is NUL-terminated and the security descriptor remains live.
+        if unsafe { CreateDirectoryW(name.as_ptr(), attributes) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+            super::check_listing(&std::path::absolute(path)?)?;
+        }
+        let folder = File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let info = folder.metadata()?;
+        ensure!(
+            info.is_dir() && super::ordinary(&info),
+            "Expected an ordinary folder."
+        );
+        private(&folder, user)
+    })
+    .context("Use a private folder owned by this Windows account. Links are unsupported.")
+}
+
+/// Create a new file and check the effective permissions before writing any data.
+pub fn create(path: &Path) -> Result<File> {
+    with_attributes(path, |user, name, attributes| {
         // SAFETY: name and security attributes remain live; CREATE_NEW never replaces a file.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE | DELETE,
                 0,
-                &attributes,
+                attributes,
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error().into());
         }
         // SAFETY: CreateFileW returned a new owned file handle.
         let file = unsafe { File::from_raw_handle(handle) };
@@ -209,4 +244,30 @@ pub fn create(path: &Path) -> Result<File> {
         }
         Ok(file)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn only_an_ordinary_private_folder_can_be_reused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("private");
+        directory(&folder)?;
+        directory(&folder)?;
+        let file = folder.join("file");
+        drop(create(&file)?);
+        assert!(directory(&file).is_err());
+        assert!(directory(root.path()).is_err());
+
+        let junction = Command::new("cmd.exe")
+            .current_dir(root.path())
+            .args(["/D", "/C", "mklink", "/J", "link", "private"])
+            .output()?;
+        assert!(junction.status.success());
+        assert!(directory(&root.path().join("link")).is_err());
+        Ok(())
+    }
 }

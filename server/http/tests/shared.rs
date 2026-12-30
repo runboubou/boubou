@@ -14,7 +14,6 @@ fn the_gateway_answers_the_shared_requests() {
         };
         let options = Options {
             apis: Some(files),
-            require_key: true,
             ..Options::loopback(0)
         };
         let door = Door::open(&options, &cache, local_service(&cache)).unwrap();

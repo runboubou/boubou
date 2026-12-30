@@ -149,7 +149,7 @@ impl Request<'_, '_> {
     }
 
     /// Accepts the checked handshake and keeps any frames that arrived with it.
-    pub(crate) fn upgrade<S: Stream>(
+    pub(crate) fn upgrade<S: Read + Write>(
         &self,
         mut client: S,
         config: WebSocketConfig,
@@ -189,11 +189,7 @@ impl Request<'_, '_> {
     }
 
     /// Finishes the event that has begun, says why the conversation ends and waits for the client.
-    pub(crate) fn leave<S: Read + Write>(
-        &self,
-        page: &mut WebSocket<S>,
-        code: CloseCode,
-    ) -> Result<()> {
+    pub(crate) fn leave<S: Stream>(&self, page: &mut WebSocket<S>, code: CloseCode) -> Result<()> {
         leave(page, self.socket, code)
     }
 }
@@ -225,11 +221,7 @@ pub(crate) fn sent(result: tungstenite::Result<()>) -> tungstenite::Result<bool>
     }
 }
 
-fn leave<S: Read + Write>(
-    page: &mut WebSocket<S>,
-    socket: &TcpStream,
-    code: CloseCode,
-) -> Result<()> {
+fn leave<S: Stream>(page: &mut WebSocket<S>, socket: &TcpStream, code: CloseCode) -> Result<()> {
     let until = Instant::now() + LEAVING;
     let mut flushed = sent(page.close(Some(CloseFrame {
         code,
@@ -242,6 +234,18 @@ fn leave<S: Read + Write>(
         thread::sleep(ADMITTING);
         flushed = sent(page.flush())?;
     }
+    let mut end = page.get_mut().finish();
+    while end
+        .as_ref()
+        .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+    {
+        if Instant::now() >= until {
+            return Ok(());
+        }
+        thread::sleep(ADMITTING);
+        end = page.get_mut().flush();
+    }
+    end?;
     // Closing with unread input can reset the socket before the caller reads the last frame.
     socket.shutdown(Shutdown::Write)?;
     socket.set_nonblocking(false)?;
@@ -253,7 +257,7 @@ fn leave<S: Read + Write>(
 
 /// Session tests have a socket without an HTTP request.
 #[cfg(test)]
-pub(crate) fn leave_socket<S: Read + Write>(
+pub(crate) fn leave_socket<S: Stream>(
     page: &mut WebSocket<S>,
     socket: &TcpStream,
     code: CloseCode,

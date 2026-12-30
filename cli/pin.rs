@@ -26,9 +26,13 @@ pub struct Pin {
 }
 
 impl Pin {
+    pub fn stored(&self) -> bool {
+        pin::valid_id(pin::alias(&self.source))
+    }
+
     pub fn execute(self, cache: &Path) -> Result<()> {
         let source = pin::alias(&self.source);
-        let stored = pin::valid_id(source);
+        let stored = self.stored();
         ensure!(
             stored || is_hub_source(source) || source == "phonon:31m-en",
             Usage::new(
@@ -434,7 +438,8 @@ pub fn option(name: &str, value: &str) -> String {
 }
 
 fn cache_option(cache: &Path) -> String {
-    if std::env::var_os("BOUBOU_HOME").is_none() && crate::default_cache().as_deref() == Some(cache)
+    if std::env::var_os("BOUBOU_HOME").is_none()
+        && boubou_runtime::models::cache::account_root().is_ok_and(|root| root == cache)
     {
         String::new()
     } else {

@@ -68,7 +68,7 @@ impl Refusal {
             Self::TlsRequired => (
                 "403 Forbidden",
                 "tls_required",
-                "Use HTTPS or WSS to connect over the network.",
+                "Use HTTPS or WSS to connect to BouBou.",
             ),
             Self::LocalOnly => (
                 "403 Forbidden",
@@ -396,7 +396,8 @@ impl Request<'_, '_> {
             Ok(())
         };
         let Err(error) = send(&mut output, &check) else {
-            return Ok(());
+            // Allow the final TLS notification to flush after a successful transfer.
+            return Ok(self.socket.set_nonblocking(false)?);
         };
         if output.started {
             return Ok(());

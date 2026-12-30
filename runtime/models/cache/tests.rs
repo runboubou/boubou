@@ -319,6 +319,82 @@ fn preparation_rechecks_a_larger_download_and_stays_cancellable() -> Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn migration_extends_only_matching_prefixes_and_verifies_complete_files() -> Result<()> {
+    let Some(home) = crate::test_support::isolated_host()? else {
+        return Ok(());
+    };
+    let cache = account_root()?;
+    let old = dirs::cache_dir().unwrap().join("boubou/qwen");
+    assert!(cache.starts_with(&home) && old.starts_with(&home));
+    let sha256 = crate::digest::sha256(&b"abcdef"[..])?;
+    let asset = Asset {
+        path: "hf.co/owner/model/weights",
+        sha256: &sha256,
+        size: 6,
+    };
+    let relative = format!("blobs/{sha256}.part");
+    let source = old.join(&relative);
+    let partial = root(&cache).join(&relative);
+    fs::create_dir_all(source.parent().unwrap())?;
+    fs::write(&source, b"abcd")?;
+    fs::create_dir_all(old.join("records"))?;
+    fs::write(old.join("records/notes"), b"keep")?;
+    migrate(&cache, &|| Ok(()))?;
+    assert!(!root(&cache).exists());
+
+    let inventory = Inventory::new(&cache);
+    let target = crate::models::catalog::Selection::resolve([("stt", "whisper-tiny")])?;
+    let model = target.models().next().unwrap();
+    let weights = model.assets()[0];
+    let path = old.join(weights.path);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::File::create(path)?.set_len(weights.size)?;
+    assert_eq!(inventory.progress(&target)?, (weights.size, weights.size));
+    // A matching size is just a preflight hint. The bytes still need verification.
+    assert!(
+        inventory
+            .import(weights, &pin(weights)?, None, 0, &|| Ok(()))?
+            .is_none()
+    );
+    assert_eq!(inventory.progress(&target)?.0, 0);
+
+    let missing =
+        || inventory.missing_assets([asset].into_iter(), &mut Verified::default(), &|| Ok(()));
+    fs::create_dir_all(partial.parent().unwrap())?;
+    fs::write(&partial, b"ab")?;
+    assert_eq!(missing()?.unwrap().bytes(), 2);
+    assert_eq!(fs::read(&partial)?, b"abcd");
+    for other in [&b"xy"[..], b"wrong", b"badbad", b"toolong"] {
+        fs::write(&source, other)?;
+        assert_eq!(missing()?.unwrap().bytes(), 2);
+        assert_eq!(fs::read(&partial)?, b"abcd");
+    }
+    fs::write(&source, b"abcd")?;
+    fs::write(&partial, b"abcdXX")?;
+    assert_eq!(missing()?.unwrap().bytes(), 6);
+    fs::write(&source, b"abcdef")?;
+    let installed = inventory.root.join(location(asset));
+    // The remaining downloads need all the available space. Use this file in place.
+    let files = inventory.files(
+        &[asset],
+        &Verified::default(),
+        Duration::ZERO,
+        &|| Ok(()),
+        Access::Download(u64::MAX),
+    )?;
+    assert_eq!(std::io::read_to_string(&files[0].1)?, "abcdef");
+    assert!(!installed.exists());
+    drop(files);
+    assert_eq!(missing()?, None);
+    assert_eq!(fs::read(&installed)?, b"abcdef");
+    assert!(!partial.exists());
+    fs::write(&installed, b"broken")?;
+    assert_eq!(fs::read(&source)?, b"abcdef");
+    Ok(())
+}
+
 #[test]
 fn the_speech_lock_deadline_only_applies_while_waiting() -> Result<()> {
     if crate::test_support::passed_alone() {

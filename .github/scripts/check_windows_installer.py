@@ -313,6 +313,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
             install()
             uninstalling = False
             owner, _ = smoke.launch(exe, env)
+            smoke.wait((home / "serve/connection.json").is_file, "the owner's API connection")
             for key, silent in (("UninstallString", ""), ("QuietUninstallString", " --silent")):
                 command, _ = smoke.value(UNINSTALL, key)
                 require(ntpath.normcase(command) == ntpath.normcase(f'"{exe}" --uninstall{silent}'),

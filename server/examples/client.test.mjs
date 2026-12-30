@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import http from "node:http";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
@@ -27,9 +27,27 @@ const desktop = {
 const standalone = { ...desktop, prepare: undefined, check: CHECK };
 const answer = { model: record.id, response: "Mass attracts.", done: true, done_reason: "stop" };
 const refusal = (code) => ({ error: { code, message: code } });
+const localKey = "a".repeat(32);
+
+async function identity(dir) {
+  const key = join(dir, "test-key.pem");
+  const cert = join(dir, "127.0.0.1/certificate.pem");
+  await mkdir(join(dir, "127.0.0.1"), { recursive: true });
+  await promisify(execFile)("openssl", [
+    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert,
+  ]);
+  return { key: await readFile(key), cert: await readFile(cert) };
+}
 
 // Each route answers [status, body, headers] or handles the response itself.
 async function host(t, routes) {
+  const home = await mkdtemp(join(tmpdir(), "boubou-client-"));
+  t.after(() => rm(home, { recursive: true }));
+  process.env.BOUBOU_HOME = home;
+  const dir = join(home, "serve");
+  const tls = await identity(dir);
+  await writeFile(join(dir, "key"), localKey, { mode: 0o600 });
   const seen = [];
   const replies = {
     [CAPABILITIES]: [200, desktop],
@@ -39,7 +57,7 @@ async function host(t, routes) {
     [TRANSCRIBE]: [200, { text: "Hello." }],
     ...routes,
   };
-  const server = http.createServer(async (request, response) => {
+  const server = https.createServer(tls, async (request, response) => {
     seen.push({ path: request.url, headers: request.headers, body: (await buffer(request)).toString() });
     if (request.url === PREPARE) response.setHeader("Content-Type", "application/x-ndjson;approval=1");
     const reply = replies[request.url] ?? [404, ""];
@@ -54,19 +72,85 @@ async function host(t, routes) {
     server.close();
   });
   const paths = () => seen.splice(0).map(({ path }) => path);
-  return { address: `http://127.0.0.1:${server.address().port}/v1`, replies, seen, paths };
+  return { address: `https://127.0.0.1:${server.address().port}/v1`, dir, server, replies, seen, paths };
 }
+
+test("default discovery pins trust, rejects foreign records and prepares again on rotation", async (t) => {
+  const { dir, server, seen, paths } = await host(t);
+  const local = { version: 1, url: "https://127.0.0.1:2682", certificate: "127.0.0.1/certificate.pem", key: "key", default_serve: true };
+  // Exercise the installed record without binding or reaching the user's default port.
+  const request = https.request;
+  t.mock.method(https, "request", (url, ...args) => {
+    assert.equal(url.origin, local.url);
+    url.port = server.address().port;
+    return request(url, ...args);
+  });
+  const client = createClient();
+  const connection = join(dir, "connection.json");
+  await writeFile(connection, "{");
+  await assert.rejects(client.generate(record, "Hi"), /Invalid BouBou connection record/);
+  for (const bad of [{ version: 2 }, { default_serve: "false" }, { url: "https://example.com" }, { url: "https://127.0.0.1:2683" },
+    { key: "../secret" }, { certificate: "/other.pem" }, { private_key: "unused" }]) {
+    await writeFile(connection, JSON.stringify({ ...local, ...bad }));
+    await assert.rejects(client.generate(record, "Hi"), /Invalid BouBou connection record/);
+  }
+  assert.deepEqual(paths(), []);
+  await writeFile(connection, JSON.stringify(local));
+  await client.generate(record, "Hi");
+  assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);
+
+  const nextKey = "b".repeat(64);
+  await writeFile(connection, JSON.stringify({ ...local, default_serve: false }));
+  await writeFile(join(dir, "key"), nextKey + "\n");
+  await client.generate(record, "Again");
+  assert.ok(seen.every(({ headers }) => headers.authorization === `Bearer ${nextKey}`));
+  assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);
+
+  const next = await identity(dir);
+  await assert.rejects(client.generate(record, "Untrusted"), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" });
+  assert.deepEqual(paths(), []);
+  server.setSecureContext(next);
+  await client.generate(record, "Hi");
+  assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);
+});
+
+test("the installed account location works without BOUBOU_HOME", async (t) => {
+  const { address, dir, paths } = await host(t);
+  const root = process.env.BOUBOU_HOME;
+  const env = { ...process.env, HOME: root, LOCALAPPDATA: root };
+  delete env.BOUBOU_HOME;
+  const run = () => promisify(execFile)(process.execPath,
+    [fileURLToPath(new URL("client.mjs", import.meta.url)), address, "generate", "@model.json", "Hi"], { cwd: root, env });
+  await writeFile(join(root, "model.json"), JSON.stringify(record));
+  if (process.platform === "linux") {
+    const folder = join(root, ".local/opt/boubou");
+    await mkdir(folder, { recursive: true });
+    const location = join(folder, "location");
+    for (const bad of [root + "\r\n", root + "\n\n", "\uFEFF" + root, "/" + "测".repeat(1365), Buffer.from([47, 255])]) {
+      await writeFile(location, bad);
+      await assert.rejects(run(), { stderr: /Invalid BouBou data location/ });
+    }
+    await writeFile(location, root + "\n");
+  } else {
+    const data = join(root, process.platform === "win32" ? "BouBou" : "Library/Application Support/boubou/desktop");
+    await mkdir(data, { recursive: true });
+    await rename(dir, join(data, "serve"));
+  }
+  assert.deepEqual(paths(), []);
+  await run();
+  assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);
+});
 
 test("Desktop receives the pin once and content carries only the ID", async (t) => {
   const { address, seen } = await host(t);
-  const client = createClient(address, { key: "secret" });
+  const client = createClient(address, { key: "remote-only" });
   assert.equal((await client.transcribe(record, audio, { language: "en" })).text, "Hello.");
   assert.deepEqual(await client.generate(record, "Explain gravity", { backend: "metal" }), answer);
   await client.generate(record, "Again", { backend: "metal" });
 
   assert.deepEqual(seen.map(({ path }) => path),
     [CAPABILITIES, PREPARE, TRANSCRIBE, CAPABILITIES, PREPARE, GENERATE, GENERATE]);
-  assert.ok(seen.every(({ headers }) => headers.authorization === "Bearer secret"));
+  assert.ok(seen.every(({ headers }) => headers.authorization === `Bearer ${localKey}`));
   assert.deepEqual(JSON.parse(seen[1].body), { operation: "transcription", model: pin });
   assert.deepEqual(JSON.parse(seen[4].body), { operation: "generation", model: pin, backend: "metal" });
   assert.match(seen[2].headers["content-type"], /^multipart\/form-data; boundary=/);
@@ -292,12 +376,16 @@ test("cancelling a reply in progress reports the cancellation", async (t) => {
 
 test("invalid local input makes no request", async (t) => {
   const { address, seen } = await host(t);
-  for (const bad of ["http://192.168.1.20:2682", "http://127.example.com", "ftp://localhost",
+  for (const bad of ["http://127.0.0.1:2682", "http://[::1]:2682", "https://127.1:2682", "https://127.0.0.1:0",
+    "https://localhost:2682", "https://[::1]:2682", "https://127.0.0.2:2682",
+    "http://192.168.1.20:2682", "http://127.example.com", "ftp://localhost",
     "https://user@example.com", "https://example.com/other", "https://example.com/?key=secret"]) {
-    assert.throws(() => createClient(bad), TypeError, bad);
+    assert.throws(() => createClient(bad, { key: "remote-only" }), TypeError, bad);
   }
-  createClient("https://example.com/v1/");
-  createClient("http://[::1]:2682");
+  for (const key of [undefined, "", " ", "one two", "with\nnewline", 123]) {
+    assert.throws(() => createClient("https://example.com/v1/", { key }), TypeError);
+  }
+  createClient("https://example.com/v1/", { key: "remote-only" });
   const client = createClient(address);
   for (const bad of [null, "", pin, record.id, " " + pin, "@model.json", "./model.json", { ...record, pin: `${pin}A` }, { ...record, id: "bd1.other" }]) {
     await assert.rejects(client.generate(bad, "Hi"), TypeError);

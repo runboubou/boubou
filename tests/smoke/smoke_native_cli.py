@@ -159,8 +159,8 @@ def check_offline(executable, cwd, env, cache):
     link = cwd / "boubou"
     link.symlink_to(executable)
     for command, stream in ((executable, False), (link, True)):
-        with service(command, cache, True, api="speech", env=env, cwd=cwd) as (port, key):
-            pocket.exercise(port, key, stream=stream)
+        with service(command, cache, True, api="speech", env=env, cwd=cwd) as client:
+            pocket.exercise(client, stream=stream)
         print(f"Offline {'restart PCM' if stream else 'WAV'} passed; listener released", flush=True)
 
 

@@ -1,5 +1,5 @@
 //! Pin records by ID, so a host can find the exact files after a restart.
-use super::{download, integrity, waiting};
+use super::{account, download, integrity, waiting};
 use crate::{
     InferenceError,
     models::{
@@ -21,6 +21,76 @@ use std::{
 const MAX_TOTAL: u64 = 16 << 20;
 const ID_LEN: usize = 47;
 const REF_LEN: usize = ID_LEN + 32; // bd1. ID and a checksum binding it to the name.
+const MERGED: &str = "locks/account-records";
+
+// Read-only commands must work before the first migration. Once collection
+// finishes, an absent mapping can mean the user explicitly forgot it.
+fn previous(root: &Path) -> Result<Vec<PathBuf>> {
+    let stores = account::previous(root);
+    if stores.is_empty() || root.join(MERGED).try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut sources = Vec::new();
+    for old in stores {
+        let dir = old.join("records");
+        if !dir.is_dir() {
+            continue;
+        }
+        integrity::safe_destination(&old, Path::new("records/new"))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| lower_hex(name, 64) || name_key(name).is_some())
+                && entry.file_type()?.is_file()
+            {
+                sources.push(old);
+                break;
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    download::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+// An existing selection wins a conflict. A damaged copy cannot hide an
+// intact one, even for a read-only command before migration.
+fn readable(
+    root: &Path,
+    path: &Path,
+    stores: &[PathBuf],
+    valid: impl Fn(&[u8]) -> bool,
+    limit: usize,
+) -> Result<PathBuf> {
+    let mut selected = path.to_owned();
+    let relative = path.strip_prefix(root)?;
+    for old in stores {
+        let present = selected.try_exists()?;
+        if present && valid(&read(&selected, limit)?) {
+            break;
+        }
+        integrity::safe_destination(old, relative)?;
+        let source = old.join(relative);
+        if source.try_exists()? && (!present || valid(&read(&source, limit)?)) {
+            selected = source;
+        }
+    }
+    Ok(selected)
+}
+
+fn parse(id: &str, bytes: &[u8]) -> Result<Record> {
+    let record = Record::parse(bytes)?;
+    ensure!(record.id == id, "The record belongs to another model");
+    Ok(record)
+}
 
 /// IDs are case sensitive, but some file systems are not. Name the file by the digest in hex.
 fn location(root: &Path, id: &str) -> Result<PathBuf> {
@@ -33,17 +103,14 @@ fn location(root: &Path, id: &str) -> Result<PathBuf> {
 
 /// Never writes, not even a lock. A rename publishes each record whole.
 pub(crate) fn load(root: &Path, id: &str) -> Result<Record> {
-    let path = location(root, id)?;
-    let read = || -> Result<Record> {
-        let mut bytes = Vec::new();
-        download::open(&path)?
-            .take(MAX_RECORD as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        let record = Record::parse(&bytes)?;
-        ensure!(record.id == id, "The record belongs to another model");
-        Ok(record)
-    };
-    match read() {
+    let path = readable(
+        root,
+        &location(root, id)?,
+        &previous(root)?,
+        |bytes| parse(id, bytes).is_ok(),
+        MAX_RECORD,
+    )?;
+    match read(&path, MAX_RECORD).and_then(|bytes| parse(id, &bytes)) {
         Err(error) if error.is::<crate::models::pin::Incompatible>() => Err(error),
         result => result
             .context(InferenceError::MissingFiles)
@@ -87,6 +154,16 @@ pub(super) fn prepared(root: &Path, id: &str) -> Result<Record> {
 
 /// Include damaged records so their IDs can still be forgotten.
 pub(crate) fn ids(root: &Path) -> Result<Vec<String>> {
+    let mut ids = local_ids(root)?;
+    for old in previous(root)? {
+        ids.extend(local_ids(&old)?);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn local_ids(root: &Path) -> Result<Vec<String>> {
     integrity::safe_destination(root, Path::new("records/new"))?;
     let dir = match fs::read_dir(root.join("records")) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -107,7 +184,6 @@ pub(crate) fn ids(root: &Path) -> Result<Vec<String>> {
             ids.push(format!("bd1.{}", URL_SAFE_NO_PAD.encode(bytes)));
         }
     }
-    ids.sort_unstable();
     Ok(ids)
 }
 
@@ -151,25 +227,125 @@ fn pointer(key: &str, id: &str) -> Vec<u8> {
 
 /// Only an absent name is a cache miss. Keep the original bytes for a conditional write.
 pub(crate) fn target(root: &Path, key: &str) -> Result<Option<Vec<u8>>> {
-    let path = reference(root, key)?;
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    download::open(&path)?
-        .take(REF_LEN as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    let path = readable(
+        root,
+        &reference(root, key)?,
+        &previous(root)?,
+        |bytes| pointer_id(key, bytes).is_some(),
+        REF_LEN,
+    )?;
+    path.try_exists()?.then(|| read(&path, REF_LEN)).transpose()
 }
 
-pub(crate) fn named(root: &Path, key: &str, bytes: &[u8]) -> Result<Record> {
-    let id = bytes
+fn pointer_id<'a>(key: &str, bytes: &'a [u8]) -> Option<&'a str> {
+    bytes
         .get(..ID_LEN)
         .and_then(|s| std::str::from_utf8(s).ok())
         .filter(|id| valid_id(id) && pointer(key, id) == bytes)
+}
+
+pub(crate) fn named(root: &Path, key: &str, bytes: &[u8]) -> Result<Record> {
+    let id = pointer_id(key, bytes)
         .context(InferenceError::MissingFiles)
         .context("Damaged Hub name")?;
     load(root, id)
+}
+
+/// Preserve existing names on conflict. Both immutable IDs remain available.
+/// Keep damaged IDs forgettable. Validation still happens on use.
+pub(super) fn migrate(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let old = previous(root)?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let wait = Duration::from_secs(300);
+    let waiting = waiting(wait, check);
+    let _sources = old
+        .iter()
+        .map(|dir| download::previous(dir, "records", &waiting))
+        .collect::<Result<Vec<_>>>()?;
+    let _writer = download::preparation(root, "records", &waiting)?;
+    let marker = root.join(MERGED);
+    if marker.try_exists()? {
+        return Ok(());
+    }
+    // Plan both former stores before publishing either. File names can overlap
+    // between them, and together they must obey the ordinary records limit.
+    let mut entries = std::collections::BTreeMap::new();
+    let mut stage = |path: PathBuf, valid: &dyn Fn(&[u8]) -> bool, limit: usize| -> Result<()> {
+        check()?;
+        let from = readable(root, &path, &old, valid, limit)?;
+        if from != path {
+            let size = from.symlink_metadata()?.len().min(limit as u64 + 1);
+            entries.insert(path, (from, size));
+        }
+        Ok(())
+    };
+    for source in &old {
+        for id in local_ids(source)? {
+            stage(
+                location(root, &id)?,
+                &|bytes| parse(&id, bytes).is_ok(),
+                MAX_RECORD,
+            )?;
+        }
+        for entry in fs::read_dir(source.join("records"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(key) = name.to_str().and_then(name_key)
+                && entry.file_type()?.is_file()
+            {
+                stage(
+                    reference(root, key)?,
+                    &|bytes| pointer_id(key, bytes).is_some(),
+                    REF_LEN,
+                )?;
+            }
+        }
+    }
+    let mut needed = 0u64;
+    for (path, (_, size)) in &entries {
+        let current = if path.try_exists()? {
+            path.metadata()?.len()
+        } else {
+            0
+        };
+        needed = needed.saturating_add(size.saturating_sub(current));
+    }
+    if needed != 0
+        && let Err(error) = check_total(root, needed, check)
+    {
+        ensure!(
+            !error.is::<download::NoSpace>(),
+            "The combined model records exceed 16 MiB. Use --cache-dir with the previous store to list and forget unused pins, then try again."
+        );
+        return Err(error);
+    }
+    for (path, (from, size)) in entries {
+        check()?;
+        let mut file = download::open(&from)?;
+        let mut bytes = vec![0; size as usize];
+        file.read_exact(&mut bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Never copy unrecognized content from an alias of a private file.
+            if file.metadata()?.nlink() != 1 {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                if !name_key(name).is_some_and(|key| pointer_id(key, &bytes).is_some())
+                    && Record::parse(&bytes).is_err()
+                {
+                    bytes.clear();
+                }
+            }
+        }
+        write(&path, &bytes, wait, check)?;
+    }
+    check()?;
+    fs::File::create_new(marker)?.sync_all()?;
+    #[cfg(unix)]
+    fs::File::open(root.join("locks"))?.sync_all()?;
+    Ok(())
 }
 
 /// Compare under the record lock so a late first use or a slow pull cannot undo an update.
@@ -317,12 +493,7 @@ fn check_total(root: &Path, mut needed: u64, check: &dyn Fn() -> Result<()>) -> 
             }
         }
     }
-    ensure!(
-        needed <= MAX_TOTAL,
-        download::NoSpace::Records {
-            desktop: super::desktop_root().is_ok_and(|dir| dir == root)
-        }
-    );
+    ensure!(needed <= MAX_TOTAL, download::NoSpace::Records);
     Ok(())
 }
 
@@ -519,6 +690,82 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn account_migration_keeps_both_choices_and_cannot_undo_forget() -> Result<()> {
+        let Some(home) = crate::test_support::isolated_host()? else {
+            return Ok(());
+        };
+        let cache = account::account_root()?;
+        let root = cache.join("qwen");
+        let old = dirs::cache_dir().unwrap().join("boubou/qwen");
+        assert!(cache.starts_with(&home) && old.starts_with(&home));
+        let check = || Ok(());
+        let (one, two, damaged) = (record(1), record(2), record(3));
+        let [name, conflict, broken, repair] = ["a", "b", "c", "d"].map(|c| c.repeat(64));
+        save(&root, &two, &check)?;
+        remember(&root, &conflict, None, &two.id, &check)?;
+        save(&old, &one, &check)?;
+        for key in [&name, &conflict, &repair] {
+            remember(&old, key, None, &one.id, &check)?;
+        }
+        let original = serde_json::to_vec_pretty(&one)?;
+        fs::write(location(&old, &one.id)?, &original)?;
+        fs::write(location(&old, &damaged.id)?, b"broken")?;
+        fs::write(reference(&old, &broken)?, b"unknown")?;
+        fs::write(old.join("records/notes"), b"keep")?;
+        fs::write(old.join("api-key"), b"keep")?;
+        let link = location(&old, &record(4).id)?;
+        std::os::unix::fs::symlink(old.join("api-key"), &link)?;
+        let lookup = |store: &Path, key: &str| named(store, key, &target(store, key)?.unwrap());
+        assert_eq!(lookup(&root, &name)?, one);
+        assert_eq!(ids(&root)?.len(), 3);
+        assert!(!location(&root, &one.id)?.exists());
+        assert!(!reference(&root, &name)?.exists());
+
+        fs::write(location(&root, &one.id)?, b"broken")?;
+        fs::write(reference(&root, &repair)?, pointer(&name, &two.id))?;
+        assert_eq!(lookup(&root, &repair)?, one);
+
+        let filler = root.join("records/filler");
+        fs::File::create(&filler)?.set_len(MAX_TOTAL)?;
+        let error = account::migrate(&cache, &check).unwrap_err();
+        assert!(error.to_string().contains("--cache-dir"));
+        assert!(!root.join(MERGED).exists());
+        assert_eq!(lookup(&root, &name)?, one);
+        fs::remove_file(filler)?;
+        assert!(
+            account::migrate(&cache, &|| Err(crate::Cancelled.into()))
+                .unwrap_err()
+                .is::<crate::Cancelled>()
+        );
+        assert!(!root.join(MERGED).exists());
+        thread::scope(|scope| -> Result<()> {
+            let first = scope.spawn(|| account::migrate(&cache, &check));
+            account::migrate(&cache, &check)?;
+            first.join().unwrap()
+        })?;
+        assert_eq!(lookup(&root, &name)?, one);
+        assert_eq!(lookup(&root, &conflict)?, two);
+        assert!(lookup(&root, &broken).is_err());
+        assert_eq!(lookup(&root, &repair)?, one);
+        assert_eq!(fs::read(location(&root, &one.id)?)?, original);
+        assert_eq!(target(&root, &broken)?.unwrap(), b"unknown");
+        assert_eq!(fs::read(location(&root, &damaged.id)?)?, b"broken");
+        assert!(!location(&root, &record(4).id)?.exists());
+        assert!(load(&root, &damaged.id).is_err());
+        assert!(!root.join("records/notes").exists() && !root.join("api-key").exists());
+        forget(&root, &damaged.id, &check)?;
+        forget(&root, &one.id, &check)?;
+        account::migrate(&cache, &check)?;
+        assert_eq!(ids(&root)?, [two.id]);
+        assert!(target(&root, &name)?.is_none());
+        assert!(load(&root, &one.id).is_err());
+        assert_eq!(lookup(&old, &name)?, one);
+        assert_eq!(lookup(&old, &conflict)?, one);
+        Ok(())
+    }
+
     #[test]
     fn a_damaged_or_misdirected_name_can_be_repaired_in_a_full_store() -> Result<()> {
         let root = root("damaged-name");
@@ -548,6 +795,11 @@ mod tests {
 
     #[test]
     fn a_record_removed_during_preparation_is_stored_again() -> Result<()> {
+        // A concurrent fork can keep the just-released writer locked until exec.
+        #[cfg(unix)]
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let root = root("removed");
         let first = record(1);
         let check = || Ok(());
@@ -562,6 +814,10 @@ mod tests {
 
     #[test]
     fn a_record_forgotten_during_the_room_check_frees_its_space() -> Result<()> {
+        #[cfg(unix)]
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let root = root("freed");
         let old = record(1);
         save(&root, &old, &|| Ok(()))?;
@@ -662,6 +918,10 @@ mod tests {
 
     #[test]
     fn publishing_observes_the_writer_deadline_and_checks_space_again() -> Result<()> {
+        #[cfg(unix)]
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let root = root("writer");
         let begin = || Pending::new(&root, vec![record(1)], Duration::ZERO, &|| Ok(()));
         let first = begin()?;

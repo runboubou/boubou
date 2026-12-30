@@ -3,6 +3,37 @@ use super::*;
 use std::time::SystemTime;
 
 #[test]
+fn only_the_account_inherits_its_previous_key_and_lan_identity() -> Result<()> {
+    let Some(home) = boubou_runtime::test_support::isolated_host()? else {
+        return Ok(());
+    };
+    let store = boubou_runtime::models::cache::account_root()?;
+    let old = dirs::cache_dir().unwrap().join("boubou");
+    assert!(old.starts_with(&home) && store.starts_with(&home));
+    let key = credentials::key(&old)?;
+    let lan = Ipv4Addr::new(192, 168, 0, 7);
+    identity(&old, lan, None)?;
+    let address = lan.to_string();
+    let file = Path::new("serve").join(&address).join("certificate.der");
+    let expected = fs::read(old.join(&file))?;
+
+    let separate = home.join("custom");
+    assert!(credentials::key(&separate)? != key);
+    credentials::inherit_lan(&separate, &address, "certificate.der")?;
+    assert!(!separate.join(&file).exists());
+
+    let door = offline(&store);
+    assert!(credentials::key(&store)? == key);
+    assert!(!store.join(&file).exists());
+    drop(door);
+    credentials::inherit_lan(&store, &address, "certificate.der")?;
+    identity(&store, lan, None)?;
+    assert_eq!(fs::read(store.join(&file))?, expected);
+    assert_eq!(fs::read(old.join(&file))?, expected);
+    Ok(())
+}
+
+#[test]
 fn a_lan_listener_keeps_loopback_exclusive() {
     let network = credentials::network_address();
     let listeners = listen(0, network).unwrap();
@@ -46,9 +77,11 @@ fn a_service_offers_the_api_on_loopback_without_a_terminal_or_the_phone_page() {
     let stored = cache.join("serve/key");
     assert!(
         door.ready()
-            .contains(&format!("http://{}/v1", address(link)))
+            .contains(&format!("https://{}/v1", address(link)))
     );
     assert!(door.ready().contains(stored.to_str().unwrap()));
+    let certificate = cache.join("serve/127.0.0.1/certificate.pem");
+    assert!(door.ready().contains(certificate.to_str().unwrap()));
     assert!(!door.ready().contains(&key));
     drop(door);
 
@@ -61,7 +94,7 @@ fn a_service_offers_the_api_on_loopback_without_a_terminal_or_the_phone_page() {
         None,
     )
     .unwrap();
-    let own = cache.join(format!("serve/{lan}/certificate.der"));
+    let own = cache.join(format!("serve/{lan}/certificate.pem"));
     assert!(own.is_file());
     let ready = door.ready();
     assert!(ready.contains(&format!("https://{}/v1", address(&door.links.here))));
@@ -250,14 +283,14 @@ fn the_network_connects_over_https_with_a_certificate_that_lasts() {
     assert!(link.starts_with("https://127.0.0.1:"), "{link}");
 
     // A client that trusts only this certificate checks its address, dates and purpose.
-    let stored = cache.join("serve/127.0.0.1/certificate.der");
-    let certificate = fs::read(&stored).unwrap();
+    let stored = cache.join("serve/127.0.0.1/certificate.pem");
+    let certificate = credentials::certificate(&stored, network).unwrap();
     let port = address(link).parse::<SocketAddr>().unwrap().port();
     let stream = client(&certificate, IpAddr::from(network).into(), port);
     let models = models(link);
     assert!(exchange(stream, &models).starts_with("HTTP/1.1 200 "));
 
-    // This computer still reaches the same door without encryption.
+    // Loopback uses the same key over its pinned TLS connection.
     assert_eq!(key(&links.here), key(link));
     assert!(request(&links.here, &models).starts_with("HTTP/1.1 200 "));
 
@@ -271,7 +304,10 @@ fn the_network_connects_over_https_with_a_certificate_that_lasts() {
         None,
     )
     .unwrap();
-    assert_eq!(fs::read(&stored).unwrap(), certificate);
+    assert_eq!(
+        credentials::certificate(&stored, network).unwrap(),
+        certificate
+    );
     assert_eq!(key(&later.links.here), key(link));
     for secret in ["serve/127.0.0.1/key.der", "serve/key"] {
         let file = fs::metadata(cache.join(secret)).unwrap();
@@ -305,7 +341,7 @@ fn starts_at_the_same_time_agree_on_the_key_and_the_certificate() {
             .map(|start| start.join().unwrap().unwrap())
             .collect()
     });
-    assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
+    assert!(keys.iter().all(|key| *key == keys[0]));
     // Loading checks that the stored key belongs to the stored certificate.
     identity(&cache, address, None).unwrap();
     let other = rcgen::KeyPair::generate().unwrap();
@@ -411,7 +447,8 @@ fn the_network_reaches_the_api_by_a_name_browsers_trust() {
     let stream = client(&root, name.clone().try_into().unwrap(), port);
     assert!(exchange(stream, &models(link)).starts_with("HTTP/1.1 200 "));
     // One that asks for the address gets Boubou's own certificate for it.
-    let own = fs::read(cache.join("serve/127.0.0.1/certificate.der")).unwrap();
+    let own =
+        credentials::certificate(&cache.join("serve/127.0.0.1/certificate.pem"), network).unwrap();
     let stream = client(&own, IpAddr::from(network).into(), port);
     assert!(exchange(stream, &models(link)).starts_with("HTTP/1.1 200 "));
 

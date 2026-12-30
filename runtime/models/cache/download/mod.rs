@@ -87,7 +87,29 @@ pub(super) fn preparation(
     Ok((guard, writer))
 }
 
-fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<File> {
+/// A former cache can now be on a read-only volume. Only immutable
+/// published files may be used without its writer lock.
+pub(super) fn previous(
+    root: &Path,
+    digest: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<(File, File)>> {
+    match preparation(root, digest, check) {
+        Err(error)
+            if error.downcast_ref::<io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                )
+            }) =>
+        {
+            Ok(None)
+        }
+        locked => locked.map(Some),
+    }
+}
+
+pub(super) fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<File> {
     let mut reported = false;
     fs::create_dir_all(path.parent().context("Missing cache parent")?)?;
     // An existing shared installation lock only needs read access. Keep
@@ -210,6 +232,41 @@ pub(super) fn verified(
     Ok(Some(file))
 }
 
+// A partial has no independent digest. Extend the account copy only when
+// its existing bytes agree. A completed download still needs the full hash.
+pub(super) fn inherit_partial(
+    source: &Path,
+    partial: &Path,
+    spec: &Download<'_>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<File>> {
+    let size = source.symlink_metadata()?.len();
+    if size == spec.size {
+        return verified(source, spec, check);
+    }
+    let kept = partial.symlink_metadata().map_or(0, |m| m.len());
+    // A failed full download must restart without importing a bad prefix again.
+    if size <= kept || size > spec.size {
+        return Ok(None);
+    }
+    let mut source = open(source)?;
+    if kept > 0 && hash((&mut source).take(kept), check)? != hash(open(partial)?, check)? {
+        return Ok(None);
+    }
+    let dir = partial.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    check_space(dir, size - kept)?;
+    copy(source.take(size - kept), resume(partial, kept)?, check)?;
+    Ok(None)
+}
+
+fn copy(mut source: impl Read, mut out: File, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    while io::copy(&mut (&mut source).take(CHUNK), &mut out)? == CHUNK {
+        check()?;
+    }
+    Ok(out.sync_all()?)
+}
+
 /// `network` is the most bytes a server may be asked for, or None when offline. Needing more
 /// returns `Recheck` and keeps the resumable prefix.
 /// `observe` gets the size of that prefix, or None while the server has sent nothing new.
@@ -227,17 +284,13 @@ pub(super) fn fetch_observed(
         return Ok(file);
     }
     let partial = dir.join(format!("{}.part", spec.file));
-    // The desktop owns a removable copy. Never share a writable inode.
-    if let Some(mut source) = cached {
+    // Keep the old store independent through rollback.
+    if let Some(source) = cached {
         observe(None)?;
         fs::create_dir_all(dir)?;
         let kept = fs::metadata(&partial).map_or(0, |m| m.len());
         check_space(dir, spec.size.saturating_sub(kept))?;
-        let mut out = resume(&partial, 0)?;
-        while std::io::copy(&mut (&mut source).take(CHUNK), &mut out)? == CHUNK {
-            check()?;
-        }
-        out.sync_all()?;
+        copy(source, resume(&partial, 0)?, &check)?;
     }
     if verified(&partial, spec, &check)?.is_none() {
         let limit = network.with_context(|| {
@@ -327,7 +380,7 @@ impl std::error::Error for VerificationFailed {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoSpace {
     Disk(u64),
-    Records { desktop: bool },
+    Records,
 }
 
 impl std::fmt::Display for NoSpace {
@@ -338,13 +391,9 @@ impl std::fmt::Display for NoSpace {
                 "Free up {} MB, then try again.",
                 bytes.div_ceil(1_000_000)
             ),
-            Self::Records { desktop } => {
-                let target = if *desktop { " --desktop" } else { "" };
-                write!(
-                    f,
-                    "Model record storage is full. Run `boubou list --pins{target}`, then `boubou forget ID{target}` for an unused record."
-                )
-            }
+            Self::Records => f.write_str(
+                "Model record storage is full. Run `boubou list --pins`, then `boubou forget ID` for an unused record."
+            ),
         }
     }
 }

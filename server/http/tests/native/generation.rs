@@ -9,7 +9,7 @@ const MODEL: &str = "Qwen3.5-2B-Q4_K_M";
 
 fn message(link: &str, body: &str) -> String {
     format!(
-        "POST /api/generate?app_name=Writer HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\n\
+        "POST /api/generate?app_name=Writer HTTP/1.1\r\nHost: {0}\r\nOrigin: https://{0}\r\n\
          Authorization: Bearer {1}\r\nContent-Type: application/json\r\nContent-Length: {2}\r\n\r\n{body}",
         address(link),
         key(link),
@@ -39,18 +39,17 @@ fn generation_authenticates_and_limits_uploads_before_inference() {
     api_error(&send(&head), 413, "body_too_large");
     let anonymous = head.replace(&format!("Authorization: Bearer {}\r\n", key(link)), "");
     api_error(&send(&anonymous), 401, "invalid_api_key");
-    let local = anonymous.replace(&format!("Origin: http://{}\r\n", address(link)), "");
+    let local = anonymous.replace(&format!("Origin: https://{}\r\n", address(link)), "");
     let wrong_host = send(&local.replace(address(link), "other.test"));
+    api_refusal(&send(&local), 401, "invalid_api_key");
     if cfg!(windows) {
-        api_refusal(&send(&local), 401, "invalid_api_key");
         api_refusal(&wrong_host, 403, "invalid_request");
         api_error(
-            &send(&head.replace("Origin: http:", "Origin: https:")),
+            &send(&head.replace("Origin: https:", "Origin: http:")),
             403,
             "invalid_request",
         );
     } else {
-        api_refusal(&send(&local), 413, "body_too_large");
         api_refusal(&wrong_host, 401, "invalid_api_key");
     }
     refused(
@@ -170,8 +169,7 @@ fn generation_checks_the_rendered_prompt_and_waits_for_a_clean_finish() -> Resul
 
     // The first fragment must arrive while generation is still blocked.
     let wait = |link: &str| -> Result<_> {
-        let mut client = TcpStream::connect(address(link))?;
-        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut client = local_tls(link);
         let input = json!({"model":MODEL,"prompt":"wait","stream":true});
         client.write_all(message(link, &input.to_string()).as_bytes())?;
         let mut stream = BufReader::new(client);

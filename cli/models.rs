@@ -125,9 +125,6 @@ pub struct Serve {
     /// The port to listen on.
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
-    /// Require a Bearer token on every public API request, including local requests.
-    #[arg(long)]
-    require_key: bool,
     #[cfg(unix)]
     /// Use a self-signed certificate without contacting lan.runboubou.com.
     #[arg(long)]
@@ -146,7 +143,7 @@ impl Serve {
     pub fn run(self, cache: &Path) -> Result<()> {
         let options = Options {
             port: self.port,
-            require_key: self.require_key,
+            offline: self.offline,
             apis: self.apis,
             #[cfg(unix)]
             lan: self.lan,
@@ -154,7 +151,7 @@ impl Serve {
             self_signed: self.self_signed || self.offline,
         };
         let stopped = interrupted()?;
-        match boubou_server::serve(cache, self.offline, &options, &stopped) {
+        match boubou_server::serve(cache, &options, &stopped) {
             Err(error) if error.is::<boubou_runtime::Cancelled>() => Ok(()),
             result => result,
         }

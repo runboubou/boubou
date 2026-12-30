@@ -31,7 +31,7 @@ fn a_single_nondefault_voice_installs_the_binding_but_not_other_voices() -> Resu
 }
 
 #[test]
-fn offline_voice_admission_can_reuse_only_the_other_default_cache() -> Result<()> {
+fn offline_voice_admission_reuses_files_only_from_previous_defaults() -> Result<()> {
     let Some(dir) = isolated_host()? else {
         return Ok(());
     };
@@ -42,10 +42,11 @@ fn offline_voice_admission_can_reuse_only_the_other_default_cache() -> Result<()
         ..POCKET
     };
     let model = Model::Speech(Bound::builtin(&VOICE));
-    let desktop = crate::models::cache::desktop_root()?;
+    let account = crate::models::cache::account_root()?;
     let api = dirs::cache_dir().unwrap().join("boubou");
-    let host = Inventory::new(desktop.parent().unwrap());
     let cli = Inventory::new(&api);
+    fs::create_dir_all(&cli.root)?;
+    let host = Inventory::new(&account);
     for (asset, root) in model.assets().into_iter().zip([&host.root, &cli.root]) {
         let path = root.join(asset.path);
         fs::create_dir_all(path.parent().unwrap())?;
@@ -60,10 +61,10 @@ fn offline_voice_admission_can_reuse_only_the_other_default_cache() -> Result<()
             .is::<crate::InferenceError>()
     );
     assert!(!runtime.installed(&model));
-    let desktop = Runtime::desktop(desktop.parent().unwrap());
-    assert!(!desktop.installed(&model));
+    let desktop = Runtime::desktop(&account);
+    assert!(desktop.installed(&model));
     assert!(desktop.can_reuse(&model));
-    assert!(cli.can_reuse(&model, true));
+    assert!(!cli.can_reuse(&model));
     let custom = Runtime::desktop(&dir);
     assert!(!custom.can_reuse(&model));
     assert!(matches!(
@@ -84,14 +85,9 @@ fn offline_voice_admission_can_reuse_only_the_other_default_cache() -> Result<()
     drop(lock);
     desktop.prepare(&model, &|| Ok(()))?;
     assert!(desktop.installed(&model));
-    let files = cli.open(
-        &model,
-        Access::Reuse,
-        std::time::Duration::from_secs(2),
-        &|| Ok(()),
-    )?;
-    assert_eq!(files.len(), 2);
-    assert!(cli.present(&model, false));
+    assert!(!cli.present(&model, false));
+    fs::remove_dir_all(cli.root)?;
+    Runtime::new(&account, true).verify(&model, &|| Ok(()))?;
     Ok(())
 }
 
@@ -148,17 +144,17 @@ fn discovery_does_not_replace_offline_verification_or_worker_readiness() -> Resu
 }
 
 #[test]
-fn peer_import_respects_the_removal_lock_and_recovers_a_complete_partial() -> Result<()> {
+fn migration_respects_the_removal_lock_and_recovers_a_complete_partial() -> Result<()> {
     let Some(dir) = isolated_host()? else {
         return Ok(());
     };
-    let root = crate::models::cache::desktop_root()?;
+    let root = dirs::cache_dir().unwrap().join("boubou/qwen");
     assert!(root.starts_with(&dir));
     let held = crate::models::cache::preparation_lock(&root)?;
     let source = root.join(STT.files[0].path);
     fs::create_dir_all(source.parent().unwrap())?;
     fs::write(&source, b"a")?;
-    let cache = dirs::cache_dir().unwrap().join("boubou");
+    let cache = crate::models::cache::account_root()?;
     assert!(cache.starts_with(&dir));
     let inventory = crate::models::cache::Inventory::new(&cache);
     let model = Model::Recognition(Bound::builtin(&STT));
@@ -169,7 +165,7 @@ fn peer_import_respects_the_removal_lock_and_recovers_a_complete_partial() -> Re
     ));
     drop(held);
     import()?;
-    // An unreadable peer cannot block recovery from our own complete partial.
+    // An unreadable old cache cannot block recovery from our own complete partial.
     use std::os::unix::fs::PermissionsExt;
     let installed = inventory.root.join(STT.files[0].path);
     let mut partial = installed.as_os_str().to_owned();

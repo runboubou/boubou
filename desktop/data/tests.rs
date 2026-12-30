@@ -17,8 +17,18 @@ fn link_folder(target: &Path, link: &Path) {
     }
 }
 
-const OURS: [&str; 15] = [
+const OURS: [&str; 25] = [
     "api-key",
+    "serve/key",
+    "serve/key.new",
+    "serve/connection.json",
+    "serve/connection.json.new",
+    "serve/lock",
+    "serve/127.0.0.1/lock",
+    "serve/127.0.0.1/key.der",
+    "serve/127.0.0.1/key.der.new",
+    "serve/127.0.0.1/certificate.pem",
+    "serve/127.0.0.1/certificate.pem.new",
     "desktop.lock",
     "startup.lock",
     "link.lock",
@@ -43,7 +53,12 @@ const MODELS: [&str; 3] = [
 
 // Other processes can be waiting on this lock during an uninstall.
 const MODEL_LOCK: [&str; 1] = ["qwen/install.lock"];
-const OTHERS: [&str; 9] = [
+const OTHERS: [&str; 14] = [
+    "serve/key.new.new",
+    "serve/lock.new",
+    "serve/127.0.0.1/lock.new",
+    "serve/127.0.0.1/certificate.pem.new.new",
+    "serve/other/key.der",
     "qwen/hub/other.gguf",
     "notes.txt",
     "BouBou-Setup.exe.txt",
@@ -158,6 +173,8 @@ fn a_link_goes_and_what_it_leads_to_stays() {
         "previous",
         "old",
         "logs",
+        "serve",
+        "serve/127.0.0.1",
         "reports",
         "cuda-cache",
         "cuda-cache/a/b",

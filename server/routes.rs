@@ -148,7 +148,7 @@ impl Request<'_, '_> {
                 &field,
                 "This endpoint accepts no options in the URL.",
             )?;
-            self.finish_refusal();
+            self.finish_refusal(&mut client);
             return Ok(());
         }
         let source = match route {
@@ -188,7 +188,7 @@ impl Request<'_, '_> {
             Err(refusal) => {
                 self.refuse(&mut client, refusal)?;
                 drop((operation, slot));
-                self.finish_refusal();
+                self.finish_refusal(&mut client);
                 return Ok(());
             }
         };

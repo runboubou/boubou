@@ -33,7 +33,7 @@ def check_acl(path):
         function(*args, None, 0, ctypes.byref(size))
         data = ctypes.create_string_buffer(size.value)
         require(size.value and function(*args, data, len(data), ctypes.byref(size)),
-                "could not inspect API key permissions")
+                "could not inspect API file permissions")
         return data
 
     advapi = ctypes.windll.advapi32
@@ -46,7 +46,7 @@ def check_acl(path):
     # because .NET file rules can discard inheritance flags stored on a file.
     security = query(advapi.GetFileSecurityW, str(path), 5)  # Owner and DACL
     _, _, control, owner, _, _, dacl = struct.unpack_from("<BBHIIII", security)
-    private = "API key is not private to this user"
+    private = "API file is not private to this user"
     # SE_SELF_RELATIVE | SE_DACL_PROTECTED | SE_DACL_PRESENT
     require(control & 0x9004 == 0x9004 and owner and dacl and security[owner:owner + len(me)] == me, private)
     _, _, _, count, _ = struct.unpack_from("<BBHHH", security, dacl)
@@ -55,10 +55,18 @@ def check_acl(path):
     require(count == 1 and security[dacl + 8:dacl + 8 + len(expected)] == expected, private)
 
 
+def local_client(cache, port):
+    key_file = cache / "serve/key"
+    check_acl(key_file)
+    check_acl(cache / "serve" / api.CERTIFICATE)
+    key = key_file.read_bytes()
+    require(re.fullmatch(rb"[0-9a-f]{64}\n", key), "invalid key file")
+    return api.Client(cache, port, key[:-1].decode())
+
+
 @contextmanager
 def service(exe, cache, apis, offline=False):
-    command = [exe, "--cache-dir", cache, "serve", "--headless", "--require-key",
-               "--port", "0"]
+    command = [exe, "--cache-dir", cache, "serve", "--headless", "--port", "0"]
     if apis:
         command.extend(["--apis", apis])
     if offline:
@@ -77,17 +85,9 @@ def service(exe, cache, apis, offline=False):
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     try:
-        line = lines.get(timeout=60)
-        key_file = cache / "api-key"
-        match = re.fullmatch(r"Ready\. Serving local at http://127\.0\.0\.1:([0-9]+)/v1\. "
-                             r"Apps read the API key from (.+)\.", line)
-        require(match and Path(match[2]) == key_file, "invalid readiness message")
-        port = int(match[1])
-        require(0 < port <= 65535, "invalid ready port")
-        check_acl(key_file)
-        key = key_file.read_bytes()
-        require(re.fullmatch(rb"[0-9a-f]{64}\n", key), "invalid key file")
-        yield port, key[:-1].decode()
+        port = api.ready_port(lines.get(timeout=60), cache)
+        require(not (cache / "serve/connection.json").exists(), "custom port published a default connection")
+        yield local_client(cache, port)
         process.send_signal(signal.CTRL_BREAK_EVENT)
         require(process.wait(timeout=30) == 0, "service did not stop cleanly")
         with socket.socket() as probe:
@@ -121,24 +121,24 @@ def exercise(exe, cache):
         require(result.returncode == 0, f"failed to prepare {model}")
 
     pull(speech.POCKET)
-    with service(exe, cache, "speech") as (port, key):
-        audio = speech.exercise(port, key, stream=False, timeout=api.START_TIMEOUT)
+    with service(exe, cache, "speech") as client:
+        audio = speech.exercise(client, stream=False, timeout=api.START_TIMEOUT)
     pocket = inventory(cache)
     require(len(pocket) == 3, "unexpected files alongside Pocket")
     pull(WHISPER)
     pull(PARAKEET)
-    with service(exe, cache, "transcription") as (port, key):
-        api.file_models(port, key, speech=None, stt=WHISPER, installed=True)
-        api.disabled_routes(port, key)
-        api.transcribe(port, key, audio, WHISPER, timeout=api.START_TIMEOUT)
-        api.transcribe(port, key, audio, PARAKEET, backend="onnxruntime", timeout=api.START_TIMEOUT)
+    with service(exe, cache, "transcription") as client:
+        api.file_models(client, speech=None, stt=WHISPER, installed=True)
+        api.disabled_routes(client)
+        api.transcribe(client, audio, WHISPER, timeout=api.START_TIMEOUT)
+        api.transcribe(client, audio, PARAKEET, backend="onnxruntime", timeout=api.START_TIMEOUT)
     api.verify_native(exe, cache, speech.POCKET, WHISPER, PARAKEET)
     before = inventory(cache)
     require(pocket.items() <= before.items(), "transcription changed speech assets")
-    with service(exe, cache, "speech,transcription", offline=True) as (port, key):
-        speech.exercise(port, key, stream=True, stt=WHISPER)
-        api.transcribe(port, key, audio, WHISPER, backend="whisper.cpp")
-        api.transcribe(port, key, audio, PARAKEET, backend="onnxruntime")
+    with service(exe, cache, "speech,transcription", offline=True) as client:
+        speech.exercise(client, stream=True, stt=WHISPER)
+        api.transcribe(client, audio, WHISPER, backend="whisper.cpp")
+        api.transcribe(client, audio, PARAKEET, backend="onnxruntime")
     require(inventory(cache) == before, "offline restart changed model inventory")
 
 
@@ -158,21 +158,21 @@ def main():
             exe, cache = base / "private" / "boubou.exe", base / "cache"
             shutil.copytree(args.workers, exe.parent)
             shutil.copyfile(args.exe, exe)
-            with service(exe, cache, "speech", offline=True) as (port, key):
-                speech.check_catalog(port, key, installed=False)
-            with service(exe, cache, None, offline=True) as (port, key):
-                models = api.json_response(port, "GET", "/v1/models", 200, key)["data"]
+            with service(exe, cache, "speech", offline=True) as client:
+                speech.check_catalog(client, installed=False)
+            with service(exe, cache, None, offline=True) as client:
+                models = api.json_response(client, "GET", "/v1/models", 200)["data"]
                 readers = [(model["id"], binding) for model in models
                            for binding in model["operations"].get("speech", {}).get("backends", [])
                            if binding.get("reference_language_codes")]
                 require(readers, "no reference voices available")
                 for model, binding in readers:
-                    reference(port, key, model, binding)
-                other = subprocess.run([exe, "--cache-dir", cache, "serve", "--port", str(port), "--offline"],
+                    reference(client, model, binding)
+                other = subprocess.run([exe, "--cache-dir", cache, "serve", "--port", str(client.port), "--offline"],
                                        capture_output=True, timeout=15)
                 require(other.returncode == 1, "second server did not reject the occupied port")
-                api.json_response(port, "GET", "/v1/models", 200, key)
-            require({path.name for path in cache.iterdir()} == {"api-key"}, "discovery created model files")
+                api.json_response(client, "GET", "/v1/models", 200)
+            require({path.name for path in cache.iterdir()} == {"serve"}, "discovery created model files")
             if args.models:
                 exercise(exe, cache)
     finally:

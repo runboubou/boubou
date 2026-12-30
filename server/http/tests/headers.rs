@@ -35,10 +35,7 @@ fn a_request_head_up_to_the_limits_is_answered_and_a_longer_one_refused() {
     };
     // Sent in two parts, so that a read ends past 8 KiB inside a head that fits.
     let split = |text: &str| {
-        let mut stream = TcpStream::connect(address(link)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let mut stream = local_tls(link);
         stream.write_all(&text.as_bytes()[..100]).unwrap();
         thread::sleep(Duration::from_millis(50));
         exchange(stream, &text[100..])
@@ -84,10 +81,7 @@ fn an_audio_upload_without_v1_receives_the_complete_refusal_and_is_not_retried()
     fs::remove_dir_all(cache).unwrap();
     let host = address(&door.links.here);
     let upload = |path: &str| {
-        let mut stream = TcpStream::connect(host).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let mut stream = local_tls(&door.links.here);
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: null\r\nContent-Length: 16384\r\n\r\n"
         );

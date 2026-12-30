@@ -2,70 +2,64 @@ use super::*;
 
 #[test]
 fn realtime_checks_key_offers_before_selection() {
-    for require_key in [false, true] {
-        let cache = cache();
-        let options = Options {
-            require_key,
-            ..Options::loopback(0)
-        };
-        let door = Door::open(&options, &cache, local_service(&cache)).unwrap();
-        fs::remove_dir_all(cache).unwrap();
-        let link = &door.links.here;
-        let key = key(link);
-        let upgrade = UPGRADE.replace("localhost", address(link));
-        let offer = format!("openai-insecure-api-key.{key}");
-        let send = |query: &str, headers: &str, protocols: &str| {
-            let head = format!(
-                "GET /v1/realtime{query} HTTP/1.1\r\n{upgrade}{headers}\
-                     Sec-WebSocket-Protocol: {protocols}\r\n\r\n"
-            );
-            let reply = request(link, &head);
-            assert!(!reply.contains(key) && !reply.contains("openai-insecure-api-key"));
-            assert!(!reply.contains("Sec-WebSocket-Protocol:"));
-            reply
-        };
-        let site = "Origin: null\r\n";
-        let valid = format!("realtime, {offer}");
-        let talk =
-            format!("GET /talk HTTP/1.1\r\n{upgrade}{site}Sec-WebSocket-Protocol: {valid}\r\n\r\n");
-        assert!(request(link, &talk).starts_with("HTTP/1.1 404 "));
-        for bad in ["", "wrong", "unused", "DUMMY"] {
-            let offered = format!("realtime, openai-insecure-api-key.{bad}");
-            api_refusal(&send("", "", &offered), 401, "invalid_api_key");
-        }
-        for query in [
-            "?key",
-            "?key=",
-            "?model=boubou&%6B%65%79=wrong",
-            &format!("?key={key}"),
-        ] {
-            api_error(&send(query, site, "realtime"), 400, "key_in_url");
-        }
-        for invalid in [
-            &offer,
-            "realtime, openai-insecure-api-key",
-            "realtime, OpenAI-Insecure-API-Key.wrong",
-            "realtime, two words",
-        ] {
-            api_error(&send("", site, invalid), 400, "invalid_request");
-        }
-        let auth = format!("{site}Authorization: Bearer {key}\r\n");
-        let wrong = "openai-insecure-api-key.wrong";
-        let repeated = format!("{valid}\r\nSec-WebSocket-Protocol: {wrong}");
-        for reply in [
-            send("", &auth, &valid),
-            send(&format!("?k%65y={key}"), site, &valid),
-            send("", site, &format!("{valid}, {offer}")),
-            send("", site, &repeated),
-        ] {
-            api_error(&reply, 400, "ambiguous_credentials");
-        }
-        let invalid = send("", site, &format!("realtime, {wrong}"));
-        api_error(&invalid, 401, "invalid_api_key");
-        api_error(&send("", site, "realtime"), 401, "invalid_api_key");
-        let valid = send("?stt=unknown", site, &valid);
-        assert!(valid.starts_with("HTTP/1.1 400 ") && valid.contains("unsupported_model"));
+    let cache = cache();
+    let door = offline(&cache);
+    fs::remove_dir_all(cache).unwrap();
+    let link = &door.links.here;
+    let key = key(link);
+    let upgrade = UPGRADE.replace("localhost", address(link));
+    let offer = format!("openai-insecure-api-key.{key}");
+    let send = |query: &str, headers: &str, protocols: &str| {
+        let head = format!(
+            "GET /v1/realtime{query} HTTP/1.1\r\n{upgrade}{headers}\
+                 Sec-WebSocket-Protocol: {protocols}\r\n\r\n"
+        );
+        let reply = request(link, &head);
+        assert!(!reply.contains(key) && !reply.contains("openai-insecure-api-key"));
+        assert!(!reply.contains("Sec-WebSocket-Protocol:"));
+        reply
+    };
+    let site = "Origin: null\r\n";
+    let valid = format!("realtime, {offer}");
+    let talk =
+        format!("GET /talk HTTP/1.1\r\n{upgrade}{site}Sec-WebSocket-Protocol: {valid}\r\n\r\n");
+    assert!(request(link, &talk).starts_with("HTTP/1.1 404 "));
+    for bad in ["", "wrong", "unused", "DUMMY"] {
+        let offered = format!("realtime, openai-insecure-api-key.{bad}");
+        api_refusal(&send("", "", &offered), 401, "invalid_api_key");
     }
+    for query in [
+        "?key",
+        "?key=",
+        "?model=boubou&%6B%65%79=wrong",
+        &format!("?key={key}"),
+    ] {
+        api_error(&send(query, site, "realtime"), 400, "key_in_url");
+    }
+    for invalid in [
+        &offer,
+        "realtime, openai-insecure-api-key",
+        "realtime, OpenAI-Insecure-API-Key.wrong",
+        "realtime, two words",
+    ] {
+        api_error(&send("", site, invalid), 400, "invalid_request");
+    }
+    let auth = format!("{site}Authorization: Bearer {key}\r\n");
+    let wrong = "openai-insecure-api-key.wrong";
+    let repeated = format!("{valid}\r\nSec-WebSocket-Protocol: {wrong}");
+    for reply in [
+        send("", &auth, &valid),
+        send(&format!("?k%65y={key}"), site, &valid),
+        send("", site, &format!("{valid}, {offer}")),
+        send("", site, &repeated),
+    ] {
+        api_error(&reply, 400, "ambiguous_credentials");
+    }
+    let invalid = send("", site, &format!("realtime, {wrong}"));
+    api_error(&invalid, 401, "invalid_api_key");
+    api_error(&send("", site, "realtime"), 401, "invalid_api_key");
+    let valid = send("?stt=unknown", site, &valid);
+    assert!(valid.starts_with("HTTP/1.1 400 ") && valid.contains("unsupported_model"));
 }
 
 #[test]
@@ -147,6 +141,7 @@ fn a_bad_credential_never_falls_back_to_loopback_access() {
     for fields in [
         "",
         "Host: localhost\r\n",
+        &host,
         &host.repeat(2),
         "Host: app.test:2682\r\n",
     ] {
@@ -162,6 +157,7 @@ fn a_bad_credential_never_falls_back_to_loopback_access() {
         "",
         "Basic unused",
         "Bearer",
+        "Bearer unused",
         "bearer unused",
         "Bearer  unused",
         "Bearer Unused",
@@ -202,29 +198,13 @@ fn a_bad_credential_never_falls_back_to_loopback_access() {
     );
     api_error(&post(&url, web), 400, "key_in_url");
     assert!(post("", &format!("{web}{auth}")).contains("multipart"));
-    assert!(post("", "Authorization: Bearer unused\r\n").contains("multipart"));
+    assert!(post("", &auth).contains("multipart"));
 }
 
 #[test]
 fn a_sender_already_uploading_receives_the_complete_access_error() {
-    let cache = cache();
-    let door = offline(&cache);
-    let network = at_lan(&cache);
-    let link = &network.links.here;
-    fs::remove_dir_all(cache).unwrap();
-    let here = address(&door.links.here);
-    let data = [b'x'; 16 * 1024];
-    let auth = "Authorization: Bearer wrong\r\n";
-    for (host, query, header, status, code) in [
-        (here, "", auth, 401, "invalid_api_key"),
-        (here, "?key=wrong", auth, 400, "ambiguous_credentials"),
-        (here, "?k%65y=", "", 400, "key_in_url"),
-        (address(link), "", auth, 403, "tls_required"),
-    ] {
-        let mut upload = TcpStream::connect(host).unwrap();
-        upload
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+    fn send(mut upload: impl Read + Write, host: &str, query: &str, header: &str) -> String {
+        let data = [b'x'; 16 * 1024];
         let request = format!(
             "POST /v1/audio/transcriptions{query} HTTP/1.1\r\nHost: {host}\r\n\
              Origin: null\r\n{header}Content-Length: {}\r\n\r\n",
@@ -239,6 +219,24 @@ fn a_sender_already_uploading_receives_the_complete_access_error() {
         // Read through EOF so a reset cannot masquerade as a complete HTTP response.
         let mut reply = String::new();
         upload.read_to_string(&mut reply).unwrap();
+        reply
+    }
+
+    let cache = cache();
+    let door = offline(&cache);
+    let network = at_lan(&cache);
+    fs::remove_dir_all(cache).unwrap();
+    let link = &door.links.here;
+    let auth = "Authorization: Bearer wrong\r\n";
+    for (query, header, status, code) in [
+        ("", auth, 401, "invalid_api_key"),
+        ("?key=wrong", auth, 400, "ambiguous_credentials"),
+        ("?k%65y=", "", 400, "key_in_url"),
+    ] {
+        let reply = send(local_tls(link), address(link), query, header);
         api_error(&reply, status, code);
+    }
+    for host in [address(link), address(&network.links.here)] {
+        api_error(&send(connect(host), host, "", auth), 403, "tls_required");
     }
 }
