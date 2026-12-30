@@ -49,7 +49,7 @@ On a Mac with Apple silicon or a Windows PC, open BouBou. From the CLI on those 
 | Transcribe a recording | `POST /v1/audio/transcriptions` | Text |
 | Read text in a built-in or [reference voice](server/README.md#voice-cloning) | `POST /v1/audio/speech` | WAV or PCM audio |
 | Find speech in a recording | `POST /v1/audio/detections` | Speech intervals |
-| Ask a text question, use tools or talk by voice | [`WebSocket /v1/realtime`](server/README.md#realtime) | Text, proposed calls or audio |
+| Ask a text question, use tools or talk by voice | [`WebSocket /v1/realtime`](server/realtime/README.md) | Text, proposed calls or audio |
 
 Use the [Node example](server/examples/README.md) to check the host and prepare a built-in or pinned model before sending content.
 
@@ -79,7 +79,7 @@ curl -fsS http://127.0.0.1:2682/v1/audio/speech \
 
 </details>
 
-Choose the models independently for each [Realtime connection](server/README.md#realtime). A text chat needs only `llm`. Here is a voice connection with all three stages.
+Choose the models independently for each [Realtime connection](server/realtime/README.md). A text chat needs only `llm`. Here is a voice connection with all three stages.
 
 ```text
 ws://127.0.0.1:2682/v1/realtime?stt=whisper-base&llm=Qwen3.5-4B-Q4_K_M&tts=pocket-tts:english_2026-10

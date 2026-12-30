@@ -67,6 +67,35 @@ fn refused(response: &str, param: &str, code: &str) {
 }
 
 #[test]
+fn reject_the_wrong_media_before_inviting_an_upload() {
+    let cache = cache();
+    let door = offline(&cache);
+    let link = &door.links.here;
+    for (path, kind) in [
+        ("/v1/audio/transcriptions", "application/json"),
+        ("/v1/audio/detections", "application/json"),
+        (CHECK, "multipart/form-data; boundary=x"),
+    ] {
+        let reply = request(
+            link,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+             Content-Type: {kind}\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n",
+                address(link),
+                key(link)
+            ),
+        );
+        refused(&reply, "Content-Type", "invalid_request");
+        assert_eq!(
+            reply.contains("\r\nx-should-retry: false\r\n"),
+            path != CHECK
+        );
+    }
+    drop(door);
+    fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn there_is_no_phone_page() {
     let cache = cache();
     let door = offline(&cache);
@@ -216,6 +245,37 @@ fn a_conversation_selects_its_stages_before_the_upgrade() {
     }
     drop(door);
     fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn upgrade_keeps_the_first_frame_buffered_with_the_headers() -> Result<()> {
+    use tungstenite::{Message, protocol::WebSocketConfig};
+
+    let cache = cache();
+    let door = offline(&cache);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let _client = TcpStream::connect(listener.local_addr()?)?;
+    let socket = listener.accept()?.0;
+    let head = format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}\r\n");
+    let mut headers = [httparse::EMPTY_HEADER; 8];
+    let mut parsed = httparse::Request::new(&mut headers);
+    parsed.parse(head.as_bytes())?.unwrap();
+    let desk = door.desk.upgrade().unwrap();
+    let request = Request {
+        desk: &desk,
+        socket: &socket,
+        parsed: &parsed,
+        // A masked client text frame, already consumed by the HTTP read.
+        early: b"\x81\x82\x00\x00\x00\x00hi",
+        query: "",
+        cors: "",
+    };
+    let mut page = request.upgrade(&socket, WebSocketConfig::default())?;
+    assert_eq!(page.read()?, Message::Text("hi".into()));
+    drop(desk);
+    drop(door);
+    fs::remove_dir_all(cache)?;
+    Ok(())
 }
 
 #[test]

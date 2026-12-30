@@ -1,5 +1,7 @@
 use super::*;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(unix)]
+use base64::engine::general_purpose::STANDARD;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 fn get(link: &str, path: &str) -> String {
     request(

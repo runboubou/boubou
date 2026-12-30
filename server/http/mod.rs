@@ -1,17 +1,21 @@
 //! One authenticated HTTP and WebSocket gateway for Desktop and the CLI.
 //! Runtime resolves each request and owns the selected models and sessions.
 
-use crate::{MAX_HEADERS, MAX_HTTP_HEAD, MAX_INPUT_CHARS, MAX_REQUESTS, Stream, receive, same};
+use crate::{
+    Apis,
+    routes::{GENERATE, Route},
+};
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use boubou_runtime::Runtime;
+use response::content_post;
+pub(crate) use response::{Refusal, chunk, finish, record};
 #[cfg(unix)]
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 #[cfg(any(unix, test))]
 use std::net::Ipv4Addr;
 use std::{
+    borrow::Cow,
     cell::RefCell,
-    collections::HashSet,
     io::{self, ErrorKind, Read, Write},
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::Path,
@@ -23,22 +27,41 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(test)]
-use std::{
-    fs,
-    sync::mpsc::{self, Receiver},
-};
-use tungstenite::http::{HeaderName, uri::Authority};
+use std::{fs, sync::mpsc};
 
 mod access;
 #[cfg(unix)]
 mod credentials;
-mod form;
+pub(crate) mod form;
 #[cfg(unix)]
 mod names;
-mod requests;
+mod response;
 mod upload;
+pub(crate) mod websocket;
 #[cfg(windows)]
 mod windows;
+
+/// Bound the initial request.
+const MAX_HTTP_HEAD: usize = 8192;
+/// Header fields in one request head.
+const MAX_HEADERS: usize = 64;
+/// Connections answered at once. Beyond this, a new connection is closed unread.
+const MAX_REQUESTS: usize = 32;
+/// A plain or TLS connection.
+pub(crate) trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
+/// An empty slice means no data yet. EOF ends the request.
+fn receive<'a>(from: &mut impl Read, buffer: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
+    match from.read(buffer) {
+        Ok(0) => Ok(None),
+        Ok(read) => Ok(Some(&buffer[..read])),
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Ok(Some(&[]))
+        }
+        Err(error) => Err(error),
+    }
+}
 
 /// Lets a web page from any site read an answer.
 const ANY_SITE: &str = "Access-Control-Allow-Origin: *\r\n";
@@ -46,21 +69,18 @@ const API_CORS: &str = "Access-Control-Allow-Origin: *\r\n\
                         Access-Control-Expose-Headers: Allow, Boubou-Backend, Boubou-Voice, WWW-Authenticate, x-should-retry\r\n";
 /// The largest incoming WebSocket message on /v1/realtime. Far above a 20 ms
 /// frame or a playback report.
-const MAX_MESSAGE: usize = 1 << 16;
-const WAITING: Duration = Duration::from_millis(20);
+pub(crate) const MAX_MESSAGE: usize = 1 << 16;
+pub(crate) const NDJSON: &str = "application/x-ndjson";
+pub(crate) const WAITING: Duration = Duration::from_millis(20);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the listener looks for a new connection, and so the most it delays one.
-const ADMITTING: Duration = Duration::from_millis(5);
+pub(crate) const ADMITTING: Duration = Duration::from_millis(5);
 /// How long admitted requests have to finish their responses after cancellation.
 const LEAVING: Duration = Duration::from_secs(1);
 /// Allow the gateway to finish draining and send its last responses on desktop quit.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(DRAIN.as_secs() + LEAVING.as_secs() + 1);
 /// Time for active uploads and model jobs to finish before cancellation.
 const DRAIN: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
-/// Prepares files with local approval. Only the desktop host offers it.
-const PREPARE: &str = "/v1/models/prepare";
-const CHECK: &str = "/v1/models/check";
-pub(crate) const GENERATE: &str = "/api/generate";
 /// Preparations can wait for a long time. Keep most connections for other requests.
 const MAX_PREPARATIONS: usize = MAX_REQUESTS / 4;
 
@@ -85,55 +105,100 @@ impl Desk {
     fn closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
     }
+}
+
+pub(crate) struct Request<'a, 'h> {
+    desk: &'a Desk,
+    socket: &'a TcpStream,
+    parsed: &'a httparse::Request<'h, 'h>,
+    early: &'a [u8],
+    query: &'a str,
+    cors: &'static str,
+}
+
+pub(crate) struct Working<'a>(&'a AtomicUsize);
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Request<'_, '_> {
+    pub(crate) fn runtime(&self) -> &Runtime {
+        &self.desk.runtime
+    }
+
+    pub(crate) fn apis(&self) -> Apis {
+        self.desk.apis
+    }
 
     /// Someone at this computer must be able to approve a download asked for from it.
-    fn prepares(&self) -> bool {
+    pub(crate) fn prepares(&self) -> bool {
         #[cfg(unix)]
-        let local = self.identity.is_none();
+        let local = self.desk.identity.is_none();
         #[cfg(windows)]
         let local = true;
-        local && self.runtime.is_desktop()
+        local && self.runtime().is_desktop()
     }
 
-    /// The operation this host registers at `path`, with its method.
-    fn route(&self, path: &str) -> Option<(&'static str, Route)> {
-        match path {
-            "/v1/audio/detections" if self.apis.detection => Some(("POST", Route::Detections)),
-            PREPARE if self.prepares() => Some(("POST", Route::Prepare)),
-            CHECK if !self.runtime.is_desktop() => Some(("POST", Route::Check)),
-            _ => Route::at(path),
+    pub(crate) fn closing(&self) -> &AtomicBool {
+        &self.desk.closing
+    }
+
+    pub(crate) fn cancelled(&self) -> &AtomicBool {
+        &self.desk.cancelled
+    }
+
+    /// A LAN request can authenticate in the URL. Never forward that credential.
+    pub(crate) fn options(&self) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+        form_urlencoded::parse(self.query.as_bytes()).filter(|(key, _)| key != "key")
+    }
+
+    // Register before checking admission so shutdown either waits for us or refuses us.
+    pub(crate) fn begin(&self) -> Option<Working<'_>> {
+        self.desk.working.fetch_add(1, Ordering::SeqCst);
+        (!self.desk.closing()).then_some(Working(&self.desk.working))
+    }
+
+    /// Counts a preparation, or refuses one more than the limit.
+    pub(crate) fn reserve(&self) -> Option<Working<'_>> {
+        let before = self.desk.preparing.fetch_add(1, Ordering::SeqCst);
+        let slot = Working(&self.desk.preparing);
+        (before < MAX_PREPARATIONS).then_some(slot)
+    }
+
+    pub(crate) fn upload(
+        &self,
+        client: &mut impl Stream,
+        route: Route,
+    ) -> Result<(form::Content<'_>, Vec<u8>), Refusal> {
+        upload::collect(
+            route,
+            self.parsed,
+            client,
+            self.socket,
+            self.early,
+            self.closing(),
+        )
+    }
+
+    pub(crate) fn finish_refusal(&self) {
+        if self.parsed.method == Some("POST") {
+            let _ = finish_refused_upload(self.socket);
         }
     }
-}
 
-/// The public operations selected with `--apis`.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct Apis {
-    pub generation: bool,
-    pub speech: bool,
-    pub transcription: bool,
-    pub detection: bool,
-    pub realtime: bool,
-}
-
-impl Apis {
-    pub(crate) const ALL: Self = Self {
-        generation: true,
-        speech: true,
-        transcription: true,
-        detection: true,
-        realtime: true,
-    };
-
-    fn offers(self, route: &Route) -> bool {
-        match route {
-            Route::Generate => self.generation,
-            Route::Voices => self.speech || self.realtime,
-            Route::Speech => self.speech,
-            Route::Transcriptions => self.transcription,
-            Route::Realtime => self.realtime,
-            _ => true,
+    /// Reject before upload. Saturated setup slots must release connections promptly.
+    pub(crate) fn reject(&self, stream: &mut impl Write, reason: Refusal) -> Result<()> {
+        let busy = reason == Refusal::Busy;
+        self.refuse(stream, reason)?;
+        if busy {
+            let _ = discard_upload(self.socket, LEAVING);
+        } else {
+            self.finish_refusal();
         }
+        Ok(())
     }
 }
 
@@ -173,8 +238,6 @@ impl Drop for Connection {
         self.0.connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
-
-pub use crate::DEFAULT_PORT;
 
 /// A service listens on loopback unless LAN access was explicitly requested.
 pub struct Options {
@@ -451,7 +514,7 @@ fn admit(
 /// traffic away from a wildcard listener, even after it has started serving.
 #[cfg(unix)]
 fn listen(port: u16, network: Option<Ipv4Addr>) -> io::Result<Vec<TcpListener>> {
-    if port != 0 && !crate::local::vacant(port) {
+    if port != 0 && !crate::host::vacant(port) {
         return Err(ErrorKind::AddrInUse.into());
     }
     let mut listeners = vec![TcpListener::bind((Ipv4Addr::LOCALHOST, port))?];
@@ -511,154 +574,6 @@ fn accept_from(stream: TcpStream, peer: IpAddr, local: SocketAddr, desk: &Arc<De
     Ok(())
 }
 
-/// Every API operation. [`Route::at`] lists those that every host offers.
-enum Route {
-    Capabilities,
-    Models,
-    Prepare,
-    Check,
-    Generate,
-    Voices,
-    Speech,
-    Transcriptions,
-    Detections,
-    Realtime,
-}
-
-impl Route {
-    fn at(path: &str) -> Option<(&'static str, Self)> {
-        match path {
-            "/v1/capabilities" => Some(("GET", Self::Capabilities)),
-            "/v1/models" => Some(("GET", Self::Models)),
-            GENERATE => Some(("POST", Self::Generate)),
-            "/v1/audio/voices" => Some(("GET", Self::Voices)),
-            "/v1/audio/speech" => Some(("POST", Self::Speech)),
-            "/v1/audio/transcriptions" => Some(("POST", Self::Transcriptions)),
-            "/v1/realtime" => Some(("GET", Self::Realtime)),
-            _ => None,
-        }
-    }
-
-    /// Check the handshake before preparing any model.
-    fn accepts_upgrade(&self, request: &httparse::Request<'_, '_>) -> bool {
-        let fields = |name: &'static str| {
-            request
-                .headers
-                .iter()
-                .filter(move |h| h.name.eq_ignore_ascii_case(name))
-                .map(|h| h.value)
-        };
-        let connection = fields("Connection")
-            .flat_map(|value| value.split(|&byte| byte == b','))
-            .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
-        let one = |name| {
-            let mut fields = fields(name);
-            let value = fields.next()?;
-            fields.next().is_none().then_some(value)
-        };
-        if !matches!(self, Self::Realtime) {
-            // Some native clients offer HTTP/2 on every request. Keep using HTTP/1.1.
-            let http = match fields("Upgrade").next() {
-                None => !connection,
-                Some(_) => {
-                    connection && one("Upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"h2c"))
-                }
-            };
-            return http
-                && !request
-                    .headers
-                    .iter()
-                    .any(|h| h.name.to_ascii_lowercase().starts_with("sec-websocket-"));
-        }
-        request.version == Some(1)
-            && connection
-            && one("Host").is_some_and(|host| {
-                Authority::try_from(host).is_ok_and(|address| {
-                    !host.contains(&b'@')
-                        && !address.host().is_empty()
-                        && (address.host() == address.as_str() || address.port_u16().is_some())
-                })
-            })
-            && one("Upgrade").is_some_and(|value| value.eq_ignore_ascii_case(b"websocket"))
-            && one("Sec-WebSocket-Version") == Some(b"13")
-            && one("Sec-WebSocket-Key").is_some_and(|key| {
-                key.len() == 24 && STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 16)
-            })
-            && valid_protocols(request.headers)
-            && fields("Sec-WebSocket-Extensions").all(valid_extensions)
-    }
-}
-
-const KEY_PROTOCOL: &str = "openai-insecure-api-key.";
-
-fn protocols<'a>(headers: &'a [httparse::Header<'_>]) -> impl Iterator<Item = &'a str> {
-    headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("Sec-WebSocket-Protocol"))
-        .flat_map(|h| h.value.split(|&byte| byte == b','))
-        .map(|name| str::from_utf8(name.trim_ascii()).unwrap_or_default())
-}
-
-fn valid_protocols(headers: &[httparse::Header<'_>]) -> bool {
-    let mut names = HashSet::new();
-    let mut keyed = false;
-    for name in protocols(headers) {
-        if !token(name.as_bytes()) {
-            return false;
-        }
-        if name.starts_with(KEY_PROTOCOL) {
-            // Count repeated key offers with the other credentials after upgrade validation.
-            keyed = true;
-        } else if name.eq_ignore_ascii_case("openai-insecure-api-key")
-            || name.to_ascii_lowercase().starts_with(KEY_PROTOCOL)
-            || !names.insert(name)
-        {
-            return false;
-        }
-    }
-    !keyed || names.contains("realtime")
-}
-
-// Field names and WebSocket offers use the same HTTP token grammar.
-fn token(value: &[u8]) -> bool {
-    HeaderName::from_bytes(value).is_ok()
-}
-
-fn valid_extensions(field: &[u8]) -> bool {
-    // RFC 6455 §9.1 requires even a quoted value to be a token after unescaping.
-    // A comma or semicolon can therefore only separate offers or parameters.
-    field.split(|&b| b == b',').all(|offer| {
-        let mut parts = offer.split(|&b| b == b';').map(<[u8]>::trim_ascii);
-        token(parts.next().unwrap())
-            && parts.all(|param| {
-                let Some(eq) = param.iter().position(|&b| b == b'=') else {
-                    return token(param);
-                };
-                if !token(param[..eq].trim_ascii()) {
-                    return false;
-                }
-                match param[eq + 1..].trim_ascii() {
-                    [b'"', quoted @ .., b'"'] => {
-                        let mut bytes = quoted.iter().copied();
-                        let mut value = Vec::new();
-                        while let Some(byte) = bytes.next() {
-                            if byte == b'\\' {
-                                let Some(escaped) = bytes.next() else {
-                                    return false;
-                                };
-                                value.push(escaped);
-                            } else {
-                                value.push(byte);
-                            }
-                        }
-                        token(&value)
-                    }
-                    value => token(value),
-                }
-            })
-    })
-}
-
 /// Permit known SDK headers without reflecting arbitrary names from a preflight.
 fn preflight(stream: &mut impl Write, method: &str) -> Result<()> {
     write!(
@@ -677,209 +592,12 @@ fn preflight(stream: &mut impl Write, method: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq)]
-enum Refusal {
-    NotFound,
-    /// A known API path without its `/v1` prefix.
-    NoPrefix,
-    Method(&'static str),
-    Upgrade,
-    Framing,
-    ContentType,
-    /// The request head is over [`MAX_HTTP_HEAD`] bytes or [`MAX_HEADERS`] fields.
-    LongHead,
-    TlsRequired,
-    LocalOnly,
-    KeyInUrl,
-    InvalidKey,
-    AmbiguousCredentials,
-    NotSelected,
-    Busy,
-    BodyTooLarge,
-    UploadTimeout,
-    RunnerUnavailable,
-    ShuttingDown,
-}
-
-impl Refusal {
-    fn details(&self) -> (&'static str, serde_json::Value) {
-        let (status, code, message) = match self {
-            Self::NotFound => (
-                "404 Not Found",
-                "not_found",
-                "Check the API path and access key.",
-            ),
-            Self::NoPrefix => (
-                "404 Not Found",
-                "not_found",
-                "Start API paths with /v1, as in /v1/capabilities.",
-            ),
-            Self::Method(_) => (
-                "405 Method Not Allowed",
-                "method_not_allowed",
-                "Use the method in the Allow header.",
-            ),
-            Self::Upgrade => (
-                "400 Bad Request",
-                "invalid_request",
-                "Use a WebSocket client for /v1/realtime and HTTP for other routes.",
-            ),
-            Self::LongHead => (
-                "400 Bad Request",
-                "invalid_request",
-                "Send a request head of at most 8 KiB with at most 64 header fields.",
-            ),
-            Self::ContentType => (
-                "400 Bad Request",
-                "invalid_request",
-                "Use multipart/form-data with a valid boundary for files. Send other requests as application/json.",
-            ),
-            Self::Framing => (
-                "400 Bad Request",
-                "invalid_request",
-                "Send each upload header once and use Content-Length or a valid HTTP/1.1 chunked body.",
-            ),
-            Self::TlsRequired => (
-                "403 Forbidden",
-                "tls_required",
-                "Use HTTPS or WSS to connect over the network.",
-            ),
-            Self::LocalOnly => (
-                "403 Forbidden",
-                "invalid_request",
-                "Use the local service address.",
-            ),
-            Self::KeyInUrl => (
-                "400 Bad Request",
-                "key_in_url",
-                "Remove the key from the URL. Use a Bearer header or a Realtime browser offer.",
-            ),
-            Self::InvalidKey => (
-                "401 Unauthorized",
-                "invalid_api_key",
-                "Use the API key from the file named by boubou serve.",
-            ),
-            Self::AmbiguousCredentials => (
-                "400 Bad Request",
-                "ambiguous_credentials",
-                "Send the API key only once.",
-            ),
-            Self::NotSelected => (
-                "400 Bad Request",
-                "invalid_request",
-                "This service was started without this operation. Restart boubou serve with it in --apis, or without --apis.",
-            ),
-            Self::Busy => (
-                "409 Conflict",
-                "busy",
-                "Wait for the current request or conversation to finish.",
-            ),
-            Self::BodyTooLarge => (
-                "413 Content Too Large",
-                "body_too_large",
-                "Send at most 64 KiB of JSON or 26 MiB of multipart data.",
-            ),
-            Self::UploadTimeout => (
-                "408 Request Timeout",
-                "upload_timeout",
-                "The upload stopped for 30 seconds before it was complete.",
-            ),
-            Self::RunnerUnavailable => (
-                "503 Service Unavailable",
-                "runner_unavailable",
-                "The model worker is unavailable. Try again later.",
-            ),
-            Self::ShuttingDown => (
-                "503 Service Unavailable",
-                "shutting_down",
-                "boubou serve is stopping. An inference request may already have been processed. Do not repeat it automatically.",
-            ),
-        };
-        let param = matches!(self, Self::ContentType).then_some("Content-Type");
-        let kind = match self {
-            Self::TlsRequired | Self::LocalOnly => "permission_error",
-            Self::InvalidKey => "authentication_error",
-            Self::Busy => "conflict_error",
-            Self::RunnerUnavailable | Self::ShuttingDown => "server_error",
-            _ => "invalid_request_error",
-        };
-        (
-            status,
-            serde_json::json!({
-                "message":message, "type":kind, "param":param, "code":code
-            }),
-        )
-    }
-
-    fn send(
-        self,
-        stream: &mut impl Write,
-        cors: &str,
-        request: &httparse::Request<'_, '_>,
-    ) -> Result<()> {
-        let (status, error) = self.details();
-        let headers = match self {
-            Self::Method(method) => format!("{cors}Allow: {method}\r\n"),
-            Self::InvalidKey => format!("{cors}WWW-Authenticate: Bearer\r\n"),
-            _ => cors.into(),
-        };
-        let body = (request.method != Some("HEAD"))
-            .then(|| serde_json::json!({"error":error}).to_string());
-        respond(
-            stream,
-            request,
-            status,
-            "application/json",
-            &headers,
-            body.as_deref(),
-        )
-    }
-}
-
-/// Whether a request may upload audio or text, including an audio path missing `/v1`.
-/// An oversized POST target may be refused before its path is available.
-fn content_post(request: &httparse::Request<'_, '_>) -> bool {
-    request.method == Some("POST")
-        && request.path.is_none_or(|target| {
-            let path = target.split('?').next().unwrap();
-            let path = path.strip_prefix("/v1").unwrap_or(path);
-            path == GENERATE || path.starts_with("/audio/")
-        })
-}
-
-fn respond(
-    stream: &mut impl Write,
-    request: &httparse::Request<'_, '_>,
-    status: &str,
-    kind: &str,
-    headers: &str,
-    body: Option<&str>,
-) -> Result<()> {
-    // Clients can replay the entire upload even before 100 Continue.
-    let retry = if !status.starts_with('2') && content_post(request) {
-        "x-should-retry: false\r\n"
-    } else {
-        ""
-    };
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nCache-Control: no-store\r\n{headers}{retry}Connection: close\r\n"
-    )?;
-    if let Some(body) = body {
-        write!(stream, "Content-Length: {}\r\n\r\n{body}", body.len())?;
-    } else {
-        stream.write_all(b"\r\n")?;
-    }
-    stream.flush()?;
-    Ok(())
-}
-
 /// Handles one request. `socket` is the TCP connection underneath `stream`.
 fn answer(
     mut stream: impl Stream + 'static,
     socket: &TcpStream,
     transport: Transport,
-    desk: &Arc<Desk>,
+    desk: &Desk,
 ) -> Result<()> {
     ensure!(trusted(transport.peer), "Not from here");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -912,30 +630,29 @@ fn answer(
         .headers
         .iter()
         .any(|h| h.name.eq_ignore_ascii_case("Origin"));
+    let request = Request {
+        desk,
+        socket,
+        parsed: &parsed,
+        early: &request[head..],
+        query,
+        cors: if page { API_CORS } else { "" },
+    };
     if path == GENERATE || path == "/v1" || path.starts_with("/v1/") {
-        let cors = if page { API_CORS } else { "" };
-        let is_post = method == "POST";
-        let refuse = |reason: Refusal, stream| {
-            reason.send(stream, cors, &parsed)?;
-            if is_post {
-                let _ = finish_refused_upload(socket);
-            }
-            Ok(())
-        };
         if cfg!(windows) && !access::local_address(parsed.headers, &transport) {
-            return refuse(Refusal::LocalOnly, &mut stream);
+            return request.reject(&mut stream, Refusal::LocalOnly);
         }
-        let Some((expected, route)) = desk.route(path) else {
-            return refuse(Refusal::NotFound, &mut stream);
+        let Some((expected, route)) = request.route(path) else {
+            return request.reject(&mut stream, Refusal::NotFound);
         };
         if method == "OPTIONS" {
             return preflight(&mut stream, expected);
         }
         if method != expected {
-            return refuse(Refusal::Method(expected), &mut stream);
+            return request.reject(&mut stream, Refusal::Method(expected));
         }
         if !route.accepts_upgrade(&parsed) {
-            return refuse(Refusal::Upgrade, &mut stream);
+            return request.reject(&mut stream, Refusal::Upgrade);
         }
 
         if let Err(reason) = access::authorize(
@@ -945,25 +662,18 @@ fn answer(
             &desk.key,
             desk.require_key,
         ) {
-            return refuse(reason, &mut stream);
+            return request.reject(&mut stream, reason);
         }
-        if !desk.apis.offers(&route) {
-            return refuse(Refusal::NotSelected, &mut stream);
+        if !desk.apis.offers(route) {
+            return request.reject(&mut stream, Refusal::NotSelected);
         }
         if desk.closing() {
-            return refuse(Refusal::ShuttingDown, &mut stream);
+            return request.reject(&mut stream, Refusal::ShuttingDown);
         }
-        return requests::Request {
-            desk,
-            socket,
-            parsed: &parsed,
-            early: &request[head..],
-            cors,
-        }
-        .handle(stream, path, query, route);
+        return request.handle(stream, route);
     }
 
-    let known = desk.route(&format!("/v1{path}")).is_some();
+    let known = request.route(&format!("/v1{path}")).is_some();
     let content = content_post(&parsed);
     let cors = match page {
         true if known && content => API_CORS,

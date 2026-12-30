@@ -316,7 +316,9 @@ fn starts_at_the_same_time_agree_on_the_key_and_the_certificate() {
 
 /// A stand-in for the names service: `authority` certifies what each request asks for,
 /// once the request is checked the way the service checks it. Counts the requests.
-fn names_service(authority: rcgen::Issuer<'static, rcgen::KeyPair>) -> (String, Receiver<()>) {
+fn names_service(
+    authority: rcgen::Issuer<'static, rcgen::KeyPair>,
+) -> (String, mpsc::Receiver<()>) {
     use rcgen::PublicKeyData;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

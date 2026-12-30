@@ -1,16 +1,27 @@
 //! One prompt per request. A complete stream ends with a terminal record.
-use super::{native::chunk, *};
-use boubou_runtime::{InferenceError, generation::Finish};
+use crate::http::{NDJSON, Refusal, Request, Stream, finish, record};
+use anyhow::Result;
+use boubou_runtime::{
+    InferenceError, activity,
+    generation::Finish,
+    models::catalog::{Model, Unsupported},
+};
+use serde_json::{Map, Value, json};
 
 impl Request<'_, '_> {
-    pub(super) fn generate(&self, mut client: impl Stream, data: Value) -> Result<()> {
-        let Some(model) = data["model"].as_str().filter(|s| !s.trim().is_empty()) else {
+    pub(crate) fn generate(
+        &self,
+        mut client: impl Stream,
+        fields: &Map<String, Value>,
+    ) -> Result<()> {
+        let text_field = |name: &str| fields.get(name).and_then(Value::as_str);
+        let Some(model) = text_field("model").filter(|s| !s.trim().is_empty()) else {
             return self.bad(&mut client, "model", "Specify a generation model.");
         };
-        let Some(prompt) = data["prompt"].as_str() else {
+        let Some(prompt) = text_field("prompt") else {
             return self.bad(&mut client, "prompt", "Send one nonblank prompt.");
         };
-        for (name, value) in data.as_object().unwrap() {
+        for (name, value) in fields {
             let valid = match name.as_str() {
                 "model" | "prompt" => true,
                 "backend" => value.as_str().is_some_and(|s| !s.trim().is_empty()),
@@ -21,19 +32,22 @@ impl Request<'_, '_> {
                 return self.bad(&mut client, name, "Unsupported generation option or value.");
             }
         }
-        let backend = data["backend"].as_str();
-        let binding = match self.desk.runtime.resolve_id("generation", model, backend) {
+        let backend = text_field("backend");
+        let binding = match self.runtime().resolve_id("generation", model, backend) {
             Ok(Model::Generation(binding)) => binding,
             Ok(_) => return self.unsupported(&mut client, Unsupported::Model),
             Err(error) => return self.unsupported(&mut client, error),
         };
         let Some(_working) = self.begin() else {
-            return Refusal::ShuttingDown.send(&mut client, self.cors, self.parsed);
+            return self.refuse(&mut client, Refusal::ShuttingDown);
         };
-        let streaming = data["stream"] != false;
+        let streaming = fields
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         self.transfer(client, |output, check| {
             let mut response = String::new();
-            let finish = self.desk.runtime.generate_text(
+            let result = self.runtime().generate_text(
                 &binding,
                 prompt,
                 |part| {
@@ -43,21 +57,15 @@ impl Request<'_, '_> {
                     }
                     let _delivery = activity::processing();
                     if !output.started {
-                        write!(
-                            output,
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\
-                             Cache-Control: no-store\r\n{}Boubou-Backend: {}\r\n\
-                             Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-                            self.cors, binding.backend
-                        )?;
+                        self.start(output, NDJSON, Some(binding.backend), None, None)?;
                     }
-                    let record = json!({"model":model, "response":part, "done":false});
-                    chunk(output, format!("{record}\n").as_bytes())?;
+                    let delta = json!({"model":model, "response":part, "done":false});
+                    record(output, &delta)?;
                     Ok(())
                 },
-                &|| check(&self.desk.cancelled),
+                &|| check(self.cancelled()),
             );
-            let reason = match finish {
+            let reason = match result {
                 Ok(Finish::Stop) => "stop",
                 Ok(Finish::Length) => "length",
                 Ok(_) => return Err(InferenceError::Failed.into()),
@@ -77,8 +85,8 @@ impl Request<'_, '_> {
                 json!({"model":model, "response":response, "done":true, "done_reason":reason});
             if streaming {
                 let _delivery = activity::processing();
-                chunk(output, format!("{done}\n").as_bytes())?;
-                chunk(output, &[])?;
+                record(output, &done)?;
+                finish(output)?;
                 Ok(())
             } else {
                 self.complete(

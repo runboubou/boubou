@@ -134,7 +134,7 @@ pub fn main() -> ExitCode {
     let api = thread::Builder::new()
         .name("local service".into())
         .spawn(move || {
-            if boubou_server::local::desktop(&folder, runtime, &flag).is_err() {
+            if boubou_server::desktop(&folder, runtime, &flag).is_err() {
                 boubou_runtime::trace::trace("local_server_failed", format_args!(""));
                 tray::activity().set_listener(Listener::Failed);
             }

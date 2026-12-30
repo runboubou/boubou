@@ -1,6 +1,6 @@
 // Send one prompt or recording to a trusted BouBou host. Needs Node 22.18 or later. Reads BOUBOU_KEY.
-// node client.mjs http://127.0.0.1:2682 transcribe stt.json sample.wav
-// node client.mjs http://127.0.0.1:2682 generate writer.json "Explain gravity"
+// node client.mjs http://127.0.0.1:2682 generate qwen3.5:2b "Explain gravity"
+// node client.mjs http://127.0.0.1:2682 transcribe "@stt.json" sample.wav
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
@@ -46,7 +46,7 @@ function parse(reply) {
 }
 
 function select(record) {
-  if (typeof record === "string" && record.trim() && !/^b[bd]1\./.test(record)) return { id: record };
+  if (typeof record === "string" && record && record.trim() === record && !/^b[bd]1\.|[@/\\]/.test(record)) return { id: record };
   const { id, pin } = record ?? {};
   if (typeof pin !== "string" || !pin.startsWith("bb1.") ||
       id !== `bd1.${createHash("sha256").update(pin).digest("base64url")}`) {
@@ -208,16 +208,23 @@ export function createClient(address, { key, signal, onState } = {}) {
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
-  const [address, method, file, input] = args;
+  const [address, method, model, input] = args;
   if (args.length !== 4 || !["transcribe", "generate"].includes(method) || !input) {
-    console.error("Usage: node client.mjs ADDRESS transcribe|generate RECORD.json RECORDING|PROMPT");
+    console.error("Usage: node client.mjs ADDRESS transcribe|generate MODEL|@RECORD.json RECORDING|PROMPT");
     process.exit(2);
   }
   const onState = (state) => console.error(state === "awaiting_approval" ? "Approve the download in BouBou." : state);
   try {
     const client = createClient(address, { key: process.env.BOUBOU_KEY, onState });
+    let record = model;
+    if (model.startsWith("@")) {
+      const { id, pin } = JSON.parse(await readFile(model.slice(1), "utf8"));
+      record = { id, pin }; // A name saved in a file is not a record.
+    } else if (/\.json$/i.test(model)) {
+      throw new TypeError("Use @file.json to read a model record.");
+    }
     const content = method === "transcribe" ? await readFile(input) : input;
-    const reply = await client[method](JSON.parse(await readFile(file, "utf8")), content);
+    const reply = await client[method](record, content);
     console.log(reply.text ?? reply.response);
     if (reply.done_reason === "length") console.error("The reply reached its length limit.");
   } catch (error) {

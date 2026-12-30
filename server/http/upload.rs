@@ -1,7 +1,6 @@
 //! Bound each upload independently of the model's inference deadline.
 use super::form::{Content, content_type};
-use super::{CHECK, GENERATE, PREPARE, Refusal};
-use crate::{MAX_HTTP_HEAD, Stream, receive};
+use super::{MAX_HTTP_HEAD, Refusal, Route, Stream, receive};
 use std::{
     net::TcpStream,
     sync::atomic::{AtomicBool, Ordering},
@@ -14,8 +13,6 @@ const MAX_JSON: u64 = 64 * 1024;
 const MAX_MULTIPART: u64 = 26 * 1024 * 1024;
 /// How long an unfinished body may go without a byte from the client.
 pub(super) const UPLOAD_IDLE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
-
-const SPEECH: &str = "/v1/audio/speech";
 
 /// What follows the remaining payload bytes. Never pass chunk metadata through.
 enum Next {
@@ -74,7 +71,7 @@ fn head(request: &httparse::Request<'_, '_>) -> Option<Head> {
 
 /// Read exactly one unframed body before selecting or preparing models.
 pub(super) fn collect<'a>(
-    path: &str,
+    route: Route,
     request: &httparse::Request<'_, 'a>,
     stream: &mut impl Stream,
     socket: &TcpStream,
@@ -98,10 +95,12 @@ pub(super) fn collect<'a>(
         .ok()
         .and_then(content_type)
         .ok_or(Refusal::ContentType)?;
+    if !route.accepts(&kind) {
+        return Err(Refusal::ContentType);
+    }
     let limit = match kind {
-        Content::Json if matches!(path, SPEECH | PREPARE | CHECK | GENERATE) => MAX_JSON,
-        Content::Multipart(_) if !matches!(path, PREPARE | CHECK | GENERATE) => MAX_MULTIPART,
-        _ => return Err(Refusal::ContentType),
+        Content::Json => MAX_JSON,
+        Content::Multipart(_) => MAX_MULTIPART,
     };
     let mut body = Body::new(limit, remaining, next);
     if body.too_large() {
@@ -271,19 +270,17 @@ mod tests {
         thread,
     };
 
-    const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
-
     fn with_head<T>(
-        path: &str,
+        route: Route,
         fields: &str,
         f: impl FnOnce(&httparse::Request<'_, '_>) -> T,
     ) -> T {
-        let kind = if path == SPEECH {
+        let kind = if route == Route::Speech {
             "application/json"
         } else {
             "multipart/form-data; boundary=test"
         };
-        let head = format!("POST {path} HTTP/1.1\r\nContent-Type: {kind}\r\n{fields}\r\n");
+        let head = format!("POST / HTTP/1.1\r\nContent-Type: {kind}\r\n{fields}\r\n");
         let mut headers = [httparse::EMPTY_HEADER; 4];
         let mut request = httparse::Request::new(&mut headers);
         request.parse(head.as_bytes()).unwrap().unwrap();
@@ -291,7 +288,7 @@ mod tests {
     }
 
     fn body(fields: &str) -> Body {
-        with_head(SPEECH, fields, |request| {
+        with_head(Route::Speech, fields, |request| {
             let head = head(request).unwrap();
             Body::new(MAX_JSON, head.remaining, head.next)
         })
@@ -338,11 +335,11 @@ mod tests {
             client.write_all(b"c\r\n0\r\n\r\nextra").unwrap();
         });
         let fields = "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n";
-        let payload = with_head(TRANSCRIPTIONS, fields, |request| {
+        let payload = with_head(Route::Transcriptions, fields, |request| {
             let mut stream = socket.try_clone().unwrap();
             let early = b"2\r\nab\r\n1\r\n";
             collect(
-                TRANSCRIPTIONS,
+                Route::Transcriptions,
                 request,
                 &mut stream,
                 &socket,
@@ -359,10 +356,10 @@ mod tests {
     fn a_stopping_service_never_invites_a_body() {
         let (mut client, socket) = connected();
         let fields = "Content-Length: 2\r\nExpect: 100-continue\r\n";
-        let end = with_head(SPEECH, fields, |request| {
+        let end = with_head(Route::Speech, fields, |request| {
             let mut stream = socket.try_clone().unwrap();
             let stopping = AtomicBool::new(true);
-            collect(SPEECH, request, &mut stream, &socket, b"", &stopping).map(|_| ())
+            collect(Route::Speech, request, &mut stream, &socket, b"", &stopping).map(|_| ())
         });
         assert_eq!(end, Err(Refusal::ShuttingDown));
         drop(socket);
@@ -373,46 +370,46 @@ mod tests {
 
     #[test]
     fn collect_refuses_what_it_cannot_complete() {
-        for (path, fields, early, cancelled, expected) in [
+        for (route, fields, early, cancelled, expected) in [
             // A preparation takes no media.
-            (PREPARE, "", "", false, Refusal::ContentType),
+            (Route::Prepare, "", "", false, Refusal::ContentType),
             (
-                SPEECH,
+                Route::Speech,
                 "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n",
                 "",
                 false,
                 Refusal::Framing,
             ),
             (
-                SPEECH,
+                Route::Speech,
                 "Content-Length: 1\r\nContent-Length: 1\r\n",
                 "",
                 false,
                 Refusal::Framing,
             ),
             (
-                SPEECH,
+                Route::Speech,
                 "Content-Length: 65537\r\n",
                 "",
                 false,
                 Refusal::BodyTooLarge,
             ),
             (
-                SPEECH,
+                Route::Speech,
                 "Transfer-Encoding: chunked\r\n",
                 "10000\r\n",
                 false,
                 Refusal::Framing,
             ),
             (
-                SPEECH,
+                Route::Speech,
                 "Transfer-Encoding: chunked\r\n",
                 "10001\r\n",
                 false,
                 Refusal::BodyTooLarge,
             ),
             (
-                TRANSCRIPTIONS,
+                Route::Transcriptions,
                 "Transfer-Encoding: chunked\r\n",
                 "1A00001\r\n",
                 false,
@@ -420,14 +417,14 @@ mod tests {
             ),
             // The client left one byte short.
             (
-                SPEECH,
+                Route::Speech,
                 "Content-Length: 2\r\n",
                 "a",
                 false,
                 Refusal::Framing,
             ),
             (
-                SPEECH,
+                Route::Speech,
                 "Content-Length: 2\r\n",
                 "a",
                 true,
@@ -435,11 +432,11 @@ mod tests {
             ),
         ] {
             let (_, socket) = connected();
-            let end = with_head(path, fields, |request| {
+            let end = with_head(route, fields, |request| {
                 let mut stream = socket.try_clone().unwrap();
                 let cancelled = AtomicBool::new(cancelled);
                 collect(
-                    path,
+                    route,
                     request,
                     &mut stream,
                     &socket,

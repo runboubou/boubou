@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 
-pub(super) struct Form<'a> {
+pub(crate) struct Form<'a> {
     pub file: &'a [u8],
     /// Every other part, by name.
     pub fields: HashMap<&'a str, &'a str>,
 }
 
-pub(super) enum Content<'a> {
+pub(crate) enum Content<'a> {
     Json,
     Multipart(&'a str),
 }
@@ -32,7 +32,7 @@ pub(super) fn content_type(header: &str) -> Option<Content<'_>> {
 }
 
 /// A malformed part reports its field name as soon as it is known.
-pub(super) fn parse<'a>(boundary: &str, body: &'a [u8]) -> Result<Form<'a>, &'a str> {
+pub(crate) fn parse<'a>(boundary: &str, body: &'a [u8]) -> Result<Form<'a>, &'a str> {
     let delimiter = format!("\r\n--{boundary}");
     let delimiter = delimiter.as_bytes();
     let mut rest = body.strip_prefix(&delimiter[2..]).ok_or("body")?;

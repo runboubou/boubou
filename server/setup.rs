@@ -1,55 +1,31 @@
 //! Resolve the selection for preparation or a local check.
 //! Desktop streams only this request's progress while awaiting approval or preparing files.
-use super::{native::chunk, *};
+//! A check verifies the operator's staged models without writing files or acquiring workers.
+use crate::http::{Refusal, Request, Stream, WAITING, finish, record};
+use anyhow::{Context, Result};
 use boubou_runtime::{
-    activity::Phase,
-    models::cache::{NoSpace, VerificationFailed},
-    models::catalog::Selection,
+    InferenceError, Unavailable,
+    activity::{Operation, Phase},
+    models::{
+        cache::{NoSpace, VerificationFailed},
+        catalog::{self, Model, Selection, Unsupported},
+        pin,
+    },
+};
+use serde_json::{Map, Value, json};
+use std::{
+    cell::RefCell,
+    io::{self, ErrorKind},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
 /// How often the latest state repeats, so a long wait still finds a lost client.
 const REPEAT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
-const NDJSON: &str = "application/x-ndjson";
-const APPROVAL: &str = "application/x-ndjson;approval=1";
-
-/// Only an explicit range opts into the additional state. A quoted comma stays in its parameter.
-fn accepts_approval(header: &str) -> bool {
-    let (mut quoted, mut escaped) = (false, false);
-    let ranges = header.split(|c| {
-        if c == '"' && !escaped {
-            quoted = !quoted;
-        }
-        escaped = quoted && !escaped && c == '\\';
-        c == ',' && !quoted
-    });
-    ranges.filter_map(form::split).any(|(media, params)| {
-        media.eq_ignore_ascii_case(NDJSON)
-            && params
-                .iter()
-                .any(|(name, value)| name == "approval" && *value == "1")
-            && params.iter().all(|(name, value)| match name.as_str() {
-                "approval" => true,
-                "q" => positive_quality(value),
-                _ => false,
-            })
-    })
-}
-
-fn positive_quality(value: &str) -> bool {
-    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    fraction.len() <= 3
-        && match whole {
-            "0" => {
-                fraction.bytes().all(|b| b.is_ascii_digit()) && fraction.bytes().any(|b| b != b'0')
-            }
-            "1" => fraction.bytes().all(|b| b == b'0'),
-            _ => false,
-        }
-}
-
 /// The Realtime field that names this model.
-pub(super) fn stage(model: &Model) -> &'static str {
+pub(crate) fn stage(model: &Model) -> &'static str {
     match model {
         Model::Recognition(_) => "stt",
         Model::Generation(_) => "llm",
@@ -61,24 +37,15 @@ pub(super) fn stage(model: &Model) -> &'static str {
     }
 }
 
-fn record(client: &mut impl Write, value: &Value) -> io::Result<()> {
-    chunk(client, format!("{value}\n").as_bytes())
-}
-
 impl Request<'_, '_> {
     /// Prepare and check share selection rules but accept different identifiers.
-    pub(super) fn setup(
+    pub(crate) fn setup(
         &self,
         mut client: impl Stream,
-        body: &[u8],
+        fields: &Map<String, Value>,
         operation: &Operation,
+        preparing: bool,
     ) -> Result<()> {
-        let preparing = self.desk.prepares();
-        let fields = match parse_json(body) {
-            Ok((Value::Object(fields), None)) => fields,
-            Ok((_, Some(key))) => return self.bad(&mut client, &key, "Send each field only once."),
-            _ => return self.bad(&mut client, "body", "Expected a JSON object."),
-        };
         if let Some((key, _)) = fields
             .iter()
             .find(|(_, value)| value.as_str().is_none_or(|s| s.trim().is_empty()))
@@ -87,20 +54,12 @@ impl Request<'_, '_> {
         }
         let named = |name: &str| fields.get(name).and_then(Value::as_str);
         let kind = named("operation").unwrap_or_default();
-        let apis = self.desk.apis;
-        let offered = match kind {
-            "generation" => apis.generation,
-            "transcription" => apis.transcription,
-            "detection" => apis.detection,
-            "speech" => apis.speech,
-            "realtime" => apis.realtime,
-            _ => {
-                let reason = "Choose generation, transcription, detection, speech or realtime.";
-                return self.bad(&mut client, "operation", reason);
-            }
+        let Some(offered) = self.apis().named(kind).copied() else {
+            let reason = "Choose generation, transcription, detection, speech or realtime.";
+            return self.bad(&mut client, "operation", reason);
         };
         if !offered {
-            return Refusal::NotSelected.send(&mut client, self.cors, self.parsed);
+            return self.refuse(&mut client, Refusal::NotSelected);
         }
         let realtime = kind == "realtime";
         let models = if realtime {
@@ -111,7 +70,7 @@ impl Request<'_, '_> {
             let selection = if preparing {
                 Selection::resolve_pins(stages)
             } else {
-                self.desk.runtime.resolve_ids(stages)
+                self.runtime().resolve_ids(stages)
             };
             let selection = match selection {
                 Ok(selection) => selection,
@@ -140,7 +99,7 @@ impl Request<'_, '_> {
             let selected = if preparing {
                 Model::resolve_pin(kind, id, backend)
             } else {
-                self.desk.runtime.resolve_id(kind, id, backend)
+                self.runtime().resolve_id(kind, id, backend)
             };
             // Setup covers both JSON speech and multipart reference speech.
             let selected = match selected {
@@ -169,6 +128,39 @@ impl Request<'_, '_> {
         }
     }
 
+    fn check(&self, client: &mut impl Stream, models: &[Model], realtime: bool) -> Result<()> {
+        for model in models {
+            let visitor = RefCell::new(&mut *client);
+            let verified = self.runtime().verify(model, &|| {
+                self.waiting(&mut *visitor.borrow_mut(), self.closing())
+            });
+            let Err(error) = verified else { continue };
+            if error.is::<boubou_runtime::Cancelled>() {
+                return self.stopped(client, error);
+            }
+            let field = if realtime { stage(model) } else { "model" };
+            let missing = matches!(error.downcast_ref(), Some(InferenceError::MissingFiles));
+            let (status, mut cause) = crate::error::problem(&error, Some(field));
+            cause["param"] = field.into();
+            if missing {
+                // Only catalog values may appear as command arguments.
+                let message = if pin::valid_id(model.id()) {
+                    "Run `boubou pull @file` on the server with the original record and the requested options, then check again.".to_owned()
+                } else {
+                    let mut command =
+                        format!("boubou pull {} --backend {}", model.id(), model.backend());
+                    if let Model::Speech(binding) = model {
+                        command += &format!(" --voice \"{}\"", binding.voice());
+                    }
+                    format!("Run `{command}` on the server, then check again.")
+                };
+                cause["message"] = message.into();
+            }
+            return self.send(client, status, json!({"error": cause}));
+        }
+        self.send(client, "200 OK", json!({"status": "ready"}))
+    }
+
     /// Another thread prepares, so a slow client never delays a holder of file locks.
     fn follow(
         &self,
@@ -176,13 +168,8 @@ impl Request<'_, '_> {
         models: &[Model],
         operation: &Operation,
     ) -> Result<()> {
-        let approval = self.parsed.headers.iter().any(|field| {
-            field.name.eq_ignore_ascii_case("Accept")
-                && str::from_utf8(field.value).is_ok_and(accepts_approval)
-        });
-        let media = if approval { APPROVAL } else { NDJSON };
-        let runtime = &self.desk.runtime;
-        let closing = &self.desk.closing;
+        let runtime = self.runtime();
+        let closing = self.closing();
         let lost = AtomicBool::new(false);
         let result = thread::scope(|scope| -> Result<_> {
             let work = thread::Builder::new().spawn_scoped(scope, || {
@@ -192,13 +179,7 @@ impl Request<'_, '_> {
                 })
             })?;
             let mut report = || -> Result<()> {
-                write!(
-                    client,
-                    "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\n\
-                     Cache-Control: no-store\r\n{}Transfer-Encoding: chunked\r\n\
-                     Connection: close\r\n\r\n",
-                    self.cors
-                )?;
+                let approval = self.start_preparation(client)?;
                 let mut state = "waiting";
                 let mut due = Instant::now();
                 while !work.is_finished() {
@@ -232,11 +213,14 @@ impl Request<'_, '_> {
         })?;
         let last = match result {
             Ok(()) => json!({"state": "prepared"}),
-            Err(error) if error.is::<boubou_runtime::Cancelled>() && !self.desk.closing() => {
+            Err(error)
+                if error.is::<boubou_runtime::Cancelled>()
+                    && !self.closing().load(Ordering::SeqCst) =>
+            {
                 json!({"state": "cancelled", "code": "cancelled"})
             }
             Err(error) if error.is::<Unavailable>() => {
-                let (_, cause) = self.problem(&error);
+                let (_, cause) = crate::error::problem(&error, None);
                 json!({"state": "failed", "code": cause["code"]})
             }
             Err(error) => {
@@ -263,7 +247,7 @@ impl Request<'_, '_> {
             }
         };
         record(client, &last)?;
-        chunk(client, &[])?;
+        finish(client)?;
         Ok(())
     }
 }

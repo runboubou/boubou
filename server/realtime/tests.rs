@@ -1,15 +1,29 @@
 use super::*;
+use crate::http::websocket::leave_socket;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use boubou_runtime::{
-    activity::Activity,
+    activity::{Activity, Source},
+    models::catalog,
     realtime::{
-        InvalidInput,
+        Command, InvalidInput,
         test_support::{Controller, Decoded, Job, ResultPart, Work, controlled},
     },
 };
+use serde_json::{Value, json};
+use std::{
+    io::{self, ErrorKind},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::mpsc::{self, Receiver},
+};
+use tungstenite::protocol::Role;
 
 const WAIT: Duration = Duration::from_secs(5);
 
 type Client = WebSocket<TcpStream>;
+
+fn page<S: Read + Write>(stream: S) -> WebSocket<S> {
+    WebSocket::from_raw_socket(stream, Role::Server, Some(limits()))
+}
 
 #[test]
 fn startup_answers_pings_and_bounds_both_count_and_payload() -> Result<()> {
@@ -20,7 +34,7 @@ fn startup_answers_pings_and_bounds_both_count_and_payload() -> Result<()> {
         let mut client = WebSocket::from_raw_socket(near, Role::Client, None);
         let far = listener.accept()?.0;
         far.set_nonblocking(true)?;
-        let mut page = page(far, Vec::new());
+        let mut page = page(far);
         client.send(Message::Ping(b"ready".to_vec().into()))?;
         for _ in 0..messages {
             client.send(Message::Text("a".repeat(size).into()))?;
@@ -63,7 +77,7 @@ fn conversation(
         let closing = &closing;
         let serving = scope.spawn(move || {
             let socket = far.try_clone().unwrap();
-            let mut page = page(far, Vec::new());
+            let mut page = page(far);
             let accept = |input| asked.send(input).map_err(anyhow::Error::new);
             let code = exchange(
                 &mut page,
@@ -75,7 +89,7 @@ fn conversation(
                 next,
             );
             if let Some(code) = code {
-                let _ = leave(&mut page, &socket, code);
+                let _ = leave_socket(&mut page, &socket, code);
             }
             code
         });
@@ -440,7 +454,7 @@ fn readiness_and_activity_follow_the_opening_and_result_flushes() {
         }
     }
     let blocked = std::cell::Cell::new(true);
-    let mut page = page(Sink(&blocked), Vec::new());
+    let mut page = page(Sink(&blocked));
     assert!(!sent(page.send(Message::text("opening"))).unwrap());
     let activity = Activity::default();
     let closing = AtomicBool::new(false);
@@ -488,7 +502,7 @@ fn session<const N: usize>(
     let (session, jobs) = controlled(models);
     thread::scope(|scope| {
         let serve = scope.spawn(move || {
-            let mut page = page(far, Vec::new());
+            let mut page = page(far);
             exchange(
                 &mut page,
                 VecDeque::new(),

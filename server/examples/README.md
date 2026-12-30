@@ -1,20 +1,24 @@
 # Send one prompt or recording
 
-Use Node 22.18 or later. No packages are required. Create a record for each model once, then include it with the app.
+[Start a BouBou host](../README.md), then run these commands from the repository root with Node 22.18 or later. No packages are required.
+
+```sh
+node server/examples/client.mjs http://127.0.0.1:2682 generate qwen3.5:2b "Explain gravity"
+node server/examples/client.mjs http://127.0.0.1:2682 transcribe whisper sample.wav
+```
+
+Approve missing files in Desktop when asked. On a standalone host, first run `boubou pull qwen3.5:2b` for generation or `boubou pull whisper` for transcription in the service's cache.
+
+On hosts advertising `bb1` in `model_pins`, create a [record](../../runtime/models/README.md) once and pass its path after `@`. Keep the quotes for PowerShell. A path without `@` is never opened as a record.
 
 ```sh
 boubou pin hf.co/unsloth/Qwen3.5-2B-GGUF -o writer.json
-boubou pin hf.co/ggerganov/whisper.cpp/ggml-tiny-q8_0.bin -o stt.json
+node server/examples/client.mjs http://127.0.0.1:2682 generate "@writer.json" "Explain gravity"
 ```
 
-Open Desktop or start [a standalone host](../README.md#start-a-local-server). For a standalone host, copy the records there and run `boubou pull @writer.json` and `boubou pull @stt.json` in the service's cache. The server never downloads models described by a remote client.
+A standalone host needs a copy of the record and `boubou pull "@writer.json"`. It never downloads models described by a remote client.
 
-```sh
-node server/examples/client.mjs http://127.0.0.1:2682 generate writer.json "Explain gravity"
-node server/examples/client.mjs http://127.0.0.1:2682 transcribe stt.json sample.wav
-```
-
-For a keyed listener, set `BOUBOU_KEY` in the client's environment. Keep it out of URLs and records. Use the trusted HTTPS origin for a remote host. If connecting by IP with BouBou's self-signed certificate, obtain and verify the public `certificate.der` with the operator. Convert it to PEM before starting Node.
+For a keyed listener, including every Windows host, set `BOUBOU_KEY` in the client's environment. Keep it out of URLs and records. Use the trusted HTTPS origin for a remote host. If connecting by IP with BouBou's self-signed certificate, obtain and verify the public `certificate.der` with the operator. Convert it to PEM before starting Node.
 
 ```sh
 openssl x509 -inform DER -in certificate.der -out boubou.pem
@@ -24,7 +28,6 @@ export NODE_EXTRA_CA_CERTS="$PWD/boubou.pem"
 ## Use from an app
 
 ```js
-import { readFile } from "node:fs/promises";
 import { createClient } from "./client.mjs";
 
 const client = createClient("http://127.0.0.1:2682", {
@@ -33,14 +36,14 @@ const client = createClient("http://127.0.0.1:2682", {
     if (state === "awaiting_approval") console.error("Approve the download in BouBou.");
   },
 });
-const writer = JSON.parse(await readFile("writer.json", "utf8"));
-const reply = await client.generate(writer, "Explain gravity");
+const reply = await client.generate("qwen3.5:2b", "Explain gravity");
 console.log(reply.response);
 ```
 
-- Pass a built-in name or an unchanged `{ id, pin }` record. `transcribe(record, recording)` accepts a Blob or audio bytes. Both methods accept a third argument with `backend` and an abort `signal`. Transcription also accepts `language`. Each call reads its options once and listens to the original signal until the reply ends.
-- The client checks the encoded JSON, multipart body and recording against the [request limits](../README.md) before requesting setup or uploading content. It also honors a smaller recording limit advertised by the host. The model’s context limit still applies.
-- The [client](client.mjs) requires explicit approval states on Desktop. It checks the advertised operation and prepares or verifies it before sending content. It reuses readiness for that host, operation, ID and backend. Create another client when switching hosts. Each call sends content at most once and follows no redirects.
-- A `done_reason` of `length` means the reply reached the context limit. On failure inspect `error.code` and, if available, `error.status`. An incompatible host, missing files or uncertain preparation ends the call before upload. If content delivery fails, a lost response may hide completed work. Let the app decide whether to call again.
+- **Inputs.** Pass a built-in name or an unchanged, parsed `{ id, pin }` record. `transcribe(record, recording)` accepts a Blob or audio bytes. Both methods accept a third argument with `backend` and an abort `signal`. Transcription also accepts `language`.
+- **Before upload.** The client checks request sizes, including a smaller recording limit advertised by the host, then prepares or verifies the model. A failed or incomplete setup stops the first upload.
+- **Later calls.** The client reuses readiness for the same operation, model and backend until a call fails. If files disappear between calls, the host may receive the content before reporting the failure. Create another client when switching hosts.
+- **Failures.** Inspect `error.code` and, if available, `error.status`. Each call sends content at most once and follows no redirects. A lost response may hide completed work, so let the app decide whether to call again.
+- **Length.** A `done_reason` of `length` means the reply reached the context limit.
 
-Run `node --test server/examples/client.test.mjs` for local protocol tests. See the [HTTP contract](../README.md#readiness-and-trusted-hosts) and [record format](../../runtime/models/README.md).
+Run `node --test server/examples/client.test.mjs` for local protocol tests. See [OpenAPI](../openapi.json) for the HTTP contract.

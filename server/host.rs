@@ -1,5 +1,5 @@
 //! Both the menu and the CLI listen through the same gateway.
-use crate::http::{DEFAULT_PORT, Door, Options};
+use crate::{DEFAULT_PORT, Options, http::Door};
 use anyhow::Result;
 use boubou_runtime::{Runtime, activity::Listener};
 #[cfg(unix)]
@@ -111,7 +111,7 @@ fn offers_all(v: &serde_json::Value, generator: bool) -> bool {
     v["service"] == "boubou"
         && v["selection"] == "request"
         && v["api_version"] == 3
-        && (v["generation"]["path"] == crate::http::GENERATE
+        && (v["generation"]["path"] == crate::routes::GENERATE
             || !generator && v.get("generation").is_some_and(|g| g.is_null()))
         && ["speech", "transcription", "detection", "realtime"]
             .into_iter()
@@ -124,9 +124,7 @@ pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBoo
         Ok(door) => door,
         #[cfg(unix)]
         Err(error)
-            if options
-                .apis
-                .is_none_or(|apis| apis == crate::http::Apis::ALL)
+            if options.apis.is_none_or(|apis| apis == crate::Apis::ALL)
                 && options.port == DEFAULT_PORT
                 && !options.require_key
                 && !options.lan
@@ -242,7 +240,7 @@ mod tests {
     fn the_default_probe_distinguishes_a_restricted_listener_before_model_load() {
         let cache = std::env::temp_dir().join(format!("boubou-desktop-api-{}", std::process::id()));
         let runtime = Arc::new(Runtime::new(&cache, false));
-        use crate::http::Apis;
+        use crate::Apis;
         for apis in [
             None,
             Some(Apis {
