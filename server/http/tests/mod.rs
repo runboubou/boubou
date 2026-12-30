@@ -78,7 +78,7 @@ fn concurrent_starts_share_one_identity_and_notice_renewal() -> Result<()> {
 fn only_a_default_service_can_be_reused() -> Result<()> {
     let cache = cache();
     let folder = cache.join("serve");
-    let _door = offline(&cache);
+    let door = offline(&cache);
     let port = crate::DEFAULT_PORT;
     let mut options = Options::loopback(port);
     assert!(options.default_serve());
@@ -112,6 +112,7 @@ fn only_a_default_service_can_be_reused() -> Result<()> {
         options.lan = true;
         assert!(!options.default_serve());
     }
+    drop(door);
     fs::remove_dir_all(cache)?;
     Ok(())
 }

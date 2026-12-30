@@ -99,6 +99,9 @@ const DRAIN: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 
 const MAX_PREPARATIONS: usize = MAX_REQUESTS / 4;
 
 struct Desk {
+    // The read handle allows concurrent launches but prevents uninstall while serving.
+    #[cfg(windows)]
+    _service: std::fs::File,
     key: String,
     local: Arc<ServerConfig>,
     #[cfg(unix)]
@@ -378,6 +381,9 @@ impl Door {
             credentials::publish_connection(&folder, options.default_serve())?;
         }
         // The optional LAN names service may be slow. Other local ports can start now.
+        #[cfg(windows)]
+        start.unlock()?;
+        #[cfg(unix)]
         drop(start);
         #[cfg(unix)]
         let names = match (network, names_service) {
@@ -425,6 +431,8 @@ impl Door {
             folder.join(credentials::PEM).display()
         ));
         let desk = Arc::new(Desk {
+            #[cfg(windows)]
+            _service: start,
             key,
             local,
             #[cfg(unix)]

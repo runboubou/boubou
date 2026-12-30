@@ -69,21 +69,23 @@ enum Action {
     Doctor(models::Selection),
 }
 
+fn error_message(error: &anyhow::Error) -> String {
+    let mut message = format!("{error:#}");
+    if let Some(cache::NoSpace::Records) = error.downcast_ref() {
+        message.push_str(" Use the same BOUBOU_HOME or --cache-dir for both commands.");
+    }
+    message
+}
+
 fn main() {
     let code = match run() {
         Ok(()) => 0,
         Err(error) if error.is::<Cancelled>() => 130,
         Err(error) => {
-            let error = if matches!(
-                error.downcast_ref::<cache::NoSpace>(),
-                Some(cache::NoSpace::Records)
-            ) {
-                error.context("Use the same BOUBOU_HOME or --cache-dir for both commands")
-            } else {
-                error
-            };
             // The terminal may already be gone; printing must not panic on the way out.
-            if run::stderr(format!("\nboubou: {error:#}\n")).is_err_and(|e| e.is::<Cancelled>()) {
+            if run::stderr(format!("\nboubou: {}\n", error_message(&error)))
+                .is_err_and(|e| e.is::<Cancelled>())
+            {
                 130
             } else if error.is::<run::Usage>() {
                 2

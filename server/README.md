@@ -51,16 +51,17 @@ Disable proxies, redirects and automatic retries. Reload the files on a new conn
 
 ### Call the local API with curl
 
-In Bash or zsh, use this helper for the examples below. It passes the header on standard input.
+In Bash or zsh with curl 7.76 or later, this helper passes the header on standard input. It shows JSON errors and keeps failed requests out of audio files.
 
 ```sh
 boubou_api() {
-  local root endpoint
+  local root endpoint failure=--fail-with-body
   root=${BOUBOU_HOME:-"$HOME/.boubou"}
   endpoint=$1
   shift
+  case "$endpoint" in /v1/audio/speech*) failure=-f ;; esac
   printf 'Authorization: Bearer %s\n' "$(cat "$root/serve/key")" |
-    curl -q -fsS --noproxy '*' --cacert "$root/serve/127.0.0.1/certificate.pem" \
+    curl -q -sS "$failure" --noproxy '*' --cacert "$root/serve/127.0.0.1/certificate.pem" \
       -H @- "https://127.0.0.1:2682$endpoint" "$@"
 }
 
@@ -100,7 +101,14 @@ A new [GGUF text model](../runtime/models/README.md#gguf-text) may need temporar
 
 ### Standalone check
 
-Post the selection to `/v1/models/check`. If files are missing, run the suggested `boubou pull` command under the service account. Use the same `BOUBOU_HOME` or append `--cache-dir "/path/to/store"` for a custom root. For a saved ID, use the requested `--backend` and `--voice`. Pass each label as a single argument. A missing or damaged record needs the original `"@model.json"`. Check again until every requested stage reports `{"status":"ready"}`. This check never downloads files. Start with `boubou serve --offline` to prevent downloads on content requests too. Windows always serves from local files. See the [CLI guide](../cli/README.md) and [pinned models](../runtime/models/README.md).
+Check a selection before sending any content.
+
+```sh
+boubou_api /v1/models/check -H 'Content-Type: application/json' \
+  -d '{"operation":"generation","model":"qwen3.5:2b"}'
+```
+
+If files are missing, run the suggested `boubou pull` command under the service account. Use the same `BOUBOU_HOME` or append `--cache-dir "/path/to/store"` for a custom root. For a saved ID, use the requested `--backend` and `--voice`. Pass each label as a single argument. A missing or damaged record needs the original `"@model.json"`. Check again until every requested stage reports `{"status":"ready"}`. This check never downloads files. Start with `boubou serve --offline` to prevent downloads on content requests too. Windows always serves from local files. See the [CLI guide](../cli/README.md) and [pinned models](../runtime/models/README.md).
 
 ## Plain generation
 

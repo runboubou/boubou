@@ -18,7 +18,6 @@ fn the_gateway_answers_the_shared_requests() {
         };
         let door = Door::open(&options, &cache, local_service(&cache)).unwrap();
         let links = &door.links;
-        fs::remove_dir_all(cache).unwrap();
         let fill = |value: &Value| value.as_str().unwrap().replace("{key}", key(&links.here));
         for sent in &requests {
             if !sent["apis"].as_array().unwrap().iter().any(|a| a == apis) {
@@ -74,5 +73,7 @@ fn the_gateway_answers_the_shared_requests() {
                 assert!(body["error"]["param"].is_null(), "{case}");
             }
         }
+        drop(door);
+        fs::remove_dir_all(cache).unwrap();
     }
 }

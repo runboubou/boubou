@@ -39,6 +39,27 @@ pub(crate) fn models(data: &Path) -> u64 {
     installed_bytes(data)
 }
 
+/// Windows listeners share this handle only for reading, including on custom ports.
+/// Hold the write handle through data cleanup. Clear the credentials and their lock last.
+pub(crate) fn claim_service(data: &Path) -> io::Result<Option<File>> {
+    let claim = || {
+        let service = data.join("serve");
+        if !is_folder(data)? || !is_folder(&service)? {
+            return Ok(None);
+        }
+        let path = service.join("lock");
+        let info = path.symlink_metadata()?;
+        if !info.is_file() || !ordinary(&info) {
+            return Ok(None);
+        }
+        File::options().write(true).open(path).map(Some)
+    };
+    match claim() {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        result => result,
+    }
+}
+
 /// Removes the data in `data`, and returns what could not be deleted, usually because it is in
 /// use. Tries again for `wait` in total. Ends `claim`, which holds the app's lock, before it
 /// removes the locks.
@@ -47,8 +68,9 @@ pub(crate) fn remove(
     keep_models: bool,
     wait: Duration,
     claim: impl Sized,
+    service_lock: Option<File>,
 ) -> Vec<PathBuf> {
-    remove_with(data, keep_models, wait, claim, |path| {
+    remove_with(data, keep_models, wait, claim, service_lock, |path| {
         // On Windows the second one also removes a link to a folder.
         fs::remove_file(path).or_else(|_| fs::remove_dir(path))
     })
@@ -59,6 +81,7 @@ fn remove_with(
     keep_models: bool,
     wait: Duration,
     claim: impl Sized,
+    service_lock: Option<File>,
     delete: impl Fn(&Path) -> io::Result<()>,
 ) -> Vec<PathBuf> {
     let mut sweep = Sweep {
@@ -73,17 +96,6 @@ fn remove_with(
     }
     for name in SETUP {
         sweep.remove(&data.join(name));
-    }
-    let service = data.join("serve");
-    if sweep.enters(&service) {
-        // The service writes one .new file per credential and never stages its locks.
-        let owned = |name: &str, files: &[&str]| {
-            name == "lock" || files.contains(&name.strip_suffix(".new").unwrap_or(name))
-        };
-        sweep.clear(&service.join("127.0.0.1"), |name| {
-            owned(name, &["key.der", "certificate.pem"])
-        });
-        sweep.clear(&service, |name| owned(name, &["key", "connection.json"]));
     }
     sweep.clear(&data.join("logs"), |name| LOGS.contains(&name));
     sweep.shared(data);
@@ -101,6 +113,20 @@ fn remove_with(
         }
     }
 
+    let service = data.join("serve");
+    // A service that first appeared after the claim owns its own files.
+    if sweep.enters(&service)
+        && let Some(lock) = service_lock
+    {
+        let staged =
+            |name: &str, files: &[&str]| files.contains(&name.strip_suffix(".new").unwrap_or(name));
+        sweep.clear(&service.join("127.0.0.1"), |name| {
+            name == "lock" || staged(name, &["key.der", "certificate.pem"])
+        });
+        sweep.clear(&service, |name| staged(name, &["key", "connection.json"]));
+        drop(lock);
+        sweep.clear(&service, |name| name == "lock");
+    }
     drop(claim);
     for name in LOCKS {
         sweep.remove(&data.join(name));

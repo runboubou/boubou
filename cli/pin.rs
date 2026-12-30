@@ -171,9 +171,10 @@ pub fn repair(error: anyhow::Error, target: &str, cache: &Path) -> anyhow::Error
 /// A verified model can still run or be exported if this cache cannot save another name.
 pub fn remember(name: &Local, id: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
     match name.remember(id, check) {
-        Err(e) if !e.is::<boubou_runtime::Cancelled>() => {
-            stderr(format!("Could not save the Hub name for {id}. {e:#}\n"))
-        }
+        Err(e) if !e.is::<boubou_runtime::Cancelled>() => stderr(format!(
+            "Could not save the Hub name for {id}. {}\n",
+            crate::error_message(&e)
+        )),
         result => result,
     }
 }

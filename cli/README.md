@@ -50,7 +50,7 @@ boubou doctor hf.co/unsloth/SmolLM3-3B-GGUF
 boubou pull hf.co/unsloth/SmolLM3-3B-GGUF
 ```
 
-`doctor` checks the local copy. `pull` checks for an update to the selected file and speaker. If the update fails, the previous version stays available. Use `pull --offline` to verify it locally or `pull ID` to repair that exact version online. Older caches without saved names need one online setup by name. Existing IDs and JSON still work offline with the files present.
+`doctor` checks the local copy. `pull` checks for an update to the selected file and speaker. If the update fails, the previous version stays available. Use `pull --offline` to verify it locally or `pull ID` to repair that exact version online. Only files and records in the selected store are available offline.
 
 The [reader and device requirements](../runtime/models/README.md) cover Apple silicon and x86-64 Linux with worker isolation. A matching filename alone cannot guarantee compatibility. A trial prints its selection and a command to reproduce it even if the repository changes.
 

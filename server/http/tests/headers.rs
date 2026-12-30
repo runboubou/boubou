@@ -13,7 +13,6 @@ fn a_request_head_up_to_the_limits_is_answered_and_a_longer_one_refused() {
     };
     let door = Door::open(&options, &cache, runtime).unwrap();
     let link = &door.links.here;
-    fs::remove_dir_all(cache).unwrap();
     let key = key(link);
     let host = address(link);
     // A head of exactly `len` bytes, padded in its last field, then `body`. A body goes with
@@ -72,13 +71,14 @@ fn a_request_head_up_to_the_limits_is_answered_and_a_longer_one_refused() {
         "x".repeat(MAX_HTTP_HEAD)
     );
     api_refusal(&request(link, &endless), 400, "invalid_request");
+    drop(door);
+    fs::remove_dir_all(cache).unwrap();
 }
 
 #[test]
 fn an_audio_upload_without_v1_receives_the_complete_refusal_and_is_not_retried() {
     let cache = cache();
     let door = offline(&cache);
-    fs::remove_dir_all(cache).unwrap();
     let host = address(&door.links.here);
     let upload = |path: &str| {
         let mut stream = local_tls(&door.links.here);
@@ -122,6 +122,8 @@ fn an_audio_upload_without_v1_receives_the_complete_refusal_and_is_not_retried()
         assert!(reply.contains("\r\nAccess-Control-Allow-Origin: *\r\n"));
         assert!(!reply.contains("Access-Control-Expose-Headers"), "{reply}");
     }
+    drop(door);
+    fs::remove_dir_all(cache).unwrap();
 }
 
 #[test]
