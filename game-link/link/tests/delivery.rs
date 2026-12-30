@@ -142,13 +142,13 @@ fn stop_precedes_every_unseen_record_and_the_original_press_cannot_be_rebound() 
 
 #[test]
 fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
-    for order in ["session", "file", "stale_source", "coalesced"] {
+    for order in ["session", "file", "stale_source", "coalesced", "record"] {
         let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
         c.arm();
         c.hold(1, 30);
         c.transcribe("Older.");
         let keep = json!({"seq":2,"type":"record","user_text":"Keep this."});
-        if order != "coalesced" {
+        if !matches!(order, "coalesced" | "record") {
             c.send(keep.clone());
         }
         let mut words = json!({"seq":3,"type":"reply","response":{"user_text":"Newer."}});
@@ -158,7 +158,9 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
             c.cut = 3;
             c.send(bare);
         } else {
-            if matches!(order, "stale_source" | "coalesced") {
+            if order == "record" {
+                words = json!({"seq":3,"type":"record","source":1,"user_text":"Newer."});
+            } else if matches!(order, "stale_source" | "coalesced") {
                 words["source"] = 1.into();
             }
             c.cut = 3;
@@ -167,7 +169,12 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
         }
         let mail = c.count();
         let saved = record(&mail, 2, "recorded");
-        assert_eq!(record(&mail, 3, "done")["status"], "cancelled");
+        let stopped = record(&mail, 3, "done");
+        if order == "record" {
+            assert_eq!(stopped["code"], "stale_source");
+        } else {
+            assert_eq!(stopped["status"], "cancelled");
+        }
         if matches!(order, "session" | "file") {
             assert!(
                 c.player.jobs.next().is_none(),
@@ -189,10 +196,12 @@ fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
         ("live", "record"),
         ("expired", "record"),
         ("revoked", "record"),
+        ("key_removed", "record"),
         ("clock_change", "record"),
         ("live", "reply"),
         ("expired", "reply"),
         ("revoked", "reply"),
+        ("key_removed", "reply"),
         ("clock_change", "reply"),
     ] {
         let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
@@ -213,6 +222,9 @@ fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
                 .1 -= SILENT;
         } else if source == "revoked" {
             c.state["paused"] = true.into();
+        } else if source == "key_removed" {
+            // Stop and the next tick can reach the host in one publication.
+            c.state = json!({"paused":false,"input":2});
         } else if source == "clock_change" {
             let mut sample = c.sample.unwrap();
             sample.wall += Duration::from_secs(4);
@@ -850,6 +862,9 @@ fn large_idle_lines_leave_room_for_the_next_question_and_playback_corrections() 
         }
         c.send(json!({"seq":2,"type":"reply","background":true,"response":response}));
         let mail = c.send(json!({"seq":3,"type":"reply","response":{"user_text":"Now?"}}));
+        let playback = record(&mail, 1, "playback");
+        assert_eq!(playback["status"], "interrupted");
+        assert_eq!(playback["samples"], 24000);
         let done = record(&mail, 2, "done");
         if large_text {
             assert_eq!(done["code"], "result_too_large");

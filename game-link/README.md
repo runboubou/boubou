@@ -116,19 +116,23 @@ framing in the limit. Keep the first four fields in this order without spaces.
 2. Rewrite in place with a higher `pub` at least once a second. Replacing
    the file on Windows can interrupt a hold. At two seconds without updates,
    input and approval, resume and retry actions expire. At five the link ends.
-3. Number `record`, `reply`, `press`, `cancel` and `report` from `seq` 1.
-   Repeat unchanged through receipt. Set `through` to the last consecutive
+3. Give each record a consecutive `seq` from 1 and a `type` of `record`,
+   `reply`, `press`, `cancel` or `report`. Put reply content and settings in
+   `response`. Keep `source`, `background` and `timeout_ms` at the record
+   level. A `cancel` names the target sequence in `request`.
+   Repeat unchanged until acknowledged. Set `through` to the last consecutive
    sequence received. It confirms delivery only. Events name the original
    `request`. Expect `input`, `recorded`, `transcript`, `done` and `playback`.
    After `capture_limit`, keep waiting for `transcript` or `done`.
-4. Stop raises `cut` to the last published sequence. Silence output and
-   retire cancelled work locally. Preserve committed input and independent
-   records. Apply key revocation and expiry before Stop. Cancelling a still
-   valid question blocks a bare reply from answering older words. A stale
+4. On Stop, raise `cut` to the last published sequence. Never lower it.
+   Retire cancelled work locally. Stop silences output and preserves
+   committed input and independent records. Apply revocation and expiry
+   first. Cancelling a valid question blocks fallback to older words. A stale
    source leaves earlier input eligible. Use `after` to target a saved position.
 5. With STT, set `state.key`, advance `state.input` from zero on first use
    and every pause or key change, echo `state.grant` and wait for `state.armed`.
-   Report `key`, last up time `up` and first down time `at` in Unix milliseconds.
+   Each `press` carries `key`, `grant`, the last up time `up` and the first
+   down time `at` in Unix milliseconds.
    A transcript grants no authority. Return its press once as `source` within
    five seconds while the grant and `state.source` still match. A new user
    question retires it. A tool exchange alone does not.
