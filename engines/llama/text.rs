@@ -380,58 +380,68 @@ impl Format {
             Ok(text)
         };
         let text = render(messages)?;
-        let mut rest = after_history(template.source(), &text, messages)?;
-        if messages.len() > 1
-            || messages
-                .last()
-                .is_some_and(|m| m.role != "user" || rest.contains(m.content.trim()))
+        if let [msg] = messages
+            && msg.role == "user"
+            && let Some((_, rest)) = text.split_once(msg.content.trim())
+            && !rest.contains(msg.content.trim())
         {
-            // Short turns can match boilerplate. Render the same roles once more
-            // with distinct contents to prove that the template uses every turn.
-            let marked: Vec<_> = messages
-                .iter()
-                .enumerate()
-                .map(|(i, msg)| Message {
-                    role: msg.role,
-                    content: format!("bb_turn_{i}_7"),
-                })
-                .collect();
-            let shape = render(&marked)?;
-            after_history(template.source(), &shape, &marked)?;
-            // Match from the front. The real template may add a conditional
-            // prefill ending in the user's text (even a single '>').
-            let mut pattern = shape.as_str();
-            let matched =
-                messages
-                    .iter()
-                    .zip(&marked)
-                    .try_fold(text.as_str(), |actual, (message, tag)| {
-                        let (before, next) = pattern.split_once(&tag.content)?;
-                        pattern = next;
-                        let actual = actual.strip_prefix(before)?;
-                        actual
-                            .strip_prefix(&message.content)
-                            .or_else(|| actual.strip_prefix(message.content.trim()))
-                    });
-            rest = matched.unwrap_or(rest);
+            let start = text.len() - rest.len();
+            return Ok((text, start));
         }
-        let start = text.len() - rest.len();
+        // Short turns can match boilerplate. Discover the actual order with
+        // distinct content, then match each turn in the real prompt.
+        let marked: Vec<_> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, msg)| Message {
+                role: msg.role,
+                content: format!("bb_turn_{i}_7"),
+            })
+            .collect();
+        let shape = render(&marked)?;
+        let start = after_history(template.source(), &text, messages, &shape, &marked)?;
         Ok((text, start))
     }
 }
 
-// Some templates silently drop unsupported roles or earlier turns.
-fn after_history<'a>(source: &str, text: &'a str, messages: &[Message<'_>]) -> Result<&'a str> {
+fn after_history(
+    source: &str,
+    text: &str,
+    messages: &[Message<'_>],
+    mut shape: &str,
+    marked: &[Message<'_>],
+) -> Result<usize> {
+    let missing = "Incomplete chat history";
+    let mut turns: Vec<_> = marked.iter().zip(messages).collect();
+    // Only instructions may move, for example into the last user turn.
+    if marked[0].role == "system" {
+        let (mut before, _) = shape.split_once(&marked[0].content).context(missing)?;
+        let mut at = 0;
+        for tag in &marked[1..] {
+            let Some((_, tail)) = before.split_once(&tag.content) else {
+                break;
+            };
+            before = tail;
+            at += 1;
+        }
+        turns[..=at].rotate_left(1);
+    }
+
     let mut rest = text;
-    let mut suffix = text;
-    for msg in messages {
-        let mut content = msg.content.trim();
-        // A template can consume its own system switches. The surrounding
-        // instructions and every non-system turn must still be present.
-        let plain: String;
-        if msg.role == "system" && !rest.contains(content) {
-            // A slash inside a path or a URL is not a standalone switch.
-            plain = content
+    for (tag, msg) in turns {
+        // Never take the ending from the probe. A conditional prefill may
+        // itself end with the user input, even a single '>'.
+        let (gap, next) = shape.split_once(&tag.content).context(missing)?;
+        shape = next;
+        let body = rest.strip_prefix(gap).unwrap_or(rest);
+        if let Some(tail) = body.strip_prefix(&msg.content) {
+            rest = tail;
+            continue;
+        }
+        let content = msg.content.trim();
+        if msg.role == "system" && !body.trim_start().starts_with(content) {
+            // Preserve the surrounding instructions, paths and URLs.
+            let plain: String = content
                 .split_inclusive(char::is_whitespace)
                 .map(|word| {
                     let flag = word.trim_end();
@@ -444,22 +454,16 @@ fn after_history<'a>(source: &str, text: &'a str, messages: &[Message<'_>]) -> R
                     }
                 })
                 .collect();
-            content = plain.trim();
+            if plain != content
+                && let Some((_, tail)) = body.split_once(plain.trim())
+            {
+                rest = tail;
+                continue;
+            }
         }
-        let (_, tail) = rest
-            .split_once(content)
-            .context("Incomplete chat history")?;
-        // Instructions may come before or inside the last user turn. The
-        // assistant prefix must follow both, even when a short turn also
-        // occurs inside the instructions.
-        if tail.len() < suffix.len() {
-            suffix = tail;
-        }
-        if msg.role != "system" {
-            rest = tail;
-        }
+        rest = body.split_once(content).context(missing)?.1;
     }
-    Ok(suffix)
+    Ok(text.len() - rest.len())
 }
 
 // Match the model's local date format. Only allow plain strftime
@@ -758,6 +762,15 @@ mod tests {
         request.messages[1]["content"] = json!("Hello.");
         request.messages[0]["content"] = json!("Read /srv/no_think/config.");
         assert!(chat.prepare(&request).is_err());
+        // A switch can change the preamble and still appear in the message.
+        request.messages[0]["content"] = json!("Keep /think here.");
+        let literal = template(
+            "{% if '/think' in messages[0].content %}Mode: {% endif %}{% for m in messages %}{{ m.content }}{% endfor %}",
+        )?;
+        assert_eq!(
+            literal.prepare(&request)?.0,
+            "Mode: Keep /think here.Hello."
+        );
         Ok(())
     }
 

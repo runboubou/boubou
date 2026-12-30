@@ -393,11 +393,11 @@ impl DesktopGroup {
 
     /// The host challenge is unique to this particular load and survives its heartbeats.
     pub(crate) fn prepare(&mut self, local_only: bool) -> Option<(String, Selection, Operation)> {
-        let b = self
+        let (b, waiting) = self
             .games
             .iter_mut()
-            .filter_map(|g| g.binding.as_mut())
-            .filter(|b| {
+            .filter_map(|g| Some((g.binding.as_mut()?, &mut g.waiting)))
+            .filter(|(b, _)| {
                 b.files == Files::Needed
                     && b.operation.is_some()
                     && b.heard.elapsed() < STALE
@@ -408,7 +408,7 @@ impl DesktopGroup {
                         !local_only && reason == Waiting::Transfer || Instant::now() >= until
                     })
             })
-            .min_by_key(|b| {
+            .min_by_key(|(b, _)| {
                 let next = b.deferred.filter(|_| local_only).map(|(until, _)| until);
                 (next, b.prepare_only())
             })?;
@@ -418,9 +418,10 @@ impl DesktopGroup {
             Files::Preparing
         };
         let operation = b.operation.clone()?;
-        // Keep the previous status until the retry reports its own phase.
-        // A later file-lock wait must not inherit an old memory refusal.
+        // Restore this caller's wait until the retry reports its own phase.
+        // Another game's session may have temporarily shown it as busy.
         if matches!(b.deferred.take(), Some((_, Waiting::Memory))) {
+            *waiting = Waiting::Memory;
             operation.set_phase(Phase::Idle);
         }
         Some((

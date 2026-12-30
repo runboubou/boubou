@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn a_system_switch_must_not_make_the_user_match_the_instructions() -> Result<()> {
-        let source = "{% for m in messages %}{{m.content|trim}}|{% endfor %}assistant:{% if '/no_think' not in messages[0].content %}<think>{% endif %}";
+        let source = "{% for m in messages %}{{m.content|replace('/no_think','')|trim}}|{% endfor %}assistant:{% if '/no_think' not in messages[0].content %}<think>{% endif %}";
         let chat = with_tokens(source, &[(Control, "</s>"), (Control, "</think>")])?;
         for text in ["Hi", "Go", "Hi <think>", "Go <think>", " Hi <think> "] {
             let request = prompt(vec![
