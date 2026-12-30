@@ -1,6 +1,6 @@
 //! Standalone model preparation and the request-driven service.
 use crate::{interrupted, pin, run};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use boubou_runtime::{
     Runtime,
     models::{
@@ -97,21 +97,15 @@ impl Selection {
         }
     }
 
-    fn pull_command(&self, cache: &Path) -> String {
-        let mut command = format!(
-            "boubou pull {}",
-            pin::quote(runtime_pin::alias(&self.model))
-        );
+    fn repair(&self, error: anyhow::Error, cache: &Path) -> anyhow::Error {
+        let mut target = pin::quote(runtime_pin::alias(&self.model));
         if let Some(backend) = &self.backend {
-            command.push_str(&pin::option("backend", backend));
+            target.push_str(&pin::option("backend", backend));
         }
         if let Some(voice) = &self.voice {
-            command.push_str(&pin::option("voice", voice));
+            target.push_str(&pin::option("voice", voice));
         }
-        if self.model.starts_with('@') || runtime_pin::valid_id(&self.model) {
-            command.push_str(&pin::cache_option(cache));
-        }
-        command
+        pin::repair(error, &target, cache)
     }
 }
 
@@ -183,19 +177,12 @@ pub fn pull(mut selection: Selection, cache: &Path, offline: bool) -> Result<()>
     }
     runtime.prepare(&model, &check).map_err(|e| {
         if offline && runtime_pin::valid_id(&selection.model) {
-            pin::repair(e, model.id(), cache)
+            selection.repair(e, cache)
         } else {
             e
         }
     })?;
-    if record.is_some() {
-        run::stderr(format!("Verified files for {}.\n", model.id()))
-    } else {
-        run::stderr(format!(
-            "Verified files for {}. Run boubou serve --offline.\n",
-            model.id()
-        ))
-    }
+    run::stderr(format!("Verified files for {}.\n", model.id()))
 }
 
 pub fn doctor(mut selection: Selection, cache: &Path) -> Result<()> {
@@ -251,23 +238,9 @@ pub fn doctor(mut selection: Selection, cache: &Path) -> Result<()> {
     }
     write(report.into_bytes())?;
     let model = model?;
-    if let Err(error) = runtime.verify(&model, &check) {
-        if record.is_none()
-            || matches!(
-                error.downcast_ref(),
-                Some(boubou_runtime::InferenceError::MissingFiles)
-            )
-        {
-            return Err(error).with_context(|| {
-                format!(
-                    "{} did not verify. Run `{}` while online to repair it",
-                    model.id(),
-                    selection.pull_command(cache)
-                )
-            });
-        }
-        return Err(error);
-    }
+    runtime
+        .verify(&model, &check)
+        .map_err(|e| selection.repair(e, cache))?;
     if record.is_some() {
         model.check_capacity()?;
         write(b"Eligibility: eligible\n".to_vec())?;

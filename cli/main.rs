@@ -16,6 +16,7 @@ use clap::{
     error::{ContextKind, ErrorKind},
 };
 use std::{
+    io::{self, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -130,7 +131,7 @@ fn run() -> Result<()> {
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let Some(command) = cli.command else {
         command_line().print_help()?;
-        println!();
+        writeln!(io::stdout())?;
         return Ok(());
     };
     let cache = if matches!(
@@ -166,16 +167,18 @@ fn run() -> Result<()> {
         Action::List { pins: true, .. } => {
             let runtime = boubou_runtime::Runtime::new(&cache, true);
             let check = run::interruptible()?;
-            let write = run::writer(std::io::stdout(), &check)?;
+            let write = run::writer(io::stdout(), &check)?;
             for id in runtime.record_ids()? {
                 write(format!("{id}\n").into_bytes())?;
             }
             Ok(())
         }
         Action::List { .. } => {
+            let mut out = io::BufWriter::new(io::stdout().lock());
             for model in models::supported() {
-                println!("{}", model.id());
+                writeln!(out, "{}", model.id())?;
             }
+            out.flush()?;
             Ok(())
         }
         Action::Run(model) => model.execute(&cache),

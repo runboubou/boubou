@@ -1,12 +1,15 @@
 //! What the real binary offers, and refuses before it touches anything.
 
+use boubou_runtime::test_support::passed_alone;
 use std::{
+    fs,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 
 /// `boubou` with a cache that nothing here may create.
 struct Boubou {
+    program: PathBuf,
     cache: PathBuf,
 }
 
@@ -14,11 +17,14 @@ impl Boubou {
     fn new(test: &str) -> Self {
         let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("commands-{test}-{}", std::process::id()));
-        Self { cache }
+        Self {
+            program: env!("CARGO_BIN_EXE_boubou").into(),
+            cache,
+        }
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_boubou"))
+        Command::new(&self.program)
             .arg("--cache-dir")
             .arg(&self.cache)
             .args(args)
@@ -76,8 +82,46 @@ fn refused_commands_and_options_leave_no_cache() {
 }
 
 #[test]
+fn a_closed_pipe_is_a_write_error_for_list_and_bare_help() {
+    for args in [&["list"][..], &[]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_boubou"))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("panic"));
+    }
+}
+
+#[test]
 fn the_cli_checks_each_model_and_has_no_conversation_profiles() {
-    let boubou = Boubou::new("native");
+    if passed_alone() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let boubou = Boubou {
+        program: dir.path().join(format!("boubou{suffix}")),
+        cache: dir.path().join("repair area"),
+    };
+    fs::copy(env!("CARGO_BIN_EXE_boubou"), &boubou.program).unwrap();
+    let error = boubou.fails(&["doctor", "whisper-tiny"], 1);
+    assert!(
+        error.contains("boubou-whisper") && !error.contains("boubou pull"),
+        "{error}"
+    );
+
+    // Doctor checks for sibling executables without launching them.
+    for worker in ["onnx", "pocket", "whisper", "llama", "candle"] {
+        let path = dir.path().join(format!("boubou-{worker}{suffix}"));
+        #[cfg(unix)]
+        boubou_runtime::test_support::write_program(&path, "#!/bin/sh\nexit 1\n");
+        #[cfg(windows)]
+        fs::write(path, b"unused").unwrap();
+    }
     let listed = boubou.run(&["list"]);
     assert!(listed.status.success());
     let listed = String::from_utf8(listed.stdout).unwrap();
@@ -101,7 +145,11 @@ fn the_cli_checks_each_model_and_has_no_conversation_profiles() {
             continue;
         }
         let error = boubou.fails(&["doctor", id], 1);
-        assert!(error.contains(&format!("`boubou pull {id}`")), "{error}");
+        assert!(
+            error.contains(&format!("`boubou pull {id} --cache-dir "))
+                && error.contains("repair area"),
+            "{error}"
+        );
     }
     for args in [
         &["doctor", "whisper-base", "--backend", "xn"][..],
@@ -206,11 +254,14 @@ fn run_rejects_oversized_encoded_text_before_trying_the_model() {
 
 #[test]
 fn a_missing_worker_does_not_publish_speech_or_expose_input() {
+    if passed_alone() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let exe = dir
         .path()
         .join(format!("boubou{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(env!("CARGO_BIN_EXE_boubou"), &exe).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_boubou"), &exe).unwrap();
     let output = Command::new(exe)
         .current_dir(dir.path())
         .env("BOUBOU_HOME", dir.path().join("cache"))
@@ -229,5 +280,5 @@ fn a_missing_worker_does_not_publish_speech_or_expose_input() {
         output.stdout.is_empty() && error.contains("boubou-onnx") && !error.contains("private"),
         "{error}"
     );
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
