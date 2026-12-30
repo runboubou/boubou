@@ -14,7 +14,6 @@ pub(crate) enum Refusal {
     ContentType,
     /// The request head is over [`MAX_HTTP_HEAD`] bytes or [`MAX_HEADERS`] fields.
     LongHead,
-    TlsRequired,
     LocalOnly,
     KeyInUrl,
     InvalidKey,
@@ -64,11 +63,6 @@ impl Refusal {
                 "400 Bad Request",
                 "invalid_request",
                 "Send each upload header once and use Content-Length or a valid HTTP/1.1 chunked body.",
-            ),
-            Self::TlsRequired => (
-                "403 Forbidden",
-                "tls_required",
-                "Use HTTPS or WSS to connect over the network.",
             ),
             Self::LocalOnly => (
                 "403 Forbidden",
@@ -123,7 +117,7 @@ impl Refusal {
         };
         let param = matches!(self, Self::ContentType).then_some("Content-Type");
         let kind = match self {
-            Self::TlsRequired | Self::LocalOnly => "permission_error",
+            Self::LocalOnly => "permission_error",
             Self::InvalidKey => "authentication_error",
             Self::Busy => "conflict_error",
             Self::RunnerUnavailable | Self::ShuttingDown => "server_error",
@@ -396,7 +390,8 @@ impl Request<'_, '_> {
             Ok(())
         };
         let Err(error) = send(&mut output, &check) else {
-            return Ok(());
+            // Allow the final TLS notification to flush after a successful transfer.
+            return Ok(self.socket.set_nonblocking(false)?);
         };
         if output.started {
             return Ok(());

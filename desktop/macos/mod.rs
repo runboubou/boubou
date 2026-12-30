@@ -147,10 +147,7 @@ mod menu {
                 ));
                 return;
             }
-            let (Some(cache), Ok(root)) = (
-                dirs::cache_dir(),
-                boubou_runtime::models::cache::desktop_root(),
-            ) else {
+            let Ok(root) = boubou_runtime::models::cache::account_root() else {
                 publish(Err("Cannot locate the model cache."));
                 return;
             };
@@ -158,15 +155,13 @@ mod menu {
                 let _ = self.commands.send(Command::Pause);
                 publish(Ok(Status::Paused));
             }
-            let runtime = Arc::new(boubou_runtime::Runtime::desktop(root.parent().unwrap()));
+            let runtime = Arc::new(boubou_runtime::Runtime::desktop(&root));
             self.activity = runtime.activity.clone();
             self.background = Some(Background::start(move |stopped| {
                 std::thread::scope(|scope| {
                     let api = runtime.clone();
                     scope.spawn(move || {
-                        if let Err(error) =
-                            boubou_server::desktop(&cache.join("boubou"), api.clone(), stopped)
-                        {
+                        if let Err(error) = boubou_server::desktop(&root, api.clone(), stopped) {
                             api.activity.set_listener(Listener::Failed);
                             trace("local_server_failed", format_args!("{error:#}"));
                         }

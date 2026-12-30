@@ -9,7 +9,6 @@ import argparse
 import contextlib
 import hashlib
 import http.client as http_client
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -18,6 +17,7 @@ import re
 import select
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -29,6 +29,7 @@ MAX_REPLY = 1 << 20
 START_TIMEOUT = 600
 HTTP_TIMEOUT = 180
 STOP_TIMEOUT = 20
+CERTIFICATE = "127.0.0.1/certificate.pem"
 
 
 class SmokeError(Exception):
@@ -46,24 +47,25 @@ def regular(path):
 
 def cold_cache(cache):
     require(cache.is_absolute(), "cache must be absolute")
+    defaults = [Path.home() / ".boubou"]
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    if local.is_absolute():
+        defaults.append(local / "BouBou")
+    resolved = cache.resolve()
+    require(resolved != Path(resolved.anchor) and not any(resolved.is_relative_to(path.resolve()) for path in defaults),
+            "use an isolated cache, not the default cache")
     cache.mkdir(mode=0o700, exist_ok=True)
     require(cache.is_dir() and not cache.is_symlink() and cache.stat().st_mode & 0o777 == 0o700,
             "cold cache must be a private real directory")
-    resolved = cache.resolve(strict=True)
-    defaults = [Path.home() / "Library/Caches/boubou", Path.home() / ".cache/boubou"]
-    if os.environ.get("XDG_CACHE_HOME"):
-        defaults.append(Path(os.environ["XDG_CACHE_HOME"]) / "boubou")
-    require(resolved != Path(resolved.anchor) and all(resolved != path.resolve() for path in defaults),
-            "use an isolated cache, not the default cache")
     require(not any(resolved.iterdir()), "native smoke requires an empty cache")
     return resolved
 
 
 def inventory(cache):
     """An offline restart must leave the same files with the same bytes and identities."""
-    root = cache / "qwen" / "hub"
+    root = cache / "models" / "hub"
     require(root.is_dir() and not root.is_symlink() and not root.parent.is_symlink(), "model cache is missing or unsafe")
-    require(not (cache / "qwen/runtimes").exists(), "unexpected Python runtime")
+    require(not (cache / "models/runtimes").exists(), "unexpected Python runtime")
     result = {}
     for path in root.rglob("*"):
         before = path.lstat()
@@ -89,22 +91,14 @@ def verify_native(executable, cache, *models):
 
 
 def ready_port(line, cache):
-    pattern = re.compile(
-        r"Ready\. Serving local at http://([^/:\s]+):([0-9]+)/v1\. "
-        r"Apps read the API key from (.+)\."
+    match = re.fullmatch(
+        r"Ready\. Serving local at https://127\.0\.0\.1:([0-9]{1,5})/v1\. "
+        r"Apps read the API key from (.+) and trust the certificate in (.+)\.", line.strip()
     )
-    match = pattern.search(line)
-    require(match is not None, "invalid ready line")
-    host, port, key_path = match.groups()
-    try:
-        loopback = ipaddress.ip_address(host).is_loopback
-        number = int(port)
-    except ValueError:
-        raise SmokeError("ready address is invalid") from None
-    require(loopback and host == "127.0.0.1" and 0 < number < 65536, "ready address is not local loopback")
-    require(Path(key_path) == cache / "serve" / "key", "ready key path does not match isolated cache")
-    require(line[match.end():].strip() == "" and not re.search(r"https?://", line[:match.start()]), "unexpected addresses in ready line")
-    return number
+    require(match and 0 < int(match[1]) < 65536, "invalid ready line")
+    require(Path(match[2]) == cache / "serve/key" and Path(match[3]) == cache / "serve" / CERTIFICATE,
+            "ready paths do not match isolated cache")
+    return int(match[1])
 
 
 def private_key(cache):
@@ -121,27 +115,33 @@ def private_key(cache):
     return key
 
 
-def http(port, method, path, key=None, body=None, headers=None, *, timeout=HTTP_TIMEOUT, backend=None):
-    require(0 < port < 65536 and path.startswith("/"), "invalid loopback request")
-    connection = http_client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-    request_headers = dict(headers or {})
-    if key is not None:
-        request_headers["Authorization"] = f"Bearer {key}"
-    try:
-        connection.request(method, path, body=body, headers=request_headers)
-        response = connection.getresponse()
+class Client:
+    def __init__(self, cache, port, key):
+        self.port = port
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.tls.load_verify_locations(cadata=(cache / "serve" / CERTIFICATE).read_text("ascii"))
+        self.authorization = f"Bearer {key}"
+
+    @contextlib.contextmanager
+    def request(self, method, path, body=None, headers=None, *, timeout=HTTP_TIMEOUT, authenticate=True):
+        connection = http_client.HTTPSConnection("127.0.0.1", self.port, timeout=timeout, context=self.tls)
+        request_headers = dict(headers or {})
+        if authenticate:
+            request_headers["Authorization"] = self.authorization
+        try:
+            connection.request(method, path, body=body, headers=request_headers)
+            yield connection.getresponse()
+        finally:
+            connection.close()
+
+
+def json_response(client, method, path, expected, body=None, headers=None, *, timeout=HTTP_TIMEOUT, backend=None):
+    with client.request(method, path, body, headers, timeout=timeout, authenticate=expected != 401) as response:
+        require(response.status == expected, f"expected HTTP {expected}, got {response.status}")
         if backend:
             require(response.getheader("Boubou-Backend") == backend, "unexpected transcription backend")
         data = response.read(MAX_REPLY + 1)
         require(len(data) <= MAX_REPLY, "HTTP response exceeds limit")
-        return response.status, data
-    finally:
-        connection.close()
-
-
-def json_response(port, method, path, expected, key=None, body=None, headers=None, *, timeout=HTTP_TIMEOUT, backend=None):
-    status, data = http(port, method, path, key, body, headers, timeout=timeout, backend=backend)
-    require(status == expected, f"expected HTTP {expected}, got {status}")
     try:
         value = json.loads(data)
     except (ValueError, UnicodeDecodeError):
@@ -150,13 +150,13 @@ def json_response(port, method, path, expected, key=None, body=None, headers=Non
     return value
 
 
-def file_models(port, key, *, speech, stt, installed):
-    json_response(port, "GET", "/v1/capabilities", 401)
-    capabilities = json_response(port, "GET", "/v1/capabilities", 200, key)
+def file_models(client, *, speech, stt, installed):
+    json_response(client, "GET", "/v1/capabilities", 401)
+    capabilities = json_response(client, "GET", "/v1/capabilities", 200)
     require(capabilities.get("selection") == "request" and capabilities.get("service") == "boubou"
             and capabilities.get("realtime", False) is None and capabilities.get("detection", False) is None
             and capabilities.get("api_version") == 3 and "voice_registration" not in capabilities, "unexpected file capabilities")
-    entries = json_response(port, "GET", "/v1/models", 200, key).get("data", [])
+    entries = json_response(client, "GET", "/v1/models", 200).get("data", [])
     models = {entry["id"]: entry for entry in entries}
     require(len(models) == len(entries), "duplicate file model")
     requested = {"speech": speech, "transcription": stt}
@@ -183,19 +183,18 @@ def file_models(port, key, *, speech, stt, installed):
     return models
 
 
-def disabled_routes(port, key):
+def disabled_routes(client):
     for method, path, headers in (
         ("GET", "/v1/audio/voices", {}),
         ("POST", "/v1/audio/speech", {"Content-Length": "0"}),
         ("GET", "/v1/realtime", {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}),
     ):
-        error = json_response(port, method, path, 400, key, headers=headers)
+        error = json_response(client, method, path, 400, headers=headers)
         require((error.get("error") or {}).get("code") == "invalid_request", "disabled route returned the wrong error")
-    status, _ = http(port, "GET", "/")
-    require(status == 404, "phone page is unexpectedly available")
+    json_response(client, "GET", "/", 404)
 
 
-def transcribe(port, key, wav, stt, *, backend=None, timeout=HTTP_TIMEOUT):
+def transcribe(client, wav, stt, *, backend=None, timeout=HTTP_TIMEOUT):
     audio = (b'--fixture\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
              b'Content-Type: audio/wav\r\n\r\n' + wav + b'\r\n')
     fields = {"model": stt, "backend": backend}
@@ -204,7 +203,7 @@ def transcribe(port, key, wav, stt, *, backend=None, timeout=HTTP_TIMEOUT):
     options = b"".join(f'--fixture\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
                        for name, value in fields.items() if value)
     payload = (audio + options if backend else options + audio) + b"--fixture--\r\n"
-    result = json_response(port, "POST", "/v1/audio/transcriptions", 200, key, payload,
+    result = json_response(client, "POST", "/v1/audio/transcriptions", 200, payload,
                            {"Content-Type": "multipart/form-data; boundary=fixture"},
                            timeout=timeout, backend=backend or "whisper.cpp")
     text = result.get("text")
@@ -221,7 +220,7 @@ def service(executable, cache, offline, *, api="transcription", env=None, cwd=No
     args = [str(executable), "--cache-dir", str(cache), "serve"]
     if api is not None:
         args.extend(["--apis", api])
-    args.extend(["--headless", "--require-key", "--port", "0"])
+    args.extend(["--headless", "--port", "0"])
     if offline:
         args.append("--offline")
     env = (os.environ if env is None else env).copy()
@@ -260,8 +259,7 @@ def service(executable, cache, offline, *, api="transcription", env=None, cwd=No
         except queue.Empty:
             raise SmokeError("startup timed out") from None
         require(port is not None, "service failed before a valid ready line")
-        key = private_key(cache)
-        yield port, key
+        yield Client(cache, port, private_key(cache))
     finally:
         forced = False
         premature = process.poll() is not None
@@ -300,12 +298,12 @@ def main():
     cache = cold_cache(args.cache)
     for offline in (False, True):
         print("warm offline launch" if offline else "cold launch", flush=True)
-        with service(args.boubou, cache, offline) as (port, key):
+        with service(args.boubou, cache, offline) as client:
             if offline:
                 require(inventory(cache) == initial, "model inventory changed after warm restart")
-            file_models(port, key, speech=None, stt=WHISPER, installed=offline)
-            disabled_routes(port, key)
-            transcribe(port, key, wav, WHISPER, backend="whisper.cpp" if offline else None, timeout=START_TIMEOUT)
+            file_models(client, speech=None, stt=WHISPER, installed=offline)
+            disabled_routes(client)
+            transcribe(client, wav, WHISPER, backend="whisper.cpp" if offline else None, timeout=START_TIMEOUT)
             if not offline:
                 verify_native(args.boubou, cache, WHISPER)
                 initial = inventory(cache)

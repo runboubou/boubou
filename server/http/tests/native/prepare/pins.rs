@@ -19,7 +19,7 @@ fn missing(reply: &str, param: &str) {
     let error = &body(reply)["error"];
     assert_eq!(error["code"], "missing_files", "{reply}");
     assert_eq!(error["param"], param, "{reply}");
-    assert!(reply.contains("boubou pull @file"), "{reply}");
+    assert!(reply.contains("BOUBOU_HOME or --cache-dir"), "{reply}");
 }
 
 #[test]
@@ -46,6 +46,12 @@ fn content_and_checks_accept_only_ids_and_report_a_missing_record_before_use() {
         let validate = |reply: String, field| {
             if model == id {
                 missing(&reply, field);
+                assert!(
+                    body(&reply)["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("boubou pull \"@file\"")
+                );
             } else {
                 refused(&reply, field, "invalid_request");
             }
@@ -93,7 +99,7 @@ fn content_and_checks_accept_only_ids_and_report_a_missing_record_before_use() {
             "invalid_request",
         );
     }
-    assert!(!cache.join("qwen").exists());
+    assert!(!cache.join("models").exists());
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 }
@@ -104,7 +110,7 @@ fn a_reader_this_build_lacks_is_unsupported_and_never_reported_as_missing() -> R
     use sha2::{Digest, Sha256};
 
     let cache = cache();
-    let records = cache.join("qwen/records");
+    let records = cache.join("models/records");
     fs::create_dir_all(&records)?;
     for (reader, variant, path) in [
         ("silero", "32k", "model.onnx"),
@@ -176,7 +182,7 @@ fn preparation_persists_the_pin_and_a_fresh_host_verifies_the_exact_speaker() ->
     };
     write_program(&dir.join("boubou-onnx"), "#!/bin/sh\nexit 1\n");
     let cache = dir.join("models");
-    let blobs = cache.join("qwen/blobs");
+    let blobs = cache.join("models/blobs");
     fs::create_dir_all(&blobs)?;
     // Synthetic ONNX Identity(style) with Kokoro's I/O and a zeroed 178-by-512 symbol table.
     let mut graph = STANDARD.decode(
@@ -299,6 +305,8 @@ fn preparation_persists_the_pin_and_a_fresh_host_verifies_the_exact_speaker() ->
     let absent = check(link, &select);
     missing(&absent, "model");
     assert!(!absent.contains(first));
+    assert!(absent.contains(&format!("boubou pull {} --backend onnxruntime", record.id)));
+    assert!(absent.contains("--voice") && !absent.contains("@file"));
     let staged = check(link, &ready);
     assert!(staged.starts_with("HTTP/1.1 200 "), "{staged}");
     assert_eq!(body(&staged), json!({"status":"ready"}));
@@ -311,12 +319,14 @@ fn preparation_persists_the_pin_and_a_fresh_host_verifies_the_exact_speaker() ->
     fs::write(&path, vec![1; speaker.len()])?;
     missing(&check(link, &realtime(&record.id)), "tts");
     fs::write(&path, &speaker)?;
-    let saved = fs::read_dir(cache.join("qwen/records"))?
+    let saved = fs::read_dir(cache.join("models/records"))?
         .next()
         .unwrap()?
         .path();
     fs::write(&saved, b"broken")?;
-    missing(&check(link, &ready), "model");
+    let broken = check(link, &ready);
+    missing(&broken, "model");
+    assert!(broken.contains("@file") && broken.contains("--voice"));
     assert_eq!(fs::read(saved)?, b"broken");
     drop(door);
     let door = desktop(&cache);

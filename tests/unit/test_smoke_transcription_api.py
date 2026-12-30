@@ -4,15 +4,27 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import smoke_transcription_api as smoke
 
 
 class NativeFiles(unittest.TestCase):
+    def test_cold_cache_leaves_account_stores_untouched(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            with patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home / "local")):
+                for path in (home / ".boubou", home / ".boubou/models", home / "local/BouBou"):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with self.assertRaises(smoke.SmokeError):
+                        smoke.cold_cache(path)
+                    self.assertFalse(path.exists())
+                self.assertEqual(smoke.cold_cache(home / "scratch"), home / "scratch")
+
     def test_inventory_checks_file_identity_and_digest(self):
         with TemporaryDirectory() as directory:
             cache = Path(directory)
-            folder = cache / "qwen/hub"
+            folder = cache / "models/hub"
             folder.mkdir(parents=True)
             file = folder / "model"
             file.write_bytes(b"first")
@@ -31,7 +43,7 @@ class NativeFiles(unittest.TestCase):
                 smoke.inventory(cache)
             file.unlink()
             other.rename(file)
-            (cache / "qwen/runtimes").mkdir()
+            (cache / "models/runtimes").mkdir()
             with self.assertRaises(smoke.SmokeError):
                 smoke.inventory(cache)
 

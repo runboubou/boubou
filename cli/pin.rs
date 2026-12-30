@@ -171,9 +171,10 @@ pub fn repair(error: anyhow::Error, target: &str, cache: &Path) -> anyhow::Error
 /// A verified model can still run or be exported if this cache cannot save another name.
 pub fn remember(name: &Local, id: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
     match name.remember(id, check) {
-        Err(e) if !e.is::<boubou_runtime::Cancelled>() => {
-            stderr(format!("Could not save the Hub name for {id}. {e:#}\n"))
-        }
+        Err(e) if !e.is::<boubou_runtime::Cancelled>() => stderr(format!(
+            "Could not save the Hub name for {id}. {}\n",
+            crate::error_message(&e)
+        )),
         result => result,
     }
 }
@@ -434,7 +435,8 @@ pub fn option(name: &str, value: &str) -> String {
 }
 
 fn cache_option(cache: &Path) -> String {
-    if std::env::var_os("BOUBOU_HOME").is_none() && crate::default_cache().as_deref() == Some(cache)
+    if std::env::var_os("BOUBOU_HOME").is_none()
+        && boubou_runtime::models::cache::account_root().is_ok_and(|root| root == cache)
     {
         String::new()
     } else {

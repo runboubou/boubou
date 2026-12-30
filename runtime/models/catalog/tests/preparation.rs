@@ -19,7 +19,7 @@ fn withdrawing_an_offer_stops_hashing_a_new_candidate() -> anyhow::Result<()> {
         ..SIX
     };
     let host = Runtime::desktop(&dir);
-    let path = dir.join("qwen").join(LARGE.files[0].path);
+    let path = dir.join("models").join(LARGE.files[0].path);
     fs::create_dir_all(path.parent().unwrap())?;
     for retire in [false, true] {
         let op = host.activity.admit(Source::Game, None).unwrap();
@@ -69,7 +69,7 @@ fn an_external_writer_satisfies_only_a_verified_offer() -> anyhow::Result<()> {
     };
     let host = Runtime::desktop(&dir);
     let op = host.activity.admit(Source::Preparation, None).unwrap();
-    let file = dir.join("qwen").join(SIX.files[0].path);
+    let file = dir.join("models").join(SIX.files[0].path);
     fs::create_dir_all(file.parent().unwrap())?;
     fs::write(&file, b"badbad")?;
     let files = &host.executor.files;
@@ -128,7 +128,9 @@ fn a_publication_during_a_larger_prompt_keeps_the_remaining_download_controllabl
         files: &[tiny(&RECOGNIZERS[1].files[0])],
         ..STT
     };
-    let partial = dir.join("qwen").join(format!("{}.part", SIX.files[0].path));
+    let partial = dir
+        .join("models")
+        .join(format!("{}.part", SIX.files[0].path));
     fs::create_dir_all(partial.parent().unwrap())?;
     fs::write(&partial, b"abc")?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -180,7 +182,7 @@ fn same_name_preparations_pause_cancel_and_reuse_another_publication() -> anyhow
     let activity = &runtime.activity;
     let requests = [Source::Game, Source::Preparation, Source::Preparation]
         .map(|source| activity.admit(source, Some("Reader".into())).unwrap());
-    let root = dir.join("qwen");
+    let root = dir.join("models");
     let partial = root.join(format!("{}.part", SIX.files[0].path));
     fs::create_dir_all(partial.parent().unwrap())?;
     fs::write(&partial, b"abc")?;
@@ -255,7 +257,7 @@ fn desktop_rechecks_the_approved_amount_and_never_parks_content_behind_a_writer(
         ..Selection::resolve([("stt", SIX.model)]).unwrap()
     };
     let host = Runtime::desktop(&dir);
-    let file = dir.join("qwen").join(SIX.files[0].path);
+    let file = dir.join("models").join(SIX.files[0].path);
     let partial = file.with_file_name(format!(
         "{}.part",
         file.file_name().unwrap().to_str().unwrap()
@@ -273,7 +275,7 @@ fn desktop_rechecks_the_approved_amount_and_never_parks_content_behind_a_writer(
         if let Phase::Consent(bytes) = entry.phase {
             let button = entry.control.unwrap().token;
             // Consent never holds a file lock. A competing writer need not wait.
-            let lock = crate::models::cache::preparation_lock(&dir.join("qwen"))?;
+            let lock = crate::models::cache::preparation_lock(&dir.join("models"))?;
             assert!(!entry.active && host.activity.maintenance().is_err());
             if let Some(old) = first.get() {
                 assert_eq!(bytes, 6);
@@ -324,11 +326,11 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     };
     assert!(models.check_capacity().is_ok());
     // Any attempt to prepare the first stage would fail on this file.
-    fs::write(dir.join("qwen"), b"not a directory")?;
+    fs::write(dir.join("models"), b"not a directory")?;
     test_support::write_program(&dir.join("boubou-whisper"), "#!/bin/sh\nexit 1\n");
     let open = || runtime.open(models.clone(), &|| Ok(())).err().unwrap();
 
-    let workers = dirs::data_local_dir().unwrap().join("boubou/workers");
+    let workers = crate::models::cache::account_root()?.join("workers");
     assert!(workers.starts_with(&dir));
     fs::create_dir_all(&workers)?;
     let mut held = fs::File::create_new(workers.join("0"))?;
@@ -382,7 +384,7 @@ fn a_local_group_waits_for_every_reader_before_hashing_its_first_file() -> Resul
         Model::Recognition(Bound::builtin(&SIX)),
         test_support::gguf().record()?.model(None, None)?,
     ];
-    let root = dir.join("qwen");
+    let root = dir.join("models");
     // Only hashing can tell that the first file is corrupt.
     let first = root.join(SIX.files[0].path);
     fs::create_dir_all(first.parent().unwrap())?;
@@ -394,7 +396,7 @@ fn a_local_group_waits_for_every_reader_before_hashing_its_first_file() -> Resul
     )?;
     assert!(models.iter().all(|m| runtime.can_reuse(m)));
 
-    let workers = dirs::data_local_dir().unwrap().join("boubou/workers");
+    let workers = crate::models::cache::account_root()?.join("workers");
     assert!(workers.starts_with(&dir));
     fs::create_dir_all(&workers)?;
     let mut held = fs::File::create_new(workers.join("0"))?;

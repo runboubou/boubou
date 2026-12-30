@@ -1,5 +1,5 @@
 mod key_file;
-pub(super) use key_file::local_key;
+pub(super) use key_file::{lock_file, read_key, read_secret};
 
 /// Refuse any second owner of this loopback port, including a listener
 /// that enables SO_REUSEADDR after this service has started.

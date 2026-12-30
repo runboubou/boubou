@@ -46,7 +46,14 @@ fn a_service_checks_its_port_and_key_before_its_models() {
             &format!("The key in {} is damaged.", key.display()),
         );
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
-        fails(options, 0, &format!("Run `chmod 600 {}`", key.display()));
+        fails(
+            options,
+            0,
+            &format!(
+                "Run `chmod 600 '{}'`",
+                key.to_string_lossy().replace('\'', "'\\''")
+            ),
+        );
         fs::remove_file(&key).unwrap();
     };
     // The local service needs no model, so it would start once these pass.

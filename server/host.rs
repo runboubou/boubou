@@ -73,19 +73,27 @@ fn taken(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
 }
 
-#[cfg(unix)]
-/// Do not send credentials to another process merely because it has the default port.
-fn running(port: u16) -> bool {
+/// The service must prove its identity before receiving even a local API key.
+fn running(cache: &Path, port: u16) -> bool {
+    let Ok(owner) = crate::http::local_listener(cache, port) else {
+        return false;
+    };
+    let Ok((certificate, key)) = crate::http::local_credentials(cache) else {
+        return false;
+    };
     let Ok(client) = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(1))
         .redirect(reqwest::redirect::Policy::none())
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(certificate)
         .build()
     else {
         return false;
     };
     let Ok(reply) = client
-        .get(format!("http://127.0.0.1:{port}/v1/capabilities"))
+        .get(format!("https://127.0.0.1:{port}/v1/capabilities"))
+        .bearer_auth(key)
         .send()
     else {
         return false;
@@ -96,15 +104,15 @@ fn running(port: u16) -> bool {
     use std::io::Read;
     serde_json::from_reader::<_, serde_json::Value>(reply.take(65536))
         .is_ok_and(|v| offers_all(&v, supports_generation()))
+        // An offline service can take over with the same credentials and capabilities.
+        && crate::http::local_listener(cache, port).is_ok_and(|now| now == owner)
 }
 
-#[cfg(unix)]
 fn supports_generation() -> bool {
     use boubou_runtime::models::catalog::Model;
     Model::supported().any(|m| matches!(m, Model::Generation(_)))
 }
 
-#[cfg(unix)]
 fn offers_all(v: &serde_json::Value, generator: bool) -> bool {
     // A failed CUDA probe can leave audio available. Distinguish an explicit
     // null from an older host that has never offered plain generation.
@@ -118,22 +126,17 @@ fn offers_all(v: &serde_json::Value, generator: bool) -> bool {
             .all(|operation| v[operation].is_object())
 }
 
-pub fn serve(cache: &Path, offline: bool, options: &Options, stopped: &AtomicBool) -> Result<()> {
-    let runtime = Arc::new(Runtime::new(cache, cfg!(windows) || offline));
+pub fn serve(cache: &Path, options: &Options, stopped: &AtomicBool) -> Result<()> {
+    let runtime = Arc::new(Runtime::new(cache, cfg!(windows) || options.offline));
     let door = match Door::open(options, cache, runtime.clone()) {
         Ok(door) => door,
-        #[cfg(unix)]
         Err(error)
-            if options.apis.is_none_or(|apis| apis == crate::Apis::ALL)
-                && options.port == DEFAULT_PORT
-                && !options.require_key
-                && !options.lan
-                && !offline
-                && dirs::cache_dir().is_some_and(|p| p.join("boubou") == cache)
-                && taken(&error)
-                && running(options.port) =>
+            if taken(&error)
+                && options.default_serve()
+                && boubou_runtime::models::cache::account_root().is_ok_and(|dir| dir == cache)
+                && running(cache, options.port) =>
         {
-            eprintln!("BouBou is already serving at http://127.0.0.1:{DEFAULT_PORT}/v1");
+            eprintln!("BouBou is already serving at https://127.0.0.1:{DEFAULT_PORT}/v1");
             return Ok(());
         }
         Err(error) => return Err(error),
@@ -170,16 +173,21 @@ mod tests {
         let other = Door::open(&Options::loopback(0), &cache, runtime.clone()).unwrap();
         let port = port(&other);
         let mut other = Some(other);
+        let until = Instant::now() + Duration::from_secs(5);
         let door = claim(&cache, &runtime, port, &AtomicBool::new(false), || {
-            #[cfg(unix)]
-            assert!(running(port));
             assert_eq!(runtime.activity.snapshot().listener, Listener::Occupied);
-            drop(other.take().expect("the port is free after one wait"));
+            if let Some(owner) = other.take() {
+                assert!(running(&cache, port));
+                drop(owner);
+            } else {
+                // A connection can keep the listener busy briefly after close.
+                assert!(Instant::now() < until, "the owner did not release the port");
+                thread::sleep(Duration::from_millis(10));
+            }
         });
         assert_eq!(runtime.activity.snapshot().listener, Listener::Listening);
         assert!(other.is_none(), "the desktop did not wait");
-        #[cfg(unix)]
-        assert!(running(port));
+        assert!(running(&cache, port));
         drop(door);
         std::fs::remove_dir_all(cache).unwrap();
     }
@@ -195,8 +203,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(runtime.activity.snapshot().listener, Listener::Listening);
-        #[cfg(unix)]
-        assert!(running(port(&door)));
+        assert!(running(&cache, port(&door)));
         drop(door);
         std::fs::remove_dir_all(cache).unwrap();
     }
@@ -214,11 +221,10 @@ mod tests {
         assert!(door.is_none());
         #[cfg(unix)]
         assert!(!vacant(port));
-        let result = serve(&cache, true, &Options::loopback(port), &stopped);
+        let result = serve(&cache, &Options::loopback(port), &stopped);
         assert!(taken(&result.unwrap_err()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn default_reuse_distinguishes_a_missing_generator_from_an_old_host() {
         let mut host = serde_json::json!({
@@ -235,7 +241,6 @@ mod tests {
         assert!(!offers_all(&host, true));
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_default_probe_distinguishes_a_restricted_listener_before_model_load() {
         let cache = std::env::temp_dir().join(format!("boubou-desktop-api-{}", std::process::id()));
@@ -263,14 +268,14 @@ mod tests {
             };
             let door = Door::open(&options, &cache, runtime.clone()).unwrap();
             assert_eq!(
-                running(port(&door)),
+                running(&cache, port(&door)),
                 apis.is_none_or(|mut apis| {
                     apis.generation |= !supports_generation();
                     apis == Apis::ALL
                 })
             );
         }
-        assert!(!cache.join("qwen").exists());
+        assert!(!cache.join("models").exists());
         std::fs::remove_dir_all(cache).unwrap();
     }
 }

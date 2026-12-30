@@ -1,11 +1,15 @@
 //! The local API of `boubou serve` without a model, through the real binary with a private
 //! cache and no models: everything here is answered before any model is prepared.
 
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
+    pki_types::{CertificateDer, pem::PemObject},
+};
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{Cursor, Read, Write},
-    net::TcpStream,
+    net::{IpAddr, Ipv4Addr, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
@@ -54,7 +58,7 @@ impl Server {
         server.port = loop {
             let printed = fs::read_to_string(&log).unwrap();
             if let Some(port) = printed
-                .split_once("at http://127.0.0.1:")
+                .split_once("Ready. Serving local at https://127.0.0.1:")
                 .and_then(|(_, rest)| rest.split_once("/v1"))
                 .and_then(|(port, _)| port.parse().ok())
             {
@@ -66,13 +70,11 @@ impl Server {
             );
             thread::sleep(Duration::from_millis(20));
         };
-        let key = fs::read_to_string(server.cache().join(if cfg!(windows) {
-            "api-key"
-        } else {
-            "serve/key"
-        }))
-        .unwrap();
+        let folder = server.cache().join("serve");
+        let key = fs::read_to_string(folder.join("key")).unwrap();
         server.key = key.trim().to_owned();
+        assert!(!fs::read_to_string(log).unwrap().contains(&server.key));
+        assert!(!folder.join("connection.json").exists());
         server
     }
 
@@ -86,10 +88,21 @@ impl Server {
 
     /// One request on its own connection, which the server closes after its JSON reply.
     fn send(&self, line: &str, fields: &str, body: &[u8]) -> (u16, Value) {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        stream
+        let certificate = self.cache().join("serve/127.0.0.1/certificate.pem");
+        let mut trusted = RootCertStore::empty();
+        trusted
+            .add(CertificateDer::from_pem_file(certificate).unwrap())
+            .unwrap();
+        let config = ClientConfig::builder()
+            .with_root_certificates(trusted)
+            .with_no_client_auth();
+        let local = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let session = ClientConnection::new(config.into(), local.into()).unwrap();
+        let socket = TcpStream::connect((local, self.port)).unwrap();
+        socket
             .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
+        let mut stream = StreamOwned::new(session, socket);
         let mut request = format!(
             "{line} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{fields}\r\n",
             self.port
@@ -303,12 +316,12 @@ fn discovery_and_detection_need_no_model_and_unknown_models_are_refused_first() 
         );
     }
 
-    // Nothing was prepared or downloaded: the cache holds only the service's own key folder.
+    // No model files were prepared or downloaded.
     let cache: Vec<_> = fs::read_dir(server.cache())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(cache, [if cfg!(windows) { "api-key" } else { "serve" }]);
+    assert_eq!(cache, ["serve"]);
 }
 
 #[test]
@@ -356,7 +369,7 @@ fn speech_refuses_invalid_fields_before_preparation() {
         400,
         "invalid_request",
     );
-    assert!(!server.cache().join("qwen").exists());
+    assert!(!server.cache().join("models").exists());
 }
 
 #[test]
@@ -404,13 +417,29 @@ fn speech_checks_model_kind_before_backend_and_never_registers_a_voice() {
         404,
         "not_found",
     );
-    assert!(!server.cache().join("qwen").exists());
+    assert!(!server.cache().join("models").exists());
+}
+
+#[test]
+fn loopback_requires_tls_and_the_account_key() {
+    let server = Server::start("access");
+    for auth in ["", "Authorization: Bearer unused\r\n"] {
+        refused(
+            server.send("GET /v1/capabilities", auth, b""),
+            401,
+            "invalid_api_key",
+        );
+    }
+    let (status, details) = server.send("GET /v1/capabilities", &server.bearer(), b"");
+    assert_eq!(status, 200);
+    assert!(details["realtime"].is_object());
+    assert_eq!(details["api_version"], 3);
 }
 
 #[cfg(windows)]
 #[test]
-fn windows_requires_the_listener_key_and_origin() {
-    let server = Server::start("access");
+fn windows_requires_the_listener_host_and_checks_the_origin() {
+    let server = Server::start("origin");
     let auth = server.bearer();
     let models = |fields: &str| server.send("GET /v1/models", fields, b"");
     refused(models(""), 401, "invalid_api_key");
@@ -421,7 +450,7 @@ fn windows_requires_the_listener_key_and_origin() {
     ] {
         refused(models(&format!("{auth}{extra}")), 403, "invalid_request");
     }
-    let origin = format!("Origin: http://127.0.0.1:{}\r\n", server.port);
+    let origin = format!("Origin: https://127.0.0.1:{}\r\n", server.port);
     assert_eq!(models(&format!("{auth}{origin}")).0, 200);
     refused(
         models(&format!("{auth}{origin}{origin}")),
@@ -433,10 +462,6 @@ fn windows_requires_the_listener_key_and_origin() {
         400,
         "ambiguous_credentials",
     );
-    let (status, details) = server.send("GET /v1/capabilities", &auth, b"");
-    assert_eq!(status, 200);
-    assert!(details["realtime"].is_object());
-    assert_eq!(details["api_version"], 3);
 }
 
 #[test]

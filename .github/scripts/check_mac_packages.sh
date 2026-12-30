@@ -69,7 +69,7 @@ inference() {
       echo "team=true" >> "$CAPACITY_REPORT"
     }
   done
-  test ! -e "$BOUBOU_HOME/qwen/runtimes"
+  test ! -e "$BOUBOU_HOME/models/runtimes"
 }
 # Downloads resume from the partial file, so a dropped connection only costs a retry.
 pull() {
@@ -80,7 +80,7 @@ pull() {
   return 1
 }
 model_files() {
-  find "$BOUBOU_HOME/qwen/hub" -type f -exec stat -f '%i %m %N' {} + | LC_ALL=C sort
+  find "$BOUBOU_HOME/models/hub" -type f -exec stat -f '%i %m %N' {} + | LC_ALL=C sort
 }
 
 check() {

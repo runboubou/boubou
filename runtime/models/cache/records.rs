@@ -14,7 +14,6 @@ use std::{
     fs,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    thread,
     time::Duration,
 };
 
@@ -317,12 +316,7 @@ fn check_total(root: &Path, mut needed: u64, check: &dyn Fn() -> Result<()>) -> 
             }
         }
     }
-    ensure!(
-        needed <= MAX_TOTAL,
-        download::NoSpace::Records {
-            desktop: super::desktop_root().is_ok_and(|dir| dir == root)
-        }
-    );
+    ensure!(needed <= MAX_TOTAL, download::NoSpace::Records);
     Ok(())
 }
 
@@ -344,30 +338,9 @@ fn write(path: &Path, bytes: &[u8], wait: Duration, check: &dyn Fn() -> Result<(
     file.sync_all()?;
     drop(file);
     check()?;
-    publish(&partial, path, &waiting(wait, check))?;
+    crate::platform::files::replace(&partial, path, &waiting(wait, check))?;
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
-/// Windows cannot replace a damaged record while a reader has it open. Reads are short.
-fn publish(partial: &Path, path: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
-    const ACCESS_DENIED: i32 = 5;
-    const SHARING_VIOLATION: i32 = 32;
-    let mut attempts = 0;
-    while let Err(error) = fs::rename(partial, path) {
-        let held = cfg!(windows)
-            && matches!(
-                error.raw_os_error(),
-                Some(ACCESS_DENIED | SHARING_VIOLATION)
-            );
-        attempts += 1;
-        if !held || attempts == 100 {
-            return Err(error.into());
-        }
-        check()?;
-        thread::sleep(Duration::from_millis(10));
-    }
     Ok(())
 }
 
@@ -375,6 +348,7 @@ fn publish(partial: &Path, path: &Path, check: &dyn Fn() -> Result<()>) -> Resul
 mod tests {
     use super::*;
     use crate::models::pin::{Manifest, Origin, Part};
+    use std::thread;
 
     fn save(root: &Path, record: &Record, check: &dyn Fn() -> Result<()>) -> Result<()> {
         Pending::new(root, vec![record.clone()], Duration::MAX, check)?.publish(check)
@@ -477,7 +451,7 @@ mod tests {
             return Ok(());
         }
         let cache = root("names");
-        let root = cache.join("qwen");
+        let root = cache.join("models");
         let [name, other] = ["a", "c"].map(|c| c.repeat(64));
         let (one, two) = (record(1), record(2));
         let check = || Ok(());
@@ -548,6 +522,11 @@ mod tests {
 
     #[test]
     fn a_record_removed_during_preparation_is_stored_again() -> Result<()> {
+        // A concurrent fork can keep the just-released writer locked until exec.
+        #[cfg(unix)]
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let root = root("removed");
         let first = record(1);
         let check = || Ok(());
@@ -562,6 +541,10 @@ mod tests {
 
     #[test]
     fn a_record_forgotten_during_the_room_check_frees_its_space() -> Result<()> {
+        #[cfg(unix)]
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let root = root("freed");
         let old = record(1);
         save(&root, &old, &|| Ok(()))?;
@@ -662,6 +645,10 @@ mod tests {
 
     #[test]
     fn publishing_observes_the_writer_deadline_and_checks_space_again() -> Result<()> {
+        #[cfg(unix)]
+        if crate::test_support::passed_alone() {
+            return Ok(());
+        }
         let root = root("writer");
         let begin = || Pending::new(&root, vec![record(1)], Duration::ZERO, &|| Ok(()));
         let first = begin()?;

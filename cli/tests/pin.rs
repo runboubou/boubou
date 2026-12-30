@@ -49,6 +49,8 @@ fn record(reader: &str, variant: &str, files: &[(&str, &str)], voices: &[&str]) 
     .unwrap()
 }
 
+const VAD_DIGEST: &str = "1a93ecc2a41ce9ecc286585232e28d8ac3c28a913dc622cad75a2ae9120f3a6a";
+
 fn vad() -> Record {
     record("silero", "16k", &[("graph", "silero_vad.onnx")], &[])
 }
@@ -59,9 +61,9 @@ fn reissue_is_local_deterministic_and_never_replaces_a_file() {
     let home = dir.path();
     let record = vad();
     // Seed the stored mapping by SHA-256 of the pin. No model download or launch is needed.
-    let store = home.join("cache/qwen/records");
+    let store = home.join("cache/models/records");
     fs::create_dir_all(&store).unwrap();
-    let mapping = store.join("1a93ecc2a41ce9ecc286585232e28d8ac3c28a913dc622cad75a2ae9120f3a6a");
+    let mapping = store.join(VAD_DIGEST);
     fs::write(&mapping, serde_json::to_vec(&record).unwrap()).unwrap();
     let stdout = run(home, &["pin", &record.id], 0);
     assert_eq!(Record::parse(&stdout.stdout).unwrap(), record);
@@ -150,7 +152,7 @@ fn offline_repair_keeps_the_selected_speaker_and_backend() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let record = speech();
-    let store = home.join("deploy space/qwen/records");
+    let store = home.join("deploy space/models/records");
     fs::create_dir_all(&store).unwrap();
     let mapping = store.join("7f9ca550162f94bcff1a4f0227f402be0c9415670f64a655760bf5abd7af9525");
     fs::write(mapping, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -323,6 +325,32 @@ fn cli_with_onnx(home: &Path) -> Command {
 
 #[cfg(unix)]
 #[test]
+fn a_full_custom_store_keeps_recovery_in_the_same_store() -> anyhow::Result<()> {
+    if !boubou_runtime::models::pin::supported() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let records = home.join("other library/models/records");
+    fs::create_dir_all(&records)?;
+    fs::File::create(records.join("filler"))?.set_len(16 << 20)?;
+    fs::write(home.join("record.json"), serde_json::to_vec(&vad())?)?;
+    let output = cli_with_onnx(&home)
+        .args(["--cache-dir", "other library"])
+        .args(["pull", "--offline", "@record.json"])
+        .output()?;
+    let error = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success());
+    assert!(
+        error.contains("--cache-dir") && error.contains("boubou forget ID"),
+        "{error}"
+    );
+    assert!(!home.join(".boubou/models").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn an_explicit_default_cache_can_override_boubou_home() {
     if passed_alone() {
         return;
@@ -334,12 +362,7 @@ fn an_explicit_default_cache_can_override_boubou_home() {
     let output = doctor.output().unwrap();
     assert!(String::from_utf8_lossy(&output.stderr).contains("`boubou pull silero-vad:5`"));
 
-    let base = if cfg!(target_os = "macos") {
-        "Library/Caches"
-    } else {
-        "cache"
-    };
-    let cache = home.join(base).join("boubou");
+    let cache = home.join(".boubou");
     let output = doctor
         .env("BOUBOU_HOME", "fallback")
         .arg("--cache-dir")
@@ -354,46 +377,43 @@ fn an_explicit_default_cache_can_override_boubou_home() {
     );
 }
 
-// Built-in models already reuse the desktop app's verified files this way.
 #[cfg(unix)]
 #[test]
-fn an_offline_run_imports_pinned_files_from_the_desktop_cache() {
-    if !boubou_runtime::models::pin::supported() || passed_alone() {
-        return;
-    }
+fn only_the_selected_models_directory_supplies_pins() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();
-    let digest = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
-    let mut manifest = vad().manifest().unwrap();
-    manifest.files[0].size = 1;
-    manifest.files[0].sha256 = digest.into();
-    let record = manifest.record().unwrap();
-    fs::write(home.join("vad.json"), serde_json::to_vec(&record).unwrap()).unwrap();
-    let (data, cache) = if cfg!(target_os = "macos") {
-        ("Library/Application Support", "Library/Caches")
-    } else {
-        ("data", "cache")
+    let root = home.join(".boubou");
+    let record = vad();
+    let bytes = serde_json::to_vec(&record).unwrap();
+    let seed = |store: &Path| {
+        let records = store.join("records");
+        fs::create_dir_all(&records).unwrap();
+        let pin = records.join(VAD_DIGEST);
+        fs::write(&pin, &bytes).unwrap();
+        pin
     };
-    let blobs = home.join(data).join("boubou/desktop/qwen/blobs");
-    fs::create_dir_all(&blobs).unwrap();
-    fs::write(blobs.join(digest), b"a").unwrap();
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 16_000,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut wav = hound::WavWriter::create(home.join("speech.wav"), spec).unwrap();
-    wav.write_sample(0i16).unwrap();
-    wav.finalize().unwrap();
-
-    let out = cli_with_onnx(&home)
-        .args(["run", "@vad.json", "speech.wav", "--offline"])
+    let unrelated = seed(&root.join("qwen"));
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_boubou"));
+    cli.env_remove("BOUBOU_HOME")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .args(["list", "--pins"]);
+    let empty = cli.output().unwrap();
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    let current = seed(&root.join("models"));
+    let listed = cli
+        .env("XDG_DATA_HOME", home.join("second"))
         .output()
         .unwrap();
-    // The one-byte fixture is no graph. It fails inspection after the import.
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(error.contains("do not match this reader"), "{error}");
-    let imported = home.join(cache).join("boubou/qwen/blobs").join(digest);
-    assert!(imported.is_file());
+    assert!(listed.status.success());
+    assert_eq!(String::from_utf8(listed.stdout).unwrap().trim(), record.id);
+    let other = cli
+        .arg("--cache-dir")
+        .arg(home.join("other data"))
+        .output()
+        .unwrap();
+    assert!(other.status.success() && other.stdout.is_empty());
+    assert_eq!(fs::read(unrelated).unwrap(), bytes);
+    assert_eq!(fs::read(current).unwrap(), bytes);
+    assert!(!home.join(".local/state/boubou").exists());
 }

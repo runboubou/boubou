@@ -21,13 +21,13 @@ path = "setup.rs"
 [dependencies]
 boubou-runtime.workspace = true
 boubou-game-link.workspace = true
-dirs.workspace = true
 
 [target.'cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 boubou-server.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 clap.workspace = true
+dirs.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

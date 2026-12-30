@@ -16,20 +16,13 @@ fn upload(link: &str, path: &str, fields: &[(&str, &str)], file: &[u8]) -> Strin
 
 fn upload_bytes(link: &str, path: &str, fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
     let body = multipart("file", fields, file);
-    let mut stream = TcpStream::connect(address(link)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let auth = if cfg!(windows) {
-        format!("Authorization: Bearer {}\r\n", key(link))
-    } else {
-        String::new()
-    };
+    let mut stream = local_tls(link);
     write!(
         stream,
-        "POST /v1/audio/{path} HTTP/1.1\r\nHost: {}\r\n{auth}\
+        "POST /v1/audio/{path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
          Content-Type: multipart/form-data; boundary=x\r\nContent-Length: {}\r\n\r\n",
         address(link),
+        key(link),
         body.len()
     )
     .unwrap();
@@ -107,27 +100,78 @@ fn there_is_no_phone_page() {
     fs::remove_dir_all(cache).unwrap();
 }
 
+#[test]
+fn plaintext_gets_no_http_response_or_upgrade() -> Result<()> {
+    let cache = cache();
+    for door in [
+        offline(&cache),
+        #[cfg(unix)]
+        at_lan(&cache),
+    ] {
+        let link = &door.links.here;
+        let host = address(link);
+        let headers = format!("Authorization: Bearer {}\r\n\r\n", key(link));
+        let upgrade = UPGRADE.replace("localhost", host);
+        let get = format!("GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\n{headers}");
+        let conversation =
+            format!("GET /v1/realtime?tts={POCKET}&voice=marius HTTP/1.1\r\n{upgrade}{headers}");
+        for request in [&get, &conversation] {
+            let mut socket = connect(host);
+            socket.write_all(request.as_bytes())?;
+            let mut bytes = Vec::new();
+            // A TLS alert, EOF or a reset can all end a bad handshake.
+            if let Err(e) = socket.read_to_end(&mut bytes) {
+                assert!(!matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ));
+            }
+            assert!(!bytes.windows(5).any(|s| s == b"HTTP/"));
+        }
+        let desk = door.desk.upgrade().unwrap();
+        assert!(desk.runtime.activity.snapshot().entries.is_empty());
+        // The very same requests still succeed inside TLS on this listener.
+        let secure = || {
+            #[cfg(unix)]
+            if desk.network.is_some() {
+                return lan_tls(&cache, link);
+            }
+            local_tls(link)
+        };
+        assert!(exchange(secure(), &get).starts_with("HTTP/1.1 200 "));
+        let mut socket = secure();
+        socket.write_all(conversation.as_bytes())?;
+        let mut status = [0; 12];
+        socket.read_exact(&mut status)?;
+        assert_eq!(&status, b"HTTP/1.1 101");
+    }
+    fs::remove_dir_all(cache)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn the_network_needs_both_tls_and_the_key() {
     let cache = cache();
     let door = at_lan(&cache);
     let link = &door.links.here;
+
     let secure = |text: &str| exchange(lan_tls(&cache, link), text);
     let visit = |auth: &str| format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}{auth}\r\n");
     // Nobody can approve a robot here, so its placeholder key is only a wrong one.
     for auth in ["", "Authorization: Bearer DUMMY\r\n"] {
-        api_refusal(&request(link, &visit(auth)), 403, "tls_required");
         api_refusal(&secure(&visit(auth)), 401, "invalid_api_key");
     }
     let auth = format!("Authorization: Bearer {}\r\n", key(link));
-    api_refusal(&request(link, &visit(&auth)), 403, "tls_required");
+
     refused(&secure(&visit(&auth)), "selection", "invalid_request");
     let models = secure(&format!(
         "GET /v1/models HTTP/1.1\r\nOrigin: https://page.test\r\n{auth}\r\n"
     ));
     assert!(models.starts_with("HTTP/1.1 200 "), "{models}");
     assert!(models.contains(API_CORS), "{models}");
+    let query = format!("GET /v1/models?key={} HTTP/1.1\r\n\r\n", key(link));
+    assert!(secure(&query).starts_with("HTTP/1.1 200 "));
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 }
@@ -137,10 +181,7 @@ fn a_visitor_already_connected_is_told_that_boubou_is_stopping() {
     let cache = cache();
     let door = offline(&cache);
     let host = address(&door.links.here);
-    let mut client = TcpStream::connect(host).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut client = local_tls(&door.links.here);
     client.write_all(b"GET /v1/realtime HTTP/1.1\r\n").unwrap();
     let desk = door.desk.upgrade().unwrap();
     let until = Instant::now() + Duration::from_secs(5);
@@ -285,14 +326,12 @@ fn startup_failure_reports_the_failed_stage_after_upgrade_without_a_session() ->
     let door = offline(&cache);
     let link = &door.links.here;
     let addr = address(link);
-    let mut request = format!("ws://{addr}/v1/realtime?tts={POCKET}&voice=marius&app_name=Reader")
+    let mut request = format!("wss://{addr}/v1/realtime?tts={POCKET}&voice=marius&app_name=Reader")
         .into_client_request()?;
     request
         .headers_mut()
         .insert("Authorization", format!("Bearer {}", key(link)).parse()?);
-    let socket = TcpStream::connect(addr)?;
-    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let (mut page, response) = tungstenite::client(request, socket)?;
+    let (mut page, response) = tungstenite::client(request, local_tls(link))?;
     assert_eq!(response.status(), 101);
     let event: Value = serde_json::from_str(page.read()?.to_text()?)?;
     assert_eq!(event["type"], "error");
@@ -305,6 +344,8 @@ fn startup_failure_reports_the_failed_stage_after_upgrade_without_a_session() ->
     let activity = door.desk.upgrade().unwrap().runtime.activity.clone();
     assert!(activity.snapshot().entries.is_empty());
     assert!(matches!(page.read()?, Message::Close(Some(frame)) if frame.code == CloseCode::Error));
+    // A WebSocket close is followed by a clean TLS end, not a truncated stream.
+    assert_eq!(page.get_mut().read(&mut [0])?, 0);
     drop((page, door));
     fs::remove_dir_all(cache)?;
     Ok(())
@@ -320,7 +361,7 @@ fn an_upload_and_maintenance_exclude_each_other() {
     let link = &door.links.here;
     let body = multipart("file", &[("model", DETECTOR)], &silence(16_000, 1));
     let head = format!(
-        "POST /v1/audio/detections?app_name=Dictation HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\n\
+        "POST /v1/audio/detections?app_name=Dictation HTTP/1.1\r\nHost: {0}\r\nOrigin: https://{0}\r\n\
          Authorization: Bearer {1}\r\nContent-Type: multipart/form-data; boundary=x\r\n\
          Content-Length: {2}\r\nExpect: 100-continue\r\n\r\n",
         address(link),
@@ -340,10 +381,7 @@ fn an_upload_and_maintenance_exclude_each_other() {
     drop(claim);
 
     // The upload wins: it is protected but inactive until its body arrives.
-    let mut client = TcpStream::connect(address(link)).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut client = local_tls(link);
     client.write_all(head.as_bytes()).unwrap();
     let mut invitation = [0; 25];
     client.read_exact(&mut invitation).unwrap();

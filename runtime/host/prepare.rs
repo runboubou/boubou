@@ -85,10 +85,10 @@ impl Runtime {
         })
     }
 
-    /// A metadata hint for local startup, including copies in the other default cache.
-    /// No files are fetched or copied. Opening still checks the worker and every digest.
+    /// A metadata hint for local startup. No files are fetched.
+    /// Opening still checks the worker and every digest.
     pub fn can_reuse(&self, model: &Model) -> bool {
-        self.executor.files.can_reuse(model, true)
+        self.executor.files.can_reuse(model)
     }
 
     /// A local session can skip file preparation only after any required
@@ -100,7 +100,7 @@ impl Runtime {
     }
 
     /// Verify a binding. Online may download, offline only inspects this cache.
-    /// Desktop can import local files and returns Busy immediately on writer contention.
+    /// Desktop can finish a complete partial and returns Busy immediately on writer contention.
     pub fn prepare(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         self.prepare_models(std::slice::from_ref(model), check)
     }

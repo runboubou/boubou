@@ -218,7 +218,7 @@ pub(super) fn fetch_observed(
     spec: &Download<'_>,
     dir: &Path,
     network: Option<u64>,
-    cached: Option<&mut dyn Read>,
+    data: Option<&[u8]>,
     observe: &dyn Fn(Option<u64>) -> Result<()>,
 ) -> Result<File> {
     let destination = dir.join(spec.file);
@@ -227,16 +227,13 @@ pub(super) fn fetch_observed(
         return Ok(file);
     }
     let partial = dir.join(format!("{}.part", spec.file));
-    // The desktop owns a removable copy. Never share a writable inode.
-    if let Some(mut source) = cached {
+    if let Some(data) = data {
         observe(None)?;
         fs::create_dir_all(dir)?;
         let kept = fs::metadata(&partial).map_or(0, |m| m.len());
         check_space(dir, spec.size.saturating_sub(kept))?;
         let mut out = resume(&partial, 0)?;
-        while std::io::copy(&mut (&mut source).take(CHUNK), &mut out)? == CHUNK {
-            check()?;
-        }
+        out.write_all(data)?;
         out.sync_all()?;
     }
     if verified(&partial, spec, &check)?.is_none() {
@@ -327,7 +324,7 @@ impl std::error::Error for VerificationFailed {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoSpace {
     Disk(u64),
-    Records { desktop: bool },
+    Records,
 }
 
 impl std::fmt::Display for NoSpace {
@@ -338,13 +335,9 @@ impl std::fmt::Display for NoSpace {
                 "Free up {} MB, then try again.",
                 bytes.div_ceil(1_000_000)
             ),
-            Self::Records { desktop } => {
-                let target = if *desktop { " --desktop" } else { "" };
-                write!(
-                    f,
-                    "Model record storage is full. Run `boubou list --pins{target}`, then `boubou forget ID{target}` for an unused record."
-                )
-            }
+            Self::Records => f.write_str(
+                "Model record storage is full. Run `boubou list --pins`, then `boubou forget ID` for an unused record.",
+            ),
         }
     }
 }
@@ -797,51 +790,16 @@ mod tests {
         drop(preparation(&root.0, "one", &stop)?);
         assert!(preparation_lock(&root.0).is_err());
         drop(second);
-        drop(preparation_lock(&root.0)?);
-        Ok(())
-    }
-
-    #[test]
-    fn a_waiter_reuses_a_verified_copy_without_sharing_writes() -> Result<()> {
-        if crate::test_support::passed_alone() {
-            return Ok(());
-        }
-        let dir = TestDir::new();
-        let api = dir.0.join("api");
-        let desktop = dir.0.join("desktop");
-        let digest = sha256(&b"abcdef"[..])?;
-        let spec = spec("", &digest);
-        for (source, target) in [(&api, &desktop), (&desktop, &api)] {
-            let first = preparation_lock(&api)?;
-            assert!(matches!(
-                preparation_lock(&api).unwrap_err().downcast_ref(),
-                Some(crate::Unavailable::Busy)
-            ));
-            assert!(
-                preparation(&api, &digest, &|| Err(crate::Cancelled.into()))
-                    .unwrap_err()
-                    .is::<crate::Cancelled>()
-            );
-            fs::write(source.join("weights"), b"abcdef")?;
-            drop(first);
-            let _second = preparation_lock(&api)?;
-            let read = || {
-                fetch_observed(
-                    &spec,
-                    target,
-                    None,
-                    verified(&source.join("weights"), &spec, &|| Ok(()))?
-                        .as_mut()
-                        .map(|file| file as &mut dyn Read),
-                    &|_| Ok(()),
-                )
-            };
-            let copy = read()?;
-            fs::write(source.join("weights"), b"broken")?;
-            assert_eq!(contents(copy), b"abcdef");
-            fs::remove_file(target.join("weights"))?;
-            assert!(read().is_err());
-        }
+        let _removal = preparation_lock(&root.0)?;
+        assert!(matches!(
+            preparation_lock(&root.0).unwrap_err().downcast_ref(),
+            Some(crate::Unavailable::Busy)
+        ));
+        assert!(
+            preparation(&root.0, "one", &stop)
+                .unwrap_err()
+                .is::<crate::Cancelled>()
+        );
         Ok(())
     }
 

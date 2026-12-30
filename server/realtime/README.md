@@ -13,10 +13,10 @@ Start a host and check its readiness with the [Server guide](../README.md). See 
 
 ## Open a session
 
-Name each stage the app needs. A text chat needs only `llm`.
+Connect over WSS with the [account certificate and key](../README.md#connect-from-the-same-account). Name each stage the app needs. A text chat needs only `llm`.
 
 ```text
-ws://127.0.0.1:2682/v1/realtime?stt=whisper-base&llm=Qwen3.5-4B-Q4_K_M&tts=pocket-tts:english_2026-10
+wss://127.0.0.1:2682/v1/realtime?stt=whisper-base&llm=Qwen3.5-4B-Q4_K_M&tts=pocket-tts:english_2026-10
 ```
 
 | Query field | Use |
@@ -78,7 +78,7 @@ Use a nonblank string for a complete `say` line. Only output options apply to su
 
 ### Speak as text arrives
 
-When your app writes the line in parts, open one audio response. For a TTS-only session use `ws://127.0.0.1:2682/v1/realtime?tts=pocket-tts:english_2026-10`. In a text-mode session with a voice, include `"output_modalities":["audio"]` in the response. If BouBou generates the reply, it already speaks by sentence.
+When your app writes the line in parts, open one audio response. For a TTS-only session use `wss://127.0.0.1:2682/v1/realtime?tts=pocket-tts:english_2026-10`. In a text-mode session with a voice, include `"output_modalities":["audio"]` in the response. If BouBou generates the reply, it already speaks by sentence.
 
 Wait for `session.created`. Both this event and `session.updated` report read-only `session.streaming` fields for the selected voice, including stored model IDs. `say:true` means you may append text. `tts:true` means the voice can deliver audio while a passage is still being synthesized. A voice with `tts:false` delivers each passage once it is ready.
 
@@ -149,7 +149,7 @@ Smart Turn evaluates the last eight seconds at most once per silence. If the spe
 
 An optional `after` guards the commit. A stale commit discards its own clip. Once `input_audio_buffer.committed` arrives, cancelling the reply leaves recognition intact.
 
-**Live captions.** Try `ws://127.0.0.1:2682/v1/realtime?stt=zipformer2:en`. With either turn mode, check `session.streaming.stt` in `session.created` or `session.updated`. If true, the session can recognize buffered speech before commit. Short turns and busy workers may skip drafts. Whisper and Parakeet run once after commit.
+**Live captions.** Try `wss://127.0.0.1:2682/v1/realtime?stt=zipformer2:en`. With either turn mode, check `session.streaming.stt` in `session.created` or `session.updated`. If true, the session can recognize buffered speech before commit. Short turns and busy workers may skip drafts. Whisper and Parakeet run once after commit.
 
 On `conversation.item.input_audio_transcription.interim`, replace the draft for `item_id` with the entire `transcript`, even if shorter or empty. The commit uses the same ID. Keep only the text from `.completed`. Remove a draft on `.discarded`, `.failed` or disconnect. Only final words can enter history or start a reply.
 

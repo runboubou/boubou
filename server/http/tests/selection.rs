@@ -151,7 +151,7 @@ fn filters_limit_discovery_and_requests_without_loading_a_model() {
             assert!(reply.contains("\r\nx-should-retry: false\r\n"));
             assert_eq!(reply.contains("--apis"), !offered);
         }
-        assert!(!cache.join("qwen").exists());
+        assert!(!cache.join("models").exists());
         drop(door);
         fs::remove_dir_all(cache).unwrap();
     }

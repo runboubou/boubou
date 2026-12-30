@@ -91,7 +91,6 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         | Refusal::Method(_)
         | Refusal::Upgrade
         | Refusal::LocalOnly
-        | Refusal::TlsRequired
         | Refusal::KeyInUrl
         | Refusal::InvalidKey
         | Refusal::AmbiguousCredentials
@@ -123,7 +122,7 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
     }
 }
 
-fn refusals() -> [Refusal; 18] {
+fn refusals() -> [Refusal; 17] {
     [
         Refusal::NotFound,
         Refusal::NoPrefix,
@@ -132,7 +131,6 @@ fn refusals() -> [Refusal; 18] {
         Refusal::Framing,
         Refusal::ContentType,
         Refusal::LongHead,
-        Refusal::TlsRequired,
         Refusal::LocalOnly,
         Refusal::KeyInUrl,
         Refusal::InvalidKey,
@@ -219,7 +217,9 @@ fn the_description_lists_each_route_with_the_method_the_gateway_takes() {
     let spec = spec();
     assert_eq!(spec["info"]["version"], "3");
     assert_eq!(spec["openapi"], "3.1.0");
-    assert_eq!(spec["servers"][0]["url"], "http://127.0.0.1:2682/v1");
+    assert_eq!(spec["servers"][0]["url"], "https://127.0.0.1:2682/v1");
+    assert_eq!(spec["security"], json!([{"bearer": []}]));
+    assert!(spec.get("x-boubou-keyless").is_none());
     let paths = spec["paths"].as_object().unwrap();
     let desktop_cache = cache();
     let desktop = Door::open(
@@ -480,7 +480,7 @@ fn discovery_models_and_voices_match_their_schemas() {
             let response = request(
                 link,
                 &format!(
-                    "POST /api/generate HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nAuthorization: Bearer {}\r\n\
+                    "POST /api/generate HTTP/1.1\r\nHost: {}\r\nOrigin: https://{}\r\nAuthorization: Bearer {}\r\n\
                      Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_gen}",
                     address(link),
                     address(link),
@@ -588,7 +588,7 @@ fn capabilities_advertise_model_pins_generation_and_exclusive_check_or_prepare()
 fn generate_request_and_responses_enforce_the_contract() {
     let spec = spec();
     let item = &spec["paths"]["/api/generate"];
-    assert_eq!(item["servers"][0]["url"], "http://127.0.0.1:2682");
+    assert_eq!(item["servers"][0]["url"], "https://127.0.0.1:2682");
     assert_eq!(
         request_target(&spec, "/api/generate", item),
         "/api/generate"

@@ -17,8 +17,17 @@ fn link_folder(target: &Path, link: &Path) {
     }
 }
 
-const OURS: [&str; 15] = [
-    "api-key",
+const OURS: [&str; 24] = [
+    "serve/key",
+    "serve/key.new",
+    "serve/connection.json",
+    "serve/connection.json.new",
+    "serve/lock",
+    "serve/127.0.0.1/lock",
+    "serve/127.0.0.1/key.der",
+    "serve/127.0.0.1/key.der.new",
+    "serve/127.0.0.1/certificate.pem",
+    "serve/127.0.0.1/certificate.pem.new",
     "desktop.lock",
     "startup.lock",
     "link.lock",
@@ -36,15 +45,22 @@ const OURS: [&str; 15] = [
 ];
 
 const MODELS: [&str; 3] = [
-    "qwen/hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
-    "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
-    "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin.part",
+    "models/hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+    "models/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
+    "models/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin.part",
 ];
 
 // Other processes can be waiting on this lock during an uninstall.
-const MODEL_LOCK: [&str; 1] = ["qwen/install.lock"];
-const OTHERS: [&str; 9] = [
-    "qwen/hub/other.gguf",
+const MODEL_LOCK: [&str; 1] = ["models/install.lock"];
+const OTHERS: [&str; 16] = [
+    "api-key",
+    "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
+    "serve/key.new.new",
+    "serve/lock.new",
+    "serve/127.0.0.1/lock.new",
+    "serve/127.0.0.1/certificate.pem.new.new",
+    "serve/other/key.der",
+    "models/hub/other.gguf",
     "notes.txt",
     "BouBou-Setup.exe.txt",
     "voices/mine.wav",
@@ -86,8 +102,18 @@ impl Data {
         fs::write(path, b"12345").unwrap();
     }
 
+    fn service(&self) -> Option<File> {
+        claim_service(&self.folder).unwrap()
+    }
+
     fn remove(&self, keep_models: bool) -> Vec<PathBuf> {
-        remove(&self.folder, keep_models, Duration::ZERO, ())
+        remove(
+            &self.folder,
+            keep_models,
+            Duration::ZERO,
+            (),
+            self.service(),
+        )
     }
 
     /// Every file, with `/`, in order.
@@ -128,10 +154,10 @@ fn sorted(files: &[&[&str]]) -> Vec<String> {
 #[test]
 fn everything_of_boubou_goes_and_the_models_only_if_the_person_does_not_keep_them() {
     for others in [&[][..], &OTHERS] {
-        let data = Data::new(&[&OURS, &MODELS, others]);
+        let data = Data::new(&[&OURS, &MODEL_LOCK, &MODELS, others]);
         assert_eq!(models(&data.folder), 5 * MODELS.len() as u64);
         assert!(data.remove(true).is_empty());
-        assert_eq!(data.files(), sorted(&[&MODELS, others]));
+        assert_eq!(data.files(), sorted(&[&MODEL_LOCK, &MODELS, others]));
         assert_eq!(models(&data.folder), 5 * MODELS.len() as u64);
 
         assert!(data.remove(false).is_empty());
@@ -152,12 +178,32 @@ fn without_models_there_is_nothing_to_keep() {
 }
 
 #[test]
+fn an_unmanaged_models_folder_stays_unchanged() {
+    let files = [
+        "models/proof.gguf",
+        "models/records/notes",
+        "models/hub/custom.gguf",
+        "models/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "models/records/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ];
+    let data = Data::new(&[&files]);
+    let proof = data.folder.join(files[0]);
+    let original = fs::read(&proof).unwrap();
+    assert_eq!(models(&data.folder), 0);
+    assert!(data.remove(false).is_empty());
+    assert_eq!(data.files(), sorted(&[&files]));
+    assert_eq!(fs::read(proof).unwrap(), original);
+}
+
+#[test]
 fn a_link_goes_and_what_it_leads_to_stays() {
     // In place of each folder that BouBou makes, and inside of those that go as a whole.
     for link in [
         "previous",
         "old",
         "logs",
+        "serve",
+        "serve/127.0.0.1",
         "reports",
         "cuda-cache",
         "cuda-cache/a/b",
@@ -181,7 +227,7 @@ fn a_data_folder_that_is_a_link_is_left_alone_and_reported() {
     let link = data.outside.join("link");
     link_folder(&data.folder, &link);
     assert_eq!(models(&link), 0);
-    let left = remove(&link, false, Duration::ZERO, ());
+    let left = remove(&link, false, Duration::ZERO, (), None);
     assert_eq!(left.iter().collect::<Vec<_>>(), [&link]);
     assert!(link.symlink_metadata().is_ok());
     assert_eq!(data.files(), sorted(&[&OURS, &MODELS]));
@@ -206,9 +252,9 @@ fn files_in_use_are_reported_and_stop_nothing_else() {
     let wait = Duration::from_millis(300);
     let begun = Instant::now();
     #[cfg(windows)]
-    let mut left = remove(&data.folder, false, wait, ());
+    let mut left = remove(&data.folder, false, wait, (), data.service());
     #[cfg(unix)]
-    let mut left = remove_with(&data.folder, false, wait, (), |path| {
+    let mut left = remove_with(&data.folder, false, wait, (), data.service(), |path| {
         if paths.iter().any(|locked| locked == path) {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -227,7 +273,10 @@ fn a_file_that_is_free_soon_goes() {
     let data = Data::new(&[&OURS]);
     let tries = std::cell::Cell::new(0);
     let wait = Duration::from_secs(20);
-    let left = remove_with(&data.folder, false, wait, (), |path| {
+    let left = remove_with(&data.folder, false, wait, (), data.service(), |path| {
+        if path.ends_with("serve/lock") {
+            assert!(!data.folder.join("logs/boubou.log").exists());
+        }
         if name(path) == "boubou.log" && tries.replace(tries.get() + 1) < 2 {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -267,20 +316,73 @@ fn the_claim_ends_before_its_lock_goes() {
         }
     }
     let data = Data::new(&[&OURS]);
-    remove(&data.folder, false, Duration::ZERO, Claim(&data.folder));
+    remove(
+        &data.folder,
+        false,
+        Duration::ZERO,
+        Claim(&data.folder),
+        data.service(),
+    );
     assert!(!data.folder.exists());
 }
 
 #[test]
 fn a_redirected_model_cache_is_never_followed() {
-    let data = Data::new(&[&MODELS]);
+    let data = Data::new(&[&MODEL_LOCK, &MODELS]);
     let target = data.outside.join("other");
-    let cache = data.folder.join("qwen");
+    let cache = data.folder.join("models");
     fs::rename(&cache, &target).unwrap();
     link_folder(&target, &cache);
     assert_eq!(models(&data.folder), 0);
     assert_eq!(data.remove(false), [cache]);
     for model in MODELS {
-        assert!(target.join(model.strip_prefix("qwen/").unwrap()).exists());
+        assert!(target.join(model.strip_prefix("models/").unwrap()).exists());
     }
+}
+
+#[test]
+fn a_linked_hub_is_not_counted_or_cleaned() {
+    let data = Data::new(&[&MODEL_LOCK, &MODELS]);
+    let hub = data.folder.join("models/hub");
+    let target = data.outside.join("user models");
+    fs::rename(&hub, &target).unwrap();
+    link_folder(&target, &hub);
+    assert_eq!(models(&data.folder), 0);
+    assert!(data.remove(false).is_empty());
+    for model in MODELS {
+        assert!(
+            target
+                .join(model.strip_prefix("models/hub/").unwrap())
+                .is_file()
+        );
+    }
+}
+
+#[test]
+fn a_service_that_starts_after_the_claim_keeps_its_identity() {
+    let data = Data::new(&[]);
+    let claim = data.service();
+    data.write("serve/lock");
+    data.write("serve/key");
+    assert!(remove(&data.folder, true, Duration::ZERO, (), claim).is_empty());
+    assert_eq!(data.files(), ["serve/key", "serve/lock"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_live_service_blocks_removal_but_not_other_services() -> io::Result<()> {
+    let data = Data::new(&[&["serve/lock", "serve/key"]]);
+    let path = data.folder.join("serve/lock");
+    let start = || boubou_runtime::platform::files::open(&path);
+    let first = start().unwrap();
+    let second = start().unwrap();
+    drop(first);
+    assert!(claim_service(&data.folder).is_err());
+    assert!(data.folder.join("serve/key").exists());
+    drop(second);
+    let claim = claim_service(&data.folder)?;
+    assert!(start().is_err());
+    assert!(remove(&data.folder, true, Duration::ZERO, (), claim).is_empty());
+    assert!(!data.folder.exists());
+    Ok(())
 }

@@ -50,7 +50,7 @@ boubou doctor hf.co/unsloth/SmolLM3-3B-GGUF
 boubou pull hf.co/unsloth/SmolLM3-3B-GGUF
 ```
 
-`doctor` checks the local copy. `pull` checks for an update to the selected file and speaker. If the update fails, the previous version stays available. Use `pull --offline` to verify it locally or `pull ID` to repair that exact version online. Older caches without saved names need one online setup by name. Existing IDs and JSON still work offline with the files present.
+`doctor` checks the local copy. `pull` checks for an update to the selected file and speaker. If the update fails, the previous version stays available. Use `pull --offline` to verify it locally or `pull ID` to repair that exact version online. Only files and records in the selected store are available offline.
 
 The [reader and device requirements](../runtime/models/README.md) cover Apple silicon and x86-64 Linux with worker isolation. A matching filename alone cannot guarantee compatibility. A trial prints its selection and a command to reproduce it even if the repository changes.
 
@@ -83,7 +83,21 @@ On another host, use `boubou pull @speech.json` to stage the default speaker. Re
 
 - `boubou pin ID -o copy.json` exports the saved record without contacting the Hub.
 - `boubou forget ID` releases the ID and its saved names. Shared files stay on disk. Keep the original JSON to restore it with `boubou pull @file.json` or `boubou pull --offline @file.json` if the assets are still cached.
-- Use `boubou list --pins --desktop` and `boubou forget ID --desktop` for Desktop's separate store. Omit `--cache-dir` and unset `BOUBOU_HOME` when choosing Desktop.
+
+## Model storage
+
+Desktop, `run` and `serve` share one data root per OS account.
+
+| System | Default model directory |
+| --- | --- |
+| macOS and Linux | `~/.boubou/models` |
+| Windows | `%LOCALAPPDATA%\BouBou\models` |
+
+Paste the path in Finder’s Go to Folder or the File Explorer address bar. Back up only `models`. It holds every model family, saved names, IDs and partial downloads. Keep [service credentials](../server/README.md#connect-from-the-same-account) in `serve` private. BouBou verifies files before use. Use `boubou list --pins` and `boubou forget ID` to manage selections.
+
+For a separate CLI or service root, set `BOUBOU_HOME` or pass `--cache-dir PATH`. The flag takes precedence. Use the same root for `pull`, `run` and `serve`. Each root has its own `models` and `serve` directories. Desktop uses the account default. Worker memory reservations apply across roots.
+
+On Linux a different `XDG_DATA_HOME` at login never changes the store. Use a local account with a writable data directory for service credentials and worker reservations.
 
 ## Run alongside apps
 

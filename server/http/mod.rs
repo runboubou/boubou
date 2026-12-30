@@ -9,9 +9,7 @@ use anyhow::{Context, Result, ensure};
 use boubou_runtime::Runtime;
 use response::content_post;
 pub(crate) use response::{Refusal, chunk, finish, record};
-#[cfg(unix)]
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
-#[cfg(any(unix, test))]
 use std::net::Ipv4Addr;
 use std::{
     borrow::Cow,
@@ -30,8 +28,8 @@ use std::{
 use std::{fs, sync::mpsc};
 
 mod access;
-#[cfg(unix)]
 mod credentials;
+pub(crate) use credentials::{local_credentials, local_listener};
 pub(crate) mod form;
 #[cfg(unix)]
 mod names;
@@ -47,9 +45,25 @@ const MAX_HTTP_HEAD: usize = 8192;
 const MAX_HEADERS: usize = 64;
 /// Connections answered at once. Beyond this, a new connection is closed unread.
 const MAX_REQUESTS: usize = 32;
-/// A plain or TLS connection.
-pub(crate) trait Stream: Read + Write + Send {}
-impl<T: Read + Write + Send> Stream for T {}
+/// Send a TLS close notification before a TCP half-close, including early upload refusals.
+pub(crate) trait Stream: Read + Write + Send {
+    fn finish(&mut self) -> io::Result<()> {
+        self.flush()
+    }
+}
+#[cfg(test)]
+impl Stream for TcpStream {}
+impl Stream for StreamOwned<ServerConnection, TcpStream> {
+    fn finish(&mut self) -> io::Result<()> {
+        self.conn.send_close_notify();
+        self.flush()
+    }
+}
+impl<T: Stream> Stream for &mut T {
+    fn finish(&mut self) -> io::Result<()> {
+        (**self).finish()
+    }
+}
 
 /// An empty slice means no data yet. EOF ends the request.
 fn receive<'a>(from: &mut impl Read, buffer: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
@@ -85,10 +99,13 @@ const DRAIN: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 
 const MAX_PREPARATIONS: usize = MAX_REQUESTS / 4;
 
 struct Desk {
+    // The read handle allows concurrent launches but prevents uninstall while serving.
+    #[cfg(windows)]
+    _service: std::fs::File,
     key: String,
-    require_key: bool,
+    local: Arc<ServerConfig>,
     #[cfg(unix)]
-    identity: Option<Arc<ServerConfig>>,
+    network: Option<(Ipv4Addr, Arc<ServerConfig>)>,
     runtime: Arc<Runtime>,
     apis: Apis,
     closing: Arc<AtomicBool>,
@@ -136,7 +153,7 @@ impl Request<'_, '_> {
     /// Someone at this computer must be able to approve a download asked for from it.
     pub(crate) fn prepares(&self) -> bool {
         #[cfg(unix)]
-        let local = self.desk.identity.is_none();
+        let local = self.desk.network.is_none();
         #[cfg(windows)]
         let local = true;
         local && self.runtime().is_desktop()
@@ -183,20 +200,21 @@ impl Request<'_, '_> {
         )
     }
 
-    pub(crate) fn finish_refusal(&self) {
+    pub(crate) fn finish_refusal(&self, stream: &mut impl Stream) {
         if self.parsed.method == Some("POST") {
-            let _ = finish_refused_upload(self.socket);
+            let _ = finish_refused_upload(stream, self.socket);
         }
     }
 
     /// Reject before upload. Saturated setup slots must release connections promptly.
-    pub(crate) fn reject(&self, stream: &mut impl Write, reason: Refusal) -> Result<()> {
+    pub(crate) fn reject(&self, stream: &mut impl Stream, reason: Refusal) -> Result<()> {
         let busy = reason == Refusal::Busy;
         self.refuse(stream, reason)?;
         if busy {
+            let _ = stream.finish();
             let _ = discard_upload(self.socket, LEAVING);
         } else {
-            self.finish_refusal();
+            self.finish_refusal(stream);
         }
         Ok(())
     }
@@ -242,7 +260,7 @@ impl Drop for Connection {
 /// A service listens on loopback unless LAN access was explicitly requested.
 pub struct Options {
     pub port: u16,
-    pub require_key: bool,
+    pub offline: bool,
     pub apis: Option<Apis>,
     #[cfg(unix)]
     pub lan: bool,
@@ -251,10 +269,21 @@ pub struct Options {
 }
 
 impl Options {
+    /// Only an unrestricted local listener can satisfy a plain `boubou serve`.
+    pub(crate) fn default_serve(&self) -> bool {
+        #[cfg(unix)]
+        if self.lan {
+            return false;
+        }
+        self.port == crate::DEFAULT_PORT
+            && !self.offline
+            && self.apis.is_none_or(|apis| apis == Apis::ALL)
+    }
+
     pub(crate) fn loopback(port: u16) -> Self {
         Self {
             port,
-            require_key: cfg!(windows),
+            offline: false,
             apis: None,
             #[cfg(unix)]
             lan: false,
@@ -327,6 +356,8 @@ impl Door {
         #[cfg(unix)] network: Option<Ipv4Addr>,
         #[cfg(unix)] names_service: Option<&str>,
     ) -> Result<Self> {
+        let folder = cache.join("serve");
+        let start = credentials::start(&folder)?;
         #[cfg(unix)]
         let listeners = listen(options.port, network);
         #[cfg(windows)]
@@ -338,31 +369,36 @@ impl Door {
             )
         })?;
         let port = listeners[0].local_addr()?.port();
-        let mut ready = format!("Ready. Serving local at http://127.0.0.1:{port}/v1");
-        #[cfg(unix)]
-        let key = credentials::key(cache)?;
-        #[cfg(unix)]
-        let key_path = cache.join("serve/key");
+        let mut ready = format!("Ready. Serving local at https://127.0.0.1:{port}/v1");
+        let key = credentials::load_key(cache)?;
+        let local = credentials::identity(
+            cache,
+            Ipv4Addr::LOCALHOST,
+            #[cfg(unix)]
+            None,
+        )?;
+        if port == crate::DEFAULT_PORT {
+            credentials::publish_connection(&folder, options.default_serve())?;
+        }
+        // The optional LAN names service may be slow. Other local ports can start now.
         #[cfg(windows)]
-        let (key_path, key) = {
-            std::fs::create_dir_all(cache)?;
-            boubou_runtime::platform::files::local(cache)?;
-            windows::local_key(cache)?
-        };
+        start.unlock()?;
+        #[cfg(unix)]
+        drop(start);
         #[cfg(unix)]
         let names = match (network, names_service) {
             (Some(_), Some(service)) => Some(names::start(cache, service)?),
             _ => None,
         };
         #[cfg(unix)]
-        let identity = network.map(|address| credentials::identity(cache, address, names.clone()))
+        let identity = network.map(|address| credentials::identity(cache, address, names.clone()).map(|tls| (address, tls)))
             .transpose()
             .map_err(|error| {
                 if error.is::<credentials::Stalled>() {
                     return error;
                 }
                 error.context(
-                    "Cannot prepare the HTTPS certificate. Delete the cache's serve folder and retry.",
+                    "Cannot prepare the LAN certificate. Check this address's service files and retry.",
                 )
             })?;
         #[cfg(unix)]
@@ -370,7 +406,7 @@ impl Door {
             let own = cache
                 .join("serve")
                 .join(address.to_string())
-                .join("certificate.der");
+                .join(credentials::certificate_name(address));
             let fallback = format!("https://{address}:{port}");
             let link = names
                 .as_ref()
@@ -390,14 +426,17 @@ impl Door {
             link.unwrap_or(fallback)
         });
         ready.push_str(&format!(
-            ". Apps read the API key from {}.",
-            key_path.display()
+            ". Apps read the API key from {} and trust the certificate in {}.",
+            folder.join("key").display(),
+            folder.join(credentials::PEM).display()
         ));
         let desk = Arc::new(Desk {
+            #[cfg(windows)]
+            _service: start,
             key,
-            require_key: cfg!(windows) || options.require_key,
+            local,
             #[cfg(unix)]
-            identity,
+            network: identity,
             runtime,
             apis: options.apis.unwrap_or(Apis::ALL),
             closing: Arc::default(),
@@ -413,6 +452,8 @@ impl Door {
             accept,
             #[cfg(all(test, unix))]
             _network_link,
+            #[cfg(test)]
+            &credentials::certificate(&folder.join(credentials::PEM), Ipv4Addr::LOCALHOST)?,
         )
     }
 
@@ -422,12 +463,14 @@ impl Door {
         ready: String,
         accept: fn(TcpStream, &Arc<Desk>) -> Result<()>,
         #[cfg(all(test, unix))] network: Option<String>,
+        #[cfg(test)] certificate: &[u8],
     ) -> Result<Self> {
         #[cfg(test)]
         let links = Links {
             here: format!(
-                "http://127.0.0.1:{}/#{}",
+                "https://127.0.0.1:{}/{}#{}",
                 listeners[0].local_addr()?.port(),
+                base64::Engine::encode(&base64::prelude::BASE64_URL_SAFE_NO_PAD, certificate),
                 desk.key
             ),
             #[cfg(unix)]
@@ -530,11 +573,10 @@ fn trusted(peer: IpAddr) -> bool {
     peer.is_loopback() || matches!(peer, IpAddr::V4(ip) if ip.is_private())
 }
 
-/// What the socket and TLS session tell us, independently of any request headers.
+/// Socket addresses are independent of request headers.
 struct Transport {
     peer: IpAddr,
     local: SocketAddr,
-    encrypted: bool,
 }
 
 fn accept(stream: TcpStream, desk: &Arc<Desk>) -> Result<()> {
@@ -543,35 +585,31 @@ fn accept(stream: TcpStream, desk: &Arc<Desk>) -> Result<()> {
     accept_from(stream, peer, local, desk)
 }
 
-/// Takes a new connection as HTTPS or plain HTTP and answers its request.
+/// Only the TLS stream can reach the HTTP parser.
 fn accept_from(stream: TcpStream, peer: IpAddr, local: SocketAddr, desk: &Arc<Desk>) -> Result<()> {
+    ensure!(trusted(peer), "Not from here");
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let mut first = [0];
-    ensure!(stream.peek(&mut first)? == 1, "The connection closed");
-    // A TLS connection opens with a handshake record, type 22.
-    #[cfg(unix)]
-    let identity = desk.identity.clone().filter(|_| first[0] == 22);
-    let transport = Transport {
-        peer,
-        local,
-        #[cfg(unix)]
-        encrypted: identity.is_some(),
-        #[cfg(windows)]
-        encrypted: false,
-    };
     let socket = stream.try_clone()?;
+    let transport = Transport { peer, local };
+    let identity = &desk.local;
     #[cfg(unix)]
-    if let Some(identity) = identity {
-        let session = ServerConnection::new(identity)?;
-        return answer(StreamOwned::new(session, stream), &socket, transport, desk);
+    let identity = desk
+        .network
+        .as_ref()
+        .filter(|(address, _)| local.ip() == *address)
+        .map_or(identity, |(_, tls)| tls);
+    let session = ServerConnection::new(identity.clone())?;
+    let mut client = StreamOwned::new(session, stream);
+    let result = answer(&mut client, &socket, transport, desk);
+    if !client.conn.is_handshaking() {
+        let _ = client.finish();
     }
-    answer(stream, &socket, transport, desk)?;
     // Windows can reset an upload after a complete reply if the last socket
     // handle closes without FIN. A WebSocket may already have sent it.
     #[cfg(windows)]
     let _ = socket.shutdown(Shutdown::Write);
-    Ok(())
+    result
 }
 
 /// Permit known SDK headers without reflecting arbitrary names from a preflight.
@@ -594,12 +632,11 @@ fn preflight(stream: &mut impl Write, method: &str) -> Result<()> {
 
 /// Handles one request. `socket` is the TCP connection underneath `stream`.
 fn answer(
-    mut stream: impl Stream + 'static,
+    mut stream: &mut StreamOwned<ServerConnection, TcpStream>,
     socket: &TcpStream,
     transport: Transport,
     desk: &Desk,
 ) -> Result<()> {
-    ensure!(trusted(transport.peer), "Not from here");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut request = Vec::new();
     let mut headers;
@@ -617,7 +654,7 @@ fn answer(
             Ok(httparse::Status::Partial) if request.len() < MAX_HTTP_HEAD => {}
             Ok(_) | Err(httparse::Error::TooManyHeaders) => {
                 Refusal::LongHead.send(&mut stream, API_CORS, &parsed)?;
-                let _ = finish_refused_upload(socket);
+                let _ = finish_refused_upload(&mut stream, socket);
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
@@ -639,7 +676,9 @@ fn answer(
         cors: if page { API_CORS } else { "" },
     };
     if path == GENERATE || path == "/v1" || path.starts_with("/v1/") {
-        if cfg!(windows) && !access::local_address(parsed.headers, &transport) {
+        if transport.local.ip().is_loopback() && !transport.peer.is_loopback()
+            || cfg!(windows) && !access::local_address(parsed.headers, &transport)
+        {
             return request.reject(&mut stream, Refusal::LocalOnly);
         }
         let Some((expected, route)) = request.route(path) else {
@@ -655,13 +694,7 @@ fn answer(
             return request.reject(&mut stream, Refusal::Upgrade);
         }
 
-        if let Err(reason) = access::authorize(
-            parsed.headers,
-            query,
-            &transport,
-            &desk.key,
-            desk.require_key,
-        ) {
+        if let Err(reason) = access::authorize(parsed.headers, query, &transport, &desk.key) {
             return request.reject(&mut stream, reason);
         }
         if !desk.apis.offers(route) {
@@ -687,14 +720,15 @@ fn answer(
     };
     reason.send(&mut stream, cors, &parsed)?;
     if content {
-        let _ = finish_refused_upload(socket);
+        let _ = finish_refused_upload(&mut stream, socket);
     }
     Ok(())
 }
 
 /// A client may finish sending before it reads the refusal. Send EOF immediately and
 /// discard in-flight bytes without parsing them. Bound both idle and total drain time.
-fn finish_refused_upload(socket: &TcpStream) -> io::Result<()> {
+fn finish_refused_upload(stream: &mut impl Stream, socket: &TcpStream) -> io::Result<()> {
+    stream.finish()?;
     discard_upload(socket, Duration::from_secs(30))
 }
 

@@ -2,11 +2,34 @@
 #[cfg(windows)]
 pub mod private;
 
+use anyhow::Result;
 #[cfg(windows)]
-use anyhow::{Result, ensure};
+use anyhow::ensure;
 #[cfg(windows)]
 use std::fs::File;
-use std::{fs, io, path::Path};
+use std::{fs, io, path::Path, thread, time::Duration};
+
+/// Publish a staged record or credential. On Windows a short-lived reader
+/// can deny replacement. Keep the old file intact and bound the wait.
+pub fn replace(partial: &Path, path: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let mut attempts = 0;
+    while let Err(error) = fs::rename(partial, path) {
+        let held = cfg!(windows)
+            && matches!(
+                error.raw_os_error(),
+                Some(ACCESS_DENIED | SHARING_VIOLATION)
+            );
+        attempts += 1;
+        if !held || attempts == 100 {
+            return Err(error.into());
+        }
+        check()?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
 
 // Check the drive before any file access and every parent before descending.
 // A local-looking path can otherwise traverse a junction or a mapped share.
@@ -56,8 +79,25 @@ pub fn local(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn check_listing(path: &Path) -> Result<()> {
+fn extended_name(path: &Path) -> Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
+    // Extend absolute drive paths. A private WAV output can already have a verbatim prefix.
+    let prefix = if path.as_os_str().as_encoded_bytes().starts_with(br"\\") {
+        ""
+    } else {
+        r"\\?\"
+    };
+    let mut name: Vec<_> = prefix
+        .encode_utf16()
+        .chain(path.as_os_str().encode_wide())
+        .collect();
+    ensure!(!name.contains(&0), "Invalid file name");
+    name.push(0);
+    Ok(name)
+}
+
+#[cfg(windows)]
+fn check_listing(path: &Path) -> Result<()> {
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
@@ -65,11 +105,7 @@ fn check_listing(path: &Path) -> Result<()> {
 
     // RECALL_ON_OPEN is only reported during enumeration. Even symlink_metadata
     // opens a handle, so check the listing first, including for the index.
-    let wide: Vec<_> = r"\\?\"
-        .encode_utf16()
-        .chain(path.as_os_str().encode_wide())
-        .chain([0])
-        .collect();
+    let wide = extended_name(path)?;
     let mut data = WIN32_FIND_DATAW::default();
     // SAFETY: wide is a terminated absolute drive path and data is writable.
     let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };

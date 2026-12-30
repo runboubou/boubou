@@ -9,8 +9,8 @@ mod models;
 mod pin;
 mod run;
 
-use anyhow::{Context, Result};
-use boubou_runtime::Cancelled;
+use anyhow::Result;
+use boubou_runtime::{Cancelled, models::cache};
 use clap::{
     CommandFactory, FromArgMatches, Parser, Subcommand,
     error::{ContextKind, ErrorKind},
@@ -31,7 +31,7 @@ use std::{
     about = "Run voice AI locally with open-source models. Bring it to any device with one command."
 )]
 struct Cli {
-    /// Storage for pinned models and inference binaries.
+    /// Use a separate store for models and local API credentials.
     #[arg(long, global = true, env = "BOUBOU_HOME")]
     cache_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -45,9 +45,6 @@ enum Action {
         /// Show saved model IDs, even if their files need repair.
         #[arg(long)]
         pins: bool,
-        /// Look in the Desktop cache.
-        #[arg(long, requires = "pins", conflicts_with = "cache_dir")]
-        desktop: bool,
     },
     /// Run a model directly. Reuse a saved Hub selection without going online.
     Run(run::Run),
@@ -57,9 +54,6 @@ enum Action {
     Forget {
         /// A local bd1. ID from boubou list --pins.
         id: String,
-        /// Remove the ID from the Desktop cache.
-        #[arg(long, conflicts_with = "cache_dir")]
-        desktop: bool,
     },
     /// Run the local server for apps.
     Serve(models::Serve),
@@ -75,13 +69,23 @@ enum Action {
     Doctor(models::Selection),
 }
 
+fn error_message(error: &anyhow::Error) -> String {
+    let mut message = format!("{error:#}");
+    if let Some(cache::NoSpace::Records) = error.downcast_ref() {
+        message.push_str(" Use the same BOUBOU_HOME or --cache-dir for both commands.");
+    }
+    message
+}
+
 fn main() {
     let code = match run() {
         Ok(()) => 0,
         Err(error) if error.is::<Cancelled>() => 130,
         Err(error) => {
             // The terminal may already be gone; printing must not panic on the way out.
-            if run::stderr(format!("\nboubou: {error:#}\n")).is_err_and(|e| e.is::<Cancelled>()) {
+            if run::stderr(format!("\nboubou: {}\n", error_message(&error)))
+                .is_err_and(|e| e.is::<Cancelled>())
+            {
                 130
             } else if error.is::<run::Usage>() {
                 2
@@ -98,10 +102,6 @@ fn main() {
 /// The command line, whose help and usage name what the user types to start Boubou.
 fn command_line() -> clap::Command {
     Cli::command().bin_name("boubou")
-}
-
-fn default_cache() -> Option<PathBuf> {
-    dirs::cache_dir().map(|p| p.join(if cfg!(windows) { "BouBou" } else { "boubou" }))
 }
 
 fn interrupted() -> Result<Arc<AtomicBool>> {
@@ -134,24 +134,9 @@ fn run() -> Result<()> {
         writeln!(io::stdout())?;
         return Ok(());
     };
-    let cache = if matches!(
-        command,
-        Action::List { desktop: true, .. } | Action::Forget { desktop: true, .. }
-    ) {
-        #[cfg(windows)]
-        let dir = dirs::data_local_dir()
-            .context("Cannot locate LocalAppData.")?
-            .join("BouBou");
-        #[cfg(not(windows))]
-        let dir = boubou_runtime::models::cache::desktop_root()?
-            .parent()
-            .unwrap()
-            .to_owned();
-        dir
-    } else {
-        cli.cache_dir
-            .or_else(default_cache)
-            .context("Cannot find a cache directory. Set BOUBOU_HOME or --cache-dir.")?
+    let cache = match cli.cache_dir {
+        Some(dir) => dir,
+        None => cache::account_root()?,
     };
     boubou_runtime::models::cache::listen(|label| {
         // A cache hit can check many voices from the same bundle.
@@ -164,7 +149,7 @@ fn run() -> Result<()> {
         }
     });
     match command {
-        Action::List { pins: true, .. } => {
+        Action::List { pins: true } => {
             let runtime = boubou_runtime::Runtime::new(&cache, true);
             let check = run::interruptible()?;
             let write = run::writer(io::stdout(), &check)?;
@@ -183,7 +168,7 @@ fn run() -> Result<()> {
         }
         Action::Run(model) => model.execute(&cache),
         Action::Pin(pin) => pin.execute(&cache),
-        Action::Forget { id, .. } => {
+        Action::Forget { id } => {
             anyhow::ensure!(
                 boubou_runtime::models::pin::valid_id(&id),
                 run::Usage::new("Use a stored model ID from `boubou list --pins`.")

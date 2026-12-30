@@ -389,9 +389,14 @@ fn folder() -> Result<PathBuf> {
     if let Some(root) = std::env::var_os("XDG_DATA_HOME") {
         return Ok(PathBuf::from(root).join("boubou/workers"));
     }
-    Ok(dirs::data_local_dir()
+    // Custom libraries on this account still compete for the same memory.
+    #[cfg(unix)]
+    let root = crate::models::cache::account_root()?;
+    #[cfg(windows)]
+    let root = dirs::data_local_dir()
         .context("Cannot find a folder for BouBou's data")?
-        .join("boubou/workers"))
+        .join("boubou");
+    Ok(root.join("workers"))
 }
 
 /// Keep another process from reading an in-progress rollback or shrink.

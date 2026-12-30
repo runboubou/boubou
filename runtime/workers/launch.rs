@@ -405,7 +405,7 @@ impl Executor {
         if self.mode == Mode::Online && model.pin().is_none() {
             return false;
         }
-        executable(&model).is_err() || !self.files.can_reuse(&model, self.mode != Mode::Online)
+        executable(&model).is_err() || !self.files.can_reuse(&model)
     }
 
     pub(crate) fn check_executable(
@@ -464,7 +464,7 @@ impl Executor {
         // reporting verification or hashing any executable or weights.
         if self.mode == Mode::Desktop {
             for model in models {
-                if self.files.check_probe(model).is_err() && self.files.can_reuse(model, true) {
+                if self.files.check_probe(model).is_err() && self.files.can_reuse(model) {
                     self.pool.reap_finished();
                     budget::check(
                         Peak::new(model, llama::PROBE_MEMORY),

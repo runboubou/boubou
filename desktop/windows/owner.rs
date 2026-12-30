@@ -39,10 +39,7 @@ pub(super) const CLAIM_WAIT: Duration = Duration::from_secs(30);
 
 /// The desktop's own per-user data, outside the replaceable program folder.
 pub(super) fn data_folder() -> io::Result<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .filter(|path| Path::new(path).is_absolute())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
-    Ok(PathBuf::from(local).join("BouBou"))
+    boubou_runtime::models::cache::account_root().map_err(io::Error::other)
 }
 
 /// Held for the life of the owner. Windows closes the handle, and so frees the claim, however

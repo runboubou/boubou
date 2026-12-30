@@ -84,7 +84,7 @@ fn reference_speech_checks_fields_and_recording_before_preparation() {
     let mut broken = frame.repeat(126);
     broken[60 * frame.len()] = 0;
     invalid(&broken);
-    assert!(!cache.join("qwen").exists());
+    assert!(!cache.join("models").exists());
 
     // Only a valid request reaches the empty offline cache.
     for (model, code, wav) in [
@@ -295,13 +295,32 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
                 assert!(busy.contains("\r\nx-should-retry: false\r\n"));
                 drop(active);
 
-                // Queue the entire request and EOF before the gateway reads anything.
-                // Dispatching "no audio" would retire this healthy worker.
+                // Queue the request and close_notify before reading the HTTP head. Keep TCP
+                // open so only TLS reports that the client has left. Dispatching "no audio"
+                // would retire this healthy worker.
+                let desk = door.desk.upgrade().unwrap();
                 let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-                let mut client = TcpStream::connect(listener.local_addr()?)?;
-                client.write_all((post("no audio", false) + &"\r\n".repeat(2048)).as_bytes())?;
-                client.shutdown(Shutdown::Write)?;
-                accept(listener.accept()?.0, &door.desk.upgrade().unwrap())?;
+                let local = listener.local_addr()?;
+                let mut client = local_tls(&link.replace(address(link), &local.to_string()));
+                let socket = listener.accept()?.0;
+                let mut session = ServerConnection::new(desk.local.clone())?;
+                let text = post("no audio", false) + &"\r\n".repeat(2048);
+                thread::scope(|scope| -> io::Result<()> {
+                    let sent = scope.spawn(|| {
+                        client.write_all(text.as_bytes())?;
+                        client.conn.send_close_notify();
+                        client.flush()
+                    });
+                    session.complete_io(&mut &socket)?;
+                    sent.join().unwrap()
+                })?;
+                let transport = Transport {
+                    peer: socket.peer_addr()?.ip(),
+                    local,
+                };
+                let mut stream = StreamOwned::new(session, socket.try_clone()?);
+                answer(&mut stream, &socket, transport, &desk)?;
+                drop(desk);
                 assert!(runtime.state(&model).1);
 
                 let left = std::cell::Cell::new(false);

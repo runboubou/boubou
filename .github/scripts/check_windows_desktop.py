@@ -4,6 +4,7 @@ import ctypes
 import json
 import msvcrt
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -16,7 +17,7 @@ from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_windows_host import api, check_acl
+from check_windows_host import api, check_acl, local_client
 
 CLASS = "BouBou.Desktop"
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -478,7 +479,7 @@ def check_troubles(exe, data, env):
                 raise AssertionError("The app must hold the mailbox lock while it answers")
         except BlockingIOError:
             pass
-        if (data / "BouBou/qwen/hub").exists():
+        if (data / "BouBou/models/hub").exists():
             raise AssertionError("A paused game downloaded models")
     close(owner, window)
 
@@ -502,16 +503,17 @@ def check_log(data):
             raise AssertionError("The log must not have private details")
 
 
-def check_activity(menu, key):
+def check_activity(menu, client):
     """Hold two real uploads before sending audio. Watch the open menu update in place."""
     @contextmanager
     def pending(query):
-        with socket.create_connection(("127.0.0.1", 2682), timeout=5) as client:
-            head = (f"POST /v1/audio/detections{query} HTTP/1.1\r\nHost: 127.0.0.1:2682\r\n"
-                    f"Authorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary=x\r\n"
+        with socket.create_connection(("127.0.0.1", client.port), timeout=5) as sock, \
+                client.tls.wrap_socket(sock, server_hostname="127.0.0.1") as stream:
+            head = (f"POST /v1/audio/detections{query} HTTP/1.1\r\nHost: 127.0.0.1:{client.port}\r\n"
+                    f"Authorization: {client.authorization}\r\nContent-Type: multipart/form-data; boundary=x\r\n"
                     "Content-Length: 1024\r\nExpect: 100-continue\r\n\r\n")
-            client.sendall(head.encode())
-            with client.makefile("rb") as reply:
+            stream.sendall(head.encode())
+            with stream.makefile("rb") as reply:
                 if reply.readline() != b"HTTP/1.1 100 Continue\r\n":
                     raise AssertionError("The upload was not admitted")
                 yield
@@ -554,12 +556,18 @@ def check(exe, data):
         raise AssertionError("The owner must hold its lock under LOCALAPPDATA")
     wait((data / "BouBou/logs/boubou.log").is_file, "the log")
     wait(lambda: icon(window, NIM_MODIFY), "the notification area icon")
-    key = data / "BouBou/api-key"
-    wait(lambda: key.is_file() and key.stat().st_size == 65, "the owner's API key")
-    check_acl(key)
-    api.json_response(2682, "GET", "/v1/models", 401)
-    api.json_response(2682, "GET", "/v1/models", 200, key.read_text().strip())
-    if (data / "BouBou/qwen/hub").exists():
+    connection = data / "BouBou/serve/connection.json"
+    wait(connection.is_file, "the owner's API connection")
+    check_acl(connection)
+    record = json.loads(connection.read_bytes())
+    if not re.fullmatch("[0-9a-f]{32}", record.pop("listener", "")) or record != {
+            "version": 1, "url": "https://127.0.0.1:2682",
+            "certificate": api.CERTIFICATE, "key": "key", "default_serve": True}:
+        raise AssertionError("Unexpected Desktop connection record")
+    client = local_client(data / "BouBou", 2682)
+    api.json_response(client, "GET", "/v1/models", 401)
+    api.json_response(client, "GET", "/v1/models", 200)
+    if (data / "BouBou/models/hub").exists():
         raise AssertionError("Desktop discovery downloaded models")
 
     # After Explorer restarts, the shell has forgotten the icon until the owner adds it again.
@@ -578,7 +586,7 @@ def check(exe, data):
     menu = wait(lambda: menu_of(owner.pid), "the menu a second launch opens")
     if (said := rows(menu)) != QUIET:
         raise AssertionError(f"A normal launch must keep its menu quiet, not say {said}")
-    check_activity(menu, key.read_text().strip())
+    check_activity(menu, client)
     # Another launch while the menu is open leaves that menu alone.
     third = start(exe, env)
     if third.wait(timeout=20) != 0:

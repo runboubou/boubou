@@ -11,7 +11,7 @@ import wave
 from smoke_transcription_api import json_response, require, service
 
 
-def reference(port, key, model, binding, *, valid_mp3=False):
+def reference(client, model, binding, *, valid_mp3=False):
     """Probe a broken WAV or three seconds of silent MP3 with an empty cache."""
     fields = {"model": model, "backend": binding["id"], "input": "Read this.",
               "language": binding["reference_language_codes"][0], "reference_text": "Test voice."}
@@ -21,7 +21,7 @@ def reference(port, key, model, binding, *, valid_mp3=False):
     headers = {"Content-Type": "multipart/form-data; boundary=voice"}
     body += (bytes.fromhex("fffb94c0") + bytes(380)) * 125 if valid_mp3 else b"RIFF"
     body += b"\r\n--voice--\r\n"
-    error = json_response(port, "POST", "/v1/audio/speech", 503 if valid_mp3 else 400, key, body, headers)["error"]
+    error = json_response(client, "POST", "/v1/audio/speech", 503 if valid_mp3 else 400, body, headers)["error"]
     if valid_mp3:
         # The worker pool checks host memory before looking for the offline model.
         require(error["code"] in ("insufficient_capacity", "missing_files", "runner_unavailable"),
@@ -30,7 +30,7 @@ def reference(port, key, model, binding, *, valid_mp3=False):
         require(error["code"] == "invalid_audio" and error["param"] == "file", "unexpected reference refusal")
 
 
-def voices(port, key, model):
+def voices(client, model):
     offer = model["operations"].get("speech")
     if not offer:
         return
@@ -40,10 +40,10 @@ def voices(port, key, model):
                 and type(binding["incremental"]) is bool, "missing speech output properties")
         if binding.get("reference_language_codes"):
             require("voices" not in binding and "default_voice" not in binding, "unexpected built-in voices")
-            reference(port, key, model["id"], binding)
+            reference(client, model["id"], binding)
             continue
         query = urlencode({"model": model["id"], "backend": binding["id"]})
-        entries = json_response(port, "GET", f"/v1/audio/voices?{query}", 200, key, backend=binding["id"])["voices"]
+        entries = json_response(client, "GET", f"/v1/audio/voices?{query}", 200, backend=binding["id"])["voices"]
         ids = [v["id"] for v in entries]
         require(ids == binding["voices"] and len(set(ids)) == len(ids)
                 and binding["default_voice"] in ids, "missing or repeated built-in voice")
@@ -58,9 +58,9 @@ def voices(port, key, model):
 def probe(executable):
     with tempfile.TemporaryDirectory(prefix="boubou-service-") as directory:
         cache = Path(directory).resolve() / "cache"
-        with service(executable.resolve(strict=True), cache, True, api=None, cwd=directory) as (port, key):
-            json_response(port, "GET", "/v1/models", 401)
-            models = json_response(port, "GET", "/v1/models", 200, key)
+        with service(executable.resolve(strict=True), cache, True, api=None, cwd=directory) as client:
+            json_response(client, "GET", "/v1/models", 401)
+            models = json_response(client, "GET", "/v1/models", 200)
             ids = [model["id"] for model in models["data"]]
             require("earshot:1.2" in ids and "whisper-base" in ids, "missing native models")
             references = [(model["id"], binding) for model in models["data"]
@@ -68,19 +68,19 @@ def probe(executable):
                           if binding.get("reference_language_codes")]
             require(references, "no reference models available")
             for model in models["data"]:
-                voices(port, key, model)
-            capabilities = json_response(port, "GET", "/v1/capabilities", 200, key)
+                voices(client, model)
+            capabilities = json_response(client, "GET", "/v1/capabilities", 200)
             require(capabilities["api_version"] == 3 and "voice_registration" not in capabilities,
                     "unexpected API revision")
             require(capabilities["speech"]["reference_input_formats"] == ["wav", "flac", "mp3", "ogg", "m4a"]
                     and capabilities["speech"]["formats"] == ["wav", "pcm"], "unexpected speech formats")
             require(capabilities["realtime"]["max_message_bytes"] == 2 << 20, "unexpected Realtime message limit")
-            json_response(port, "POST", "/v1/audio/voices", 405, key)
-            json_response(port, "DELETE", "/v1/audio/voices/old", 404, key)
+            json_response(client, "POST", "/v1/audio/voices", 405)
+            json_response(client, "DELETE", "/v1/audio/voices/old", 404)
             headers = {"Connection": "Upgrade", "Upgrade": "websocket",
                        "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
             endpoint = "/v1/realtime?stt=whisper-base&stt_backend=unavailable"
-            refusal = json_response(port, "GET", endpoint, 400, key, headers=headers)["error"]
+            refusal = json_response(client, "GET", endpoint, 400, headers=headers)["error"]
             require(refusal["code"] == "unsupported_backend" and refusal["param"] == "stt_backend",
                     "Realtime did not reject the backend before upgrade")
             data = io.BytesIO()
@@ -90,11 +90,11 @@ def probe(executable):
             payload = (b'--b\r\nContent-Disposition: form-data; name="model"\r\n\r\nearshot:1.2\r\n'
                        b'--b\r\nContent-Disposition: form-data; name="file"; filename="silence.wav"\r\n\r\n'
                        + data.getvalue() + b"\r\n--b--\r\n")
-            detected = json_response(port, "POST", "/v1/audio/detections", 200, key, payload,
+            detected = json_response(client, "POST", "/v1/audio/detections", 200, payload,
                                      {"Content-Type": "multipart/form-data; boundary=b"}, backend="earshot")
             require(detected == {"model": "earshot:1.2", "segments": []}, "unexpected silence result")
-            require(not (cache / "qwen").exists(), "discovery or detection prepared a model")
-            reference(port, key, *references[0], valid_mp3=True)
+            require(not (cache / "models").exists(), "discovery or detection prepared a model")
+            reference(client, *references[0], valid_mp3=True)
     print("Offline discovery, voices, Realtime selection and Earshot passed; listener released")
 
 

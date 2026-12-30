@@ -40,11 +40,8 @@ fn capabilities(link: &str) -> Value {
     body(&request(link, &text))
 }
 
-fn stream(link: &str, body: Value, headers: &str) -> BufReader<TcpStream> {
-    let mut client = TcpStream::connect(address(link)).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+fn stream(link: &str, body: Value, headers: &str) -> BufReader<Client> {
+    let mut client = local_tls(link);
     client
         .write_all(message(link, &body.to_string(), headers).as_bytes())
         .unwrap();
@@ -56,7 +53,7 @@ fn stream(link: &str, body: Value, headers: &str) -> BufReader<TcpStream> {
 }
 
 /// A plain stream reports both a resource wait and pending approval as waiting.
-fn waiting(link: &str) -> BufReader<TcpStream> {
+fn waiting(link: &str) -> BufReader<Client> {
     let mut reply = stream(
         link,
         json!({"operation": "transcription", "model": RECOGNIZER}),
@@ -273,13 +270,17 @@ fn a_check_verifies_the_named_files_and_changes_nothing() {
             (&error["param"], &error["code"]),
             (&json!(param), &json!(code))
         );
-        let pull = format!("boubou pull {RECOGNIZER} ");
+        let pull = format!("boubou pull {RECOGNIZER} --backend whisper.cpp");
+        if code == "missing_files" {
+            assert!(reply.contains("BOUBOU_HOME or --cache-dir"));
+            assert!(!reply.contains(&cache.display().to_string()));
+        }
         let staged = error["message"].as_str().unwrap().contains(&pull);
         assert_eq!(staged, code == "missing_files", "{reply}");
     }
     let pinned = json!({"operation": "realtime", "stt": "bb1.e30"});
     refused(&check(link, &pinned), "stt", "invalid_request");
-    assert!(!cache.join("qwen").exists());
+    assert!(!cache.join("models").exists());
     drop(door);
     fs::remove_dir_all(cache).unwrap();
 }
@@ -377,7 +378,7 @@ fn a_local_refusal_and_a_shutdown_each_end_the_stream_with_a_reason() {
     ));
     let consent = json!({"state": "awaiting_approval"});
     assert!(client.by_ref().take(5).any(|event| event == consent));
-    let lock = fs::File::create(cache.join("qwen/install.lock")).unwrap();
+    let lock = fs::File::create(cache.join("models/install.lock")).unwrap();
     lock.lock().unwrap();
     assert!(activity.control(control().unwrap().token, Command::Approve));
     // Approval itself can briefly set waiting. Observe a repeat under the lock.
@@ -415,10 +416,7 @@ fn waiting_preparations_leave_connections_free_and_end_with_their_clients() {
     let link = &door.links.here;
     // Keep an invalid upload open after reading the refusal. Draining the socket
     // must not occupy a preparation slot.
-    let mut refused = TcpStream::connect(address(link)).unwrap();
-    refused
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut refused = local_tls(link);
     let invalid = "Content-Type: application/json\r\nContent-Length: 65537\r\n";
     refused.write_all(head(link, invalid).as_bytes()).unwrap();
     let mut reply = String::new();

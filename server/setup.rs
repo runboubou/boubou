@@ -143,18 +143,21 @@ impl Request<'_, '_> {
             let (status, mut cause) = crate::error::problem(&error, Some(field));
             cause["param"] = field.into();
             if missing {
-                // Only catalog values may appear as command arguments.
-                let message = if pin::valid_id(model.id()) {
-                    "Run `boubou pull @file` on the server with the original record and the requested options, then check again.".to_owned()
-                } else {
-                    let mut command =
-                        format!("boubou pull {} --backend {}", model.id(), model.backend());
-                    if let Model::Speech(binding) = model {
+                // IDs here are catalog names or verified digests. Never echo arbitrary pin labels.
+                let mut command =
+                    format!("boubou pull {} --backend {}", model.id(), model.backend());
+                let mut voice = "";
+                if let Model::Speech(binding) = model {
+                    if pin::valid_id(model.id()) {
+                        voice =
+                            ". If you selected a voice, add --voice=\"LABEL\" with its exact label";
+                    } else {
                         command += &format!(" --voice \"{}\"", binding.voice());
                     }
-                    format!("Run `{command}` on the server, then check again.")
-                };
-                cause["message"] = message.into();
+                }
+                cause["message"] = format!(
+                    "Use the service account and its BOUBOU_HOME or --cache-dir. Run `{command}`{voice}. Check again."
+                ).into();
             }
             return self.send(client, status, json!({"error": cause}));
         }

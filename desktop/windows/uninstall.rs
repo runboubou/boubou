@@ -8,7 +8,7 @@ use super::{
     startup::{self, Keys, delete, delete_empty, texts, wide, write_text},
     voice,
 };
-use crate::data::{models, remove};
+use crate::data::{claim_service, models, remove};
 use std::{
     ffi::OsString,
     io::{self, ErrorKind, Write},
@@ -17,6 +17,7 @@ use std::{
     ptr,
     time::Duration,
 };
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDNO, IDOK, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
     MB_YESNOCANCEL, MESSAGEBOX_STYLE, MessageBoxW,
@@ -150,6 +151,13 @@ fn uninstall(request: Request) -> Result<(), Ended> {
         Taken::Busy => Ended::Busy,
         Taken::Failed => Ended::Unchanged,
     })?;
+    let service = claim_service(&data).map_err(|error| {
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+            Ended::Busy
+        } else {
+            Ended::Unchanged
+        }
+    })?;
     let keys = Keys::user();
     // Without these, the program must not go either, or Windows would look for it at each sign-in.
     startup::command()
@@ -157,7 +165,7 @@ fn uninstall(request: Request) -> Result<(), Ended> {
         .map_err(|_| Ended::Unchanged)?;
     delete(RUN, RECOVERY).map_err(|_| Ended::Unchanged)?;
     forget(&keys);
-    let left = remove(&data, keep_models, FILE_WAIT, owner);
+    let left = remove(&data, keep_models, FILE_WAIT, owner, service);
     if !left.is_empty() {
         report(&left, &data, request.silent);
     }

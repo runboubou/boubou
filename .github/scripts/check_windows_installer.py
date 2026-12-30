@@ -32,9 +32,10 @@ LEFT, CANCELLED = 3, 5
 # In the data folder. desktop/data/tests.rs has the complete list.
 OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe", "previous/current/boubou-desktop.exe",
         "logs/boubou.log", "reports/game-link-1766600000.txt", "cuda-cache/index"]
-SNAPSHOT = "qwen/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1"
+SNAPSHOT = "models/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1"
 MODELS = [f"{SNAPSHOT}/ggml-base.bin", f"{SNAPSHOT}/ggml-tiny.bin.part"]
-OTHERS = ["notes.txt", "voices/mine.wav", "reports/mine.txt", "qwen/hub/other.gguf", "qwen/install.lock"]
+OTHERS = ["notes.txt", "voices/mine.wav", "reports/mine.txt", "models/proof.gguf", "models/hub/other.gguf",
+          "models/install.lock", "api-key", "qwen/hub/other.gguf"]
 
 
 def known_folder(guid):
@@ -313,6 +314,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
             install()
             uninstalling = False
             owner, _ = smoke.launch(exe, env)
+            smoke.wait((home / "serve/connection.json").is_file, "the owner's API connection")
             for key, silent in (("UninstallString", ""), ("QuietUninstallString", " --silent")):
                 command, _ = smoke.value(UNINSTALL, key)
                 require(ntpath.normcase(command) == ntpath.normcase(f'"{exe}" --uninstall{silent}'),

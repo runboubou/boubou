@@ -16,6 +16,7 @@ import base64
 import json
 import os
 import re
+import socket
 import sys
 import time
 from pathlib import Path
@@ -258,11 +259,14 @@ def check(executable, cache, selection):
 
     say("stopping two replies")
     deadline = time.monotonic() + DEADLINE
-    with api.service(executable, cache, True, api=None, start_timeout=DEADLINE) as (port, key):
-        entries = api.json_response(port, "GET", "/v1/models", 200, key)["data"]
+    with api.service(executable, cache, True, api=None, start_timeout=DEADLINE) as client:
+        entries = api.json_response(client, "GET", "/v1/models", 200)["data"]
         models = {entry["id"]: entry["operations"] for entry in entries if "operations" in entry}
-        url = f"ws://127.0.0.1:{port}/v1/realtime?{urlencode(selection)}"
-        with connect(url, proxy=None, additional_headers={"Authorization": f"Bearer {key}"}) as ws:
+        url = f"wss://127.0.0.1:{client.port}/v1/realtime?{urlencode(selection)}"
+        # A preconnected socket disables automatic redirects in websockets.
+        with socket.create_connection(("127.0.0.1", client.port), timeout=10) as sock, \
+                connect(url, sock=sock, ssl=client.tls, proxy=None,
+                        additional_headers={"Authorization": client.authorization}) as ws:
             talk = Talk(ws, deadline)
             session = talk.until("session.created")["session"]
             for stage, operation in (("stt", "transcription"), ("llm", "generation"), ("tts", "speech")):
