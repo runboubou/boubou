@@ -1,0 +1,42 @@
+name: Worker isolation
+
+# Packages covers the archives. Isolation needs a fresh host even when a team machine builds them.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/worker-isolation.yml'
+      - '.github/scripts/check_worker_isolation.sh'
+      - 'engines/worker.rs'
+      - 'engines/isolate.rs'
+      - 'engines/isolate/**'
+      - 'engines/linux.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-isolation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  isolation:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          save-if: false
+      - name: Verify worker isolation on a fresh host
+        run: bash .github/scripts/check_worker_isolation.sh

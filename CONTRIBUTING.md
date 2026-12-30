@@ -31,36 +31,41 @@ python3 -B -m unittest discover -s tests
 
 The Python tests in `tests/unit/` check the scripts in `tests/smoke/` without loading models.
 
-Team machines check `main` and pull requests from
-[trusted maintainers](.github/scripts/trusted_review_gate.py#L13-L18) in this
-repository. They run Quality, native archive checks and Windows Clippy and
-tests. GitHub covers other contributions and any missing or unsuccessful
-team checks. Windows Desktop, Game Link and installer tests need an
-interactive session and stay on hosted machines.
+## Which checks run
 
-Pull request CI checks the protocol, downloads and worker lifecycle without
-loading models. Exercise the changed bindings on real hardware before handoff.
+Pull requests use fixtures without downloading models. Exercise changed bindings on real
+hardware before handoff. Audio, model and interruption changes still need a
+short test on a real Mac.
 
-- **After a merge**, the team's own Mac tests both Whisper models with Pocket TTS on
-  the newest commit of `main`, at most every half hour. It also stops replies
-  while they play. The commit gets the status `team-mac/voices`. A change to
-  Windows speech also runs
-  [qwen-windows.yml](.github/workflows/qwen-windows.yml) with real models.
-- **Before a release**, the hosted Mac verifies the archive and tries both
-  recognizers in Realtime. If a conversation exceeds its memory, the same
-  commit must have passed both conversations on the team's Mac. The
-  candidate evidence records which machine verified the conversations.
-  Other failures still stop the check.
-- **By hand**, [qwen-macos.yml](.github/workflows/qwen-macos.yml) also checks
-  standalone speech and transcription. After changing how Windows plays or stops replies,
-  start [windows-sound.yml](.github/workflows/windows-sound.yml) on your branch
-  with `gh workflow run windows-sound.yml --ref <branch>`. It listens to a
-  virtual output.
-  [mac-updates.yml](.github/workflows/mac-updates.yml) shows how Sparkle
-  updates a tiny test app on a Mac. BouBou does not use Sparkle yet.
+| When | Checks |
+| --- | --- |
+| Every PR | [Quality](.github/workflows/quality.yml) and [review policy](.github/workflows/trusted-review-gate.yml) |
+| Relevant PR changes | [CLI archives](.github/workflows/packages.yml), [Windows host, Desktop and Setup](.github/workflows/windows-host.yml), [worker isolation](.github/workflows/worker-isolation.yml) on fresh Mac and Linux hosts |
+| Archive verification or install instructions change | [Native CLI acceptance](.github/workflows/native-cli.yml) assembles both archives, relocates them and tests the documented commands |
+| After a merge | The team Mac checks Realtime on the latest main commit at most once per half hour. [Windows native speech](.github/workflows/windows-native-speech.yml) runs Pocket, Whisper and Parakeet on relevant changes |
+| Version tag | [Release](.github/workflows/release.yml) checks Quality, the archives and real conversations before publishing |
 
-Changes to echo handling, audio, models or interruption still need a short test
-on a real Mac.
+[Team checks](.github/workflows/team.yml) cover Quality, archive builds and
+Windows Clippy and tests for `main` and same-repository PRs from
+[trusted maintainers](.github/scripts/trusted_review_gate.py#L13-L18). Only
+a pass for the same commit, platform and check replaces a hosted job.
+GitHub runs the checks for other contributors and fills any gaps. Worker
+isolation and interactive Windows checks stay on hosted runners.
+
+Realtime exercises Whisper Base and Large V3 Turbo with Qwen and Pocket,
+including interruption. If a conversation exceeds the hosted Mac's memory,
+both conversations must have passed on the team's Mac for the same commit
+(`team-mac/voices`). Other failures still stop the release.
+
+### Manual checks
+
+- Use **Native CLI acceptance** for standalone speech, transcription or both.
+  Each selection runs with its own cache. Linux can also test a cold Pocket start.
+- After changing Windows playback or interruption, run
+  `gh workflow run windows-sound.yml --ref <branch>`.
+  [Windows sound](.github/workflows/windows-sound.yml) listens to a virtual output.
+- [Mac updates](.github/workflows/mac-updates.yml) tests Sparkle with a sample app.
+  BouBou does not use Sparkle yet.
 
 ## Pull requests
 
