@@ -123,7 +123,9 @@ framing in the limit. Keep the first four fields in this order without spaces.
    After `capture_limit`, keep waiting for `transcript` or `done`.
 4. Stop raises `cut` to the last published sequence. Silence output and
    retire cancelled work locally. Preserve committed input and independent
-   records. A cancelled question cannot redirect a bare reply to older words.
+   records. Apply key revocation and expiry before Stop. Cancelling a still
+   valid question blocks a bare reply from answering older words. A stale
+   source leaves earlier input eligible. Use `after` to target a saved position.
 5. With STT, set `state.key`, advance `state.input` from zero on first use
    and every pause or key change, echo `state.grant` and wait for `state.armed`.
    Report `key`, last up time `up` and first down time `at` in Unix milliseconds.
