@@ -368,6 +368,19 @@ local requestFields = {
     "temperature", "top_p", "reply_language", "output_modalities", "audio"
 }
 
+-- Match Pending::new and Item::may_be_user_input even for a refused write.
+-- An ambiguous message can be a question. A tool result cannot.
+local function isQuestion(command)
+    if command.type == "reply" then return command.response.user_text ~= nil end
+    if command.type ~= "record" then return false end
+    if command.user_text ~= nil and command.user_text ~= json.null then return true end
+    local item = command.item
+    if type(item) ~= "table" then return true end
+    local kind, role = rawget(item, "type"), rawget(item, "role")
+    return kind ~= "function_exchange" and kind ~= "function_call" and kind ~= "function_call_output"
+        and role ~= "assistant" and role ~= "system"
+end
+
 function BouBou.open(config, folder)
     local read, writer = files(folder)
     config = resolve(config, openFields)
@@ -425,7 +438,7 @@ function BouBou.open(config, folder)
             s.queued = s.queued - job.size
             s.sent, s.bytes, s.out[seq] = seq, s.bytes + size, text
             job.handle.id, s.active[seq] = seq, job.handle
-            if job.user and not job.handle.source then s.lastTyped = seq end
+            if job.user and not job.handle.source then s.pendingTyped = seq end
             if s.queuedQuestion == job.handle then
                 s.queuedQuestion = nil
                 if s.lostInput then s.lostInput[seq] = true end
@@ -463,7 +476,7 @@ function BouBou.open(config, folder)
         local size = #sequence(MAX) + #tail
         if size + control > s.room then return nil, "too_large" end
         if kind ~= "cancel" and s.queued + size > s.room then return nil, "full" end
-        local body, item = command.response or command, command.item
+        local body = command.response or command
         local after = body.after
         local request = {
             kind = kind, load = s.load, host = s.host, state = memo, source = source,
@@ -473,13 +486,12 @@ function BouBou.open(config, folder)
         local job = { handle = request, tail = tail, size = size }
         -- The host cannot guard against falling back to older input if a
         -- question is cancelled before publication. Keep its place locally.
-        job.user = (body.user_text ~= nil and body.user_text ~= json.null)
-            or (type(item) == "table" and rawget(item, "role") == "user")
+        job.user = isQuestion(command)
         if job.user then
             local typed = s.queuedQuestion and not s.queuedQuestion.source
             if not source then
                 s.queuedQuestion, s.lostInput = request, nil
-            elseif s.lostInput or (not typed and source.id > (s.lastTyped or 0)) then
+            elseif s.lostInput or (not typed and source.id > (s.pendingTyped or 0)) then
                 s.queuedQuestion = request
             end
         elseif kind == "reply" and after == nil and body.say == nil and body.input == nil then
@@ -558,15 +570,16 @@ function BouBou.open(config, folder)
             or request.background == true or (queueReplies and request.kind == "reply")))
     end
 
-    local function eligible(source)
-        return source.id == link.state.source and source.grant == s.grant and now < source.expires
+    -- The local clock can run ahead of the host's source lifetime.
+    local function sameSource(source)
+        return source.id == link.state.source and source.grant == s.grant
     end
 
     local function drop(index)
         local job = table.remove(s.queue, index)
         if s.queuedQuestion == job.handle then
             s.queuedQuestion = nil
-            if not job.handle.source or eligible(job.handle.source) then
+            if not job.handle.source or sameSource(job.handle.source) then
                 s.lostInput = {} -- pending replacements by sequence
                 -- Cancelling typed words can leave a returned press eligible.
                 for i = #s.queue, index, -1 do
@@ -651,6 +664,7 @@ function BouBou.open(config, folder)
         end
         -- Retire the entire proposal before app code can act, stop or throw.
         s.active[event.request] = nil
+        if s.pendingTyped == event.request then s.pendingTyped = nil end
         if event.type == "recorded" and request.kind == "record" then
             if link.onRecorded then link.onRecorded(request, event) end
         elseif not link.current(request) then
@@ -661,7 +675,7 @@ function BouBou.open(config, folder)
             if link.onTranscript then link.onTranscript(request, event.text, event.language) end
         elseif event.type == "done" then
             local source = request.source
-            if event.status == "refused" and source and eligible(source) then
+            if event.status == "refused" and source and sameSource(source) and now < source.expires then
                 s.source = source
             end
             event.completed = event.status == "completed" and event.admitted == true

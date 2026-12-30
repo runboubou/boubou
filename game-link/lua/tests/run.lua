@@ -848,6 +848,10 @@ local function unpublishedInput()
     local dependent = assert(link.reply({}))
     assert(link.cancel(lost) == true and not link.current(dependent))
     blocked(link)
+    for _, kind in ipairs({ "function_exchange", "function_call", "function_call_output" }) do
+        assert(link.record({ item = { type = kind, role = "user" } }))
+        blocked(link)
+    end
     assert(link.say("Notice", { conversation = "none" }))
     assert(link.reply({ input = { { role = "user", content = "private" } }, conversation = "none" }))
     assert(link.reply({ after = "p1" }))
@@ -872,16 +876,19 @@ local function unpublishedInput()
         return box, client, press
     end
 
-    for _, case in ipairs({ "record", "reply", "item", "typed", "earlier", "revoked", "expired" }) do
+    for _, case in ipairs({ "record", "reply", "item", "typed", "earlier", "revoked", "expired", "clock", "ambiguous" }) do
         local box, client, press = transcript()
         if case == "earlier" then assert(client.record({ user_text = "keep" })) end
         local options = { source = press, user_text = "new" }
         if case == "typed" then options.source = nil end
         if case == "item" then options = { source = press, item = { role = "user", content = "new" } } end
+        if case == "ambiguous" then options = { source = press, item = { type = "message" } } end
         local send = (case == "typed" or case == "reply") and client.reply or client.record
         local request = assert(send(options))
         if case == "revoked" then box.paused = true box:tick() end
-        if case == "expired" then
+        if case == "expired" or case == "clock" then
+            -- Only the host can confirm expiry. The game clock can run ahead.
+            if case == "expired" then box.ready.source = nil end
             for _ = 1, 5 do box.now = box.now + 900 box:send(box.ready) end
         end
         client.stop()
@@ -900,20 +907,29 @@ local function unpublishedInput()
 
     -- A typed refusal can leave the earlier press current. Its committed
     -- transcript still replaces a question cancelled locally afterwards.
-    local retry, live, source = transcript()
-    retry.blocked = false
-    local bad = assert(live.reply({ user_text = "bad", after = "stale" }))
-    retry:send(retry.ready, { { type = "done", seq = 2, request = bad.id, status = "refused",
-        admitted = false, code = "stale_position", field = "after" } }, bad.id)
-    retry.blocked = true
-    local withdrawn = assert(live.reply({ user_text = "lost" }))
-    assert(live.cancel(withdrawn))
-    retry.blocked = false
-    local fresh = assert(live.record({ source = source, user_text = "fresh" }))
-    blocked(live)
-    retry.ready.source = nil
-    retry:send(retry.ready, { { type = "recorded", seq = 3, request = fresh.id, position = "p2" } }, fresh.id)
-    assert(live.reply({}))
+    for _, cancelSpeech in ipairs({ true, false }) do
+        local retry, live, source = transcript()
+        retry.blocked = false
+        local bad = assert(live.reply({ user_text = "bad", after = "stale" }))
+        retry:send(retry.ready, { { type = "done", seq = 2, request = bad.id, status = "refused",
+            admitted = false, code = "stale_position", field = "after" } }, bad.id)
+        retry.blocked = true
+        if cancelSpeech then
+            local spoken = assert(live.reply({ source = source, user_text = "lost" }))
+            local bare = assert(live.reply({}))
+            assert(live.cancel(spoken) and not live.current(bare))
+            blocked(live)
+        else
+            local withdrawn = assert(live.reply({ user_text = "lost" }))
+            assert(live.cancel(withdrawn))
+            retry.blocked = false
+            local fresh = assert(live.record({ source = source, user_text = "fresh" }))
+            blocked(live)
+            retry.ready.source = nil
+            retry:send(retry.ready, { { type = "recorded", seq = 3, request = fresh.id, position = "p2" } }, fresh.id)
+            assert(live.reply({}))
+        end
+    end
 
     local box, client, press = transcript()
     local typed = assert(client.reply({ user_text = "unsent" }))
