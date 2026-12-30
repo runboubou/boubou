@@ -192,6 +192,10 @@ done;
 WINDOWS = r"""
 & {
 $ErrorActionPreference = 'Stop'; $dir = $null; $stopped = 'Cancelled. Nothing was changed.';
+$digest = { param($file) $sha = [Security.Cryptography.SHA256]::Create();
+$stream = [IO.File]::OpenRead($file);
+try { [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+finally { $stream.Dispose(); $sha.Dispose() } };
 $signed = { param($file) $s = Get-AuthenticodeSignature -LiteralPath $file;
 $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -ceq '@PUBLISHER@' };
 try {
@@ -207,13 +211,13 @@ if ($LASTEXITCODE -ne 0) {
 throw 'The download failed. Check your connection and free space, then try again. Nothing was changed.' };
 if ((Get-Item -LiteralPath $setup).Length -ne @SIZE@) {
 throw 'The download is incomplete. Try again. Nothing was changed.' };
-if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne '@SHA256@') {
+if ((& $digest $setup) -ne '@SHA256@') {
 throw 'The download does not match this release. Copy a new command from runboubou.com/download. Nothing was changed.' };
 if (-not (& $signed $setup)) { throw 'Windows could not verify the publisher of BouBou Setup. Nothing was changed.' };
 Push-Location -LiteralPath $dir;
 try { & "$env:SystemRoot\System32\curl.exe" @CURL_OPTIONS@ 65536 -o stable.json '@CHANNEL@' } finally { Pop-Location };
 if ($LASTEXITCODE -ne 0 -or [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge @EXPIRES@ -or
-(Get-FileHash -LiteralPath (Join-Path $dir 'stable.json') -Algorithm SHA256).Hash -ne '@OFFER@') { throw '@STALE@' };
+(& $digest (Join-Path $dir 'stable.json')) -ne '@OFFER@') { throw '@STALE@' };
 Write-Host 'Installing BouBou';
 $stopped = 'Stopped after Setup started. Run the command again to check the installation.';
 $process = Start-Process -FilePath $setup -ArgumentList '--silent' -PassThru; $null = $process.Handle;
@@ -233,7 +237,7 @@ default { throw "Installation did not finish (code $($process.ExitCode))." }
 $bin = Join-Path $env:LOCALAPPDATA 'BouBou\bin'; $cli = Join-Path $bin 'boubou.exe';
 $current = Join-Path $env:LOCALAPPDATA 'BouBouApp\current';
 if (-not (Test-Path -LiteralPath $cli -PathType Leaf) -or -not (& $signed $cli) -or
-(Get-FileHash -LiteralPath $cli).Hash -ne (Get-FileHash -LiteralPath (Join-Path $current 'boubou-launcher.exe')).Hash) {
+(& $digest $cli) -ne (& $digest (Join-Path $current 'boubou-launcher.exe'))) {
 $bin = $null; $cli = Join-Path $current 'boubou-cli.exe';
 if (-not (& $signed $cli)) { throw "Setup finished, but Windows could not verify the installed command: $cli" } };
 $version = [string](& $cli --version);
@@ -247,7 +251,8 @@ $service = 'not running';
 foreach ($ms in 0,200,400,600) {
 Start-Sleep -Milliseconds $ms;
 if (Test-Path -LiteralPath $cert -PathType Leaf) {
-& "$env:SystemRoot\System32\curl.exe" -qs -o NUL --noproxy "*" --max-time 1 --cacert $cert https://127.0.0.1:2682/;
+Push-Location -LiteralPath ([IO.Path]::GetDirectoryName($cert));
+try { & "$env:SystemRoot\System32\curl.exe" -qs -o NUL --noproxy "*" --max-time 1 --cacert certificate.pem https://127.0.0.1:2682/ } finally { Pop-Location };
 if ($LASTEXITCODE -eq 0) { $service = 'running'; break } } };
 Write-Host "Local service: $service."; $global:LASTEXITCODE = 0;
 if ($bin -and ($env:Path -split ';') -notcontains $bin) { $env:Path = $env:Path.TrimEnd(';') + ';' + $bin };

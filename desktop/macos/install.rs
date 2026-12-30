@@ -61,9 +61,14 @@ fn destination(home: &Path, shared: &Path) -> Result<PathBuf> {
 
 // A precommitted digest lets either side of an interrupted atomic exchange
 // launch without the network. A new file dragged in by hand needs its own trial.
-fn remember(data: &Path, digests: &[&str]) -> Result<()> {
+fn remember(data: &Path, app: &Path, digest: &str, previous: Option<&str>) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(data)?;
-    file.write_all(digests.join("\n").as_bytes())?;
+    writeln!(file, "{digest} {}", sha256(File::open(cli(app))?)?)?;
+    if let Some(old) = previous
+        && let Some(command) = installation::accepted_cli(data, old)
+    {
+        writeln!(file, "{old} {command}")?;
+    }
     file.as_file().sync_all()?;
     file.persist(data.join("installed-mac"))?;
     File::open(data)?.sync_all()?;
@@ -71,9 +76,7 @@ fn remember(data: &Path, digests: &[&str]) -> Result<()> {
 }
 
 fn accepted(data: &Path, digest: &str) -> bool {
-    let receipt = data.join("installed-mac");
-    receipt.symlink_metadata().is_ok_and(|m| m.is_file())
-        && fs::read_to_string(receipt).is_ok_and(|text| text.lines().any(|v| v == digest))
+    installation::accepted_cli(data, digest).is_some()
 }
 
 fn open(bundle: &Path, silent: bool) -> Result<()> {
@@ -157,7 +160,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
                             "Open the installed BouBou to verify this newer version."
                         );
                         authorize(&executable(app)).context(unix::VERIFY)?;
-                        remember(data, &[&hash])?;
+                        remember(data, app, &hash, None)?;
                     }
                     return launch(true);
                 }
@@ -227,7 +230,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
         } else {
             staged.clone()
         };
-        remember(data, &[&digest, old.as_deref().unwrap_or("")])?;
+        remember(data, &from, &digest, old.as_deref())?;
         bundle::place(&from, app, exists)?;
         Ok(())
     };
@@ -294,7 +297,7 @@ pub(super) struct Installed {
     app: PathBuf,
     _owner: File,
     needs_path: bool,
-    removal: Option<(File, File, bool)>,
+    removal: Option<(File, File, Option<File>, bool)>,
 }
 
 impl Installed {
@@ -351,7 +354,7 @@ impl Installed {
         );
         if !accepted(&data, &digest) {
             ensure!(check(&app)? == digest, "BouBou changed during startup.");
-            remember(&data, &[&digest])?;
+            remember(&data, &app, &digest, None)?;
         }
         let needs_path = register(&home, &app, silent);
         Ok(Some(Self {
@@ -389,14 +392,15 @@ impl Installed {
         let gate = File::open(account_root()?)?;
         gate.try_lock().map_err(|_| unix::Busy)?;
         let guard = unix::reserve(&cli(&self.app))?;
+        let manual = boubou_server::reserve_removal(&account_root()?).map_err(|_| unix::Busy)?;
         let claim = host.maintenance().map_err(|_| unix::Busy)?;
-        self.removal = Some((gate, guard, keep));
+        self.removal = Some((gate, guard, manual, keep));
         claim.commit();
         Ok(())
     }
 
     pub(super) fn finish(mut self, stopped: bool) -> Result<()> {
-        if let Some((_gate, _guard, keep)) = self.removal.take() {
+        if let Some((gate, guard, manual, keep)) = self.removal.take() {
             ensure!(stopped, unix::Busy);
             let path = CString::new(self.app.as_os_str().as_bytes())?;
             let mut removed = false;
@@ -409,6 +413,10 @@ impl Installed {
             });
             if removed {
                 unix_path::unregister(&self.home, &cli(&self.app))?;
+            } else {
+                // A cancelled system confirmation leaves the app installed.
+                drop((gate, guard, manual, self._owner));
+                open(&self.app, true)?;
             }
             cleanup?;
         }
@@ -430,7 +438,7 @@ mod tests {
         fs::create_dir_all(&local)?;
         fs::create_dir(&shared)?;
         assert_eq!(destination(&home, &shared)?, local);
-        fs::remove_dir(local)?;
+        fs::remove_dir(&local)?;
         fs::create_dir(shared.join("BouBou.app"))?;
         assert_eq!(destination(&home, &shared)?, shared.join("BouBou.app"));
         let system = shared.join("BouBou.app");
@@ -438,7 +446,11 @@ mod tests {
         fs::set_permissions(&shared, std::os::unix::fs::PermissionsExt::from_mode(0o555))?;
         assert_eq!(destination(&home, &shared)?, system);
         fs::set_permissions(&shared, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-        remember(&home, &["new", "old"])?;
+        fs::create_dir_all(cli(&local).parent().unwrap())?;
+        fs::write(cli(&local), b"cli")?;
+        remember(&home, &local, "old", Some("other"))?;
+        assert!(!accepted(&home, "other"));
+        remember(&home, &local, "new", Some("old"))?;
         assert!(accepted(&home, "new") && accepted(&home, "old") && !accepted(&home, "other"));
         Ok(())
     }

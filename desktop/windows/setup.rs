@@ -16,7 +16,7 @@ use crate::{
     },
     startup,
 };
-use boubou_runtime::platform::files::is_folder;
+use boubou_runtime::platform::files::{is_folder, ordinary};
 use semver::Version;
 use std::{
     env,
@@ -170,18 +170,35 @@ impl Setup {
             }
             Err(error) => return Err(error.into()),
         };
+        let authorize = || {
+            env::current_exe()
+                .map_err(anyhow::Error::from)
+                .and_then(|setup| boubou_desktop::install::authorize(&setup))
+                .map_err(|_| Trouble::Verify)
+        };
+        let mut replacing_pending = false;
         let mut owner = None;
         if pending(&reserved)
             .map_err(|_| Trouble::Unchanged)?
             .is_some()
         {
             owner = Some(Owner::take(&self.data)?);
-            self.finish(&reserved)?;
+            match self.finish(&reserved) {
+                Ok(()) => {}
+                Err(Trouble::Verify) => {
+                    // A fresh authorized Setup can replace a withdrawn first
+                    // install without ever opening it or admitting readers.
+                    authorize()?;
+                    self.isolate().map_err(|_| Trouble::Unfinished)?;
+                    replacing_pending = true;
+                }
+                Err(error) => return Err(error),
+            }
         }
         let before = installed(&self.app).map_err(|_| Trouble::Unchanged)?;
         if let Some(version) = before.as_ref().filter(|version| **version >= own) {
             if self.starts(version, &reserved) {
-                self.register().map_err(|_| Trouble::Unchanged)?;
+                self.register(false).map_err(|_| Trouble::Unchanged)?;
                 drop((owner, reserved));
                 self.open();
                 return Ok(());
@@ -197,10 +214,9 @@ impl Setup {
         if !update && self.app.exists() && !self.is_leftover() {
             return Err(Trouble::Unchanged);
         }
-        env::current_exe()
-            .map_err(anyhow::Error::from)
-            .and_then(|setup| boubou_desktop::install::authorize(&setup))
-            .map_err(|_| Trouble::Verify)?;
+        if !replacing_pending {
+            authorize()?;
+        }
         let owner = match owner {
             Some(owner) => owner,
             None => Owner::take(&self.data)?,
@@ -213,11 +229,11 @@ impl Setup {
         } else if self.velopack(&reserved).is_ok()
             && installed(&self.app).is_ok_and(|version| version.as_ref() == Some(&own))
             && self.starts(&own, &reserved)
-            && self.register().is_ok()
+            && self.register(false).is_ok()
             // A version counts only once it is on disk, or a power cut could leave empty files.
             && patient(|| flush(&self.app)).is_ok()
             && flush_registry().is_ok()
-            && (!update || patient(|| self.commit()).is_ok())
+            && (!update || self.retire(&self.previous).is_ok())
         {
             Ok(())
         } else if update {
@@ -266,21 +282,32 @@ impl Setup {
         let change = pending(reserved).map_err(|_| Trouble::Unfinished)?;
         if let Some(update) = change {
             if !update {
-                self.resume_first(reserved)
-                    .map_err(|_| Trouble::Unfinished)?;
+                self.resume_first(reserved)?;
             }
             self.settle(update).map_err(|_| Trouble::Unfinished)?;
         }
         self.complete(reserved)
     }
 
-    fn resume_first(&self, reserved: &File) -> io::Result<()> {
-        // Velopack may have written Update.exe but not the manifest.
-        // Never execute a partial install, or leave it blocking the next Setup.
-        match installed(&self.app) {
-            Ok(Some(version)) if self.starts(&version, reserved) => Ok(()),
-            Ok(Some(_)) => self.reject_first(),
-            _ => self.isolate(),
+    fn resume_first(&self, reserved: &File) -> Result<(), Trouble> {
+        let Ok(Some(version)) = installed(&self.app) else {
+            return self.isolate().map_err(|_| Trouble::Unfinished);
+        };
+        // A power cut can outlive the original offer. A saved Setup is
+        // recovery material, not permission to activate its payload.
+        let saved = self.data.join(SETUP);
+        if version.to_string() != env!("CARGO_PKG_VERSION")
+            || !saved
+                .symlink_metadata()
+                .is_ok_and(|m| ordinary(&m) && m.is_file())
+            || boubou_desktop::install::authorize(&saved).is_err()
+        {
+            return Err(Trouble::Verify);
+        }
+        if self.starts(&version, reserved) {
+            patient(|| flush(&self.app)).map_err(|_| Trouble::Unfinished)
+        } else {
+            self.reject_first().map_err(|_| Trouble::Unfinished)
         }
     }
 
@@ -299,15 +326,23 @@ impl Setup {
             // Installed apps in Windows Settings would keep the other version's number.
             let number = format!("{}.{}.{}", version.major, version.minor, version.patch);
             let _ = startup::write_text(INSTALLED, "DisplayVersion", number);
-            self.register()?;
+            self.register(update)?;
         }
         Ok(())
     }
 
-    fn register(&self) -> io::Result<()> {
+    fn register(&self, recovering_update: bool) -> io::Result<()> {
         crate::owner::register_uninstall(&self.app.join(APP))?;
         match command::register(&self.data, &self.app.join("current")) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            // An interrupted repair may return to a missing or damaged
+            // launcher. Leave the existing PATH entry alone and allow retry.
+            Err(e)
+                if recovering_update
+                    && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) =>
+            {
+                Ok(())
+            }
             result => result,
         }
     }
@@ -365,6 +400,9 @@ impl Setup {
     /// Whether the desktop in the app folder shows its icon and exits again, and its command is of
     /// this version too.
     fn starts(&self, version: &Version, reserved: &File) -> bool {
+        if crate::package::check(&self.app, &version.to_string(), false).is_err() {
+            return false;
+        }
         let Ok(guard) = reserved.try_clone() else {
             return false;
         };
@@ -388,15 +426,6 @@ impl Setup {
             && said == format!("boubou {version}\n")
     }
 
-    /// From here on the new version counts. The one before goes into the new app folder, where
-    /// nothing else can have its name.
-    fn commit(&self) -> io::Result<()> {
-        let old = self.app.join("old");
-        fs::rename(&self.previous, &old)?;
-        let _ = fs::remove_dir_all(&old);
-        Ok(())
-    }
-
     fn put_back(&self) -> io::Result<()> {
         self.isolate()?;
         patient(|| fs::rename(&self.previous, &self.app))
@@ -409,20 +438,33 @@ impl Setup {
         if !self.app.try_exists()? {
             return Ok(());
         }
-        if !is_folder(&self.app)? {
+        self.retire(&self.app)
+    }
+
+    // Moving `previous` commits a switch. Retire a failed candidate the
+    // same way. Only a recognized, unmixed tree can be discarded.
+    fn retire(&self, source: &Path) -> io::Result<()> {
+        if !is_folder(source)? {
             return Err(ErrorKind::InvalidData.into());
         }
         let folder = tempfile::Builder::new()
             .prefix("incomplete-")
             .tempdir_in(&self.data)?;
         let target = folder.path().join(PACKAGE);
-        patient(|| fs::rename(&self.app, &target))?;
-        let _ = folder.keep();
+        patient(|| fs::rename(source, &target))?;
+        let old = folder.keep();
+        if let Ok(Some(version)) = installed(&target)
+            && crate::package::check(&target, &version.to_string(), true).is_ok()
+        {
+            let _ = fs::remove_dir_all(old);
+        }
         Ok(())
     }
 
     fn reject_first(&self) -> io::Result<()> {
-        if !matches!(installed(&self.app), Ok(Some(_))) {
+        if !matches!(installed(&self.app), Ok(Some(version))
+            if crate::package::check(&self.app, &version.to_string(), true).is_ok())
+        {
             return self.isolate();
         }
         command::unregister(&self.data)?;
@@ -498,7 +540,8 @@ fn installed(root: &Path) -> io::Result<Option<Version>> {
             return Err(ErrorKind::InvalidData.into());
         }
         let receipt = root.join(r"current\sq.version");
-        if !receipt.symlink_metadata()?.is_file() {
+        let info = receipt.symlink_metadata()?;
+        if !ordinary(&info) || !info.is_file() {
             return Err(ErrorKind::InvalidData.into());
         }
         fs::read_to_string(receipt)
@@ -554,7 +597,11 @@ fn flush_registry() -> io::Result<()> {
 fn flush(folder: &Path) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
-        if path.is_dir() {
+        let meta = path.symlink_metadata()?;
+        if !ordinary(&meta) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if meta.is_dir() {
             flush(&path)?;
         } else {
             File::options().write(true).open(&path)?.sync_all()?;
@@ -667,6 +714,84 @@ mod tests {
     }
 
     #[test]
+    fn the_installed_package_distinguishes_a_damaged_command_from_extra_files() -> anyhow::Result<()>
+    {
+        let folder = tempfile::tempdir()?;
+        let app = folder.path();
+        fs::create_dir(app.join("packages"))?;
+        fs::create_dir(app.join("current"))?;
+        let mut package = zip::ZipWriter::new(File::create(
+            app.join("packages/BouBouApp-1.0.0-full.nupkg"),
+        )?);
+        for (member, name) in [
+            ("Squirrel.exe", "Update.exe"),
+            ("BouBou_ExecutionStub.exe", "BouBou.exe"),
+            ("boubou-desktop.exe", APP),
+            ("boubou-cli.exe", CLI),
+            ("boubou-launcher.exe", r"current\boubou-launcher.exe"),
+        ] {
+            package.start_file(
+                format!("lib/app/{member}"),
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            package.write_all(member.as_bytes())?;
+            fs::write(app.join(name), member)?;
+        }
+        package.finish()?;
+        let check = |removing| crate::package::check(app, "1.0.0", removing);
+        fs::write(app.join("packages/.velopack_lock"), "")?;
+        check(false)?;
+        check(true)?;
+        fs::write(app.join("current/my-save"), b"keep")?;
+        check(false)?;
+        assert!(check(true).is_err());
+        fs::remove_file(app.join("current/my-save"))?;
+        fs::remove_file(app.join(r"current\boubou-launcher.exe"))?;
+        assert!(check(false).is_err());
+        check(true)?;
+        fs::write(app.join("Update.exe"), "damaged")?;
+        assert!(check(true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_in_a_release_is_never_flushed_or_deleted() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let other = root.path().join("other");
+        fs::create_dir(&other)?;
+        fs::write(other.join("save"), "keep")?;
+        let app = root.path().join(PACKAGE);
+        fs::create_dir(&app)?;
+        assert!(
+            Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(app.join("current"))
+                .arg(&other)
+                .status()?
+                .success()
+        );
+        assert_eq!(flush(&app).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(installed(&app).is_err());
+        fs::remove_dir(app.join("current"))?;
+        assert_eq!(fs::read(other.join("save"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_install_without_its_authorized_setup_stays_pending() -> io::Result<()> {
+        let (folder, setup) = setup("unauthorized");
+        let reserved = boubou_runtime::installation::reserve(&setup.data)?;
+        mark(&reserved, Some(false))?;
+        write(&setup.app, PACKAGE, env!("CARGO_PKG_VERSION"));
+        assert_eq!(setup.finish(&reserved), Err(Trouble::Verify));
+        assert_eq!(pending(&reserved)?, Some(false));
+        assert!(setup.app.exists());
+        drop(reserved);
+        assert!(boubou_runtime::installation::admit(&setup.data).is_err());
+        fs::remove_dir_all(folder)
+    }
+
+    #[test]
     fn a_cut_before_or_during_the_manifest_never_strands_an_install() -> io::Result<()> {
         let (folder, setup) = setup("partial");
         fs::create_dir_all(&setup.data)?;
@@ -682,7 +807,7 @@ mod tests {
                 setup.put_back()?;
                 assert_eq!(found(&setup.app).as_deref(), Some("1.0.0"));
             } else {
-                setup.resume_first(&reserved)?;
+                setup.resume_first(&reserved).unwrap();
                 assert!(!setup.app.exists());
             }
             mark(&reserved, None)?;
@@ -725,7 +850,7 @@ mod tests {
 
         write(&setup.previous, PACKAGE, "1.0.0");
         write(&setup.app, PACKAGE, "2.0.0");
-        setup.commit().unwrap();
+        setup.retire(&setup.previous).unwrap();
         assert_eq!(found(&setup.app).as_deref(), Some("2.0.0"));
         assert!(!setup.previous.exists());
         fs::remove_dir_all(&folder).unwrap();

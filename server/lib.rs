@@ -13,7 +13,7 @@ mod speech;
 mod transcription;
 
 pub use host::{check_startup, desktop, serve};
-pub use http::{Options, SHUTDOWN_WAIT};
+pub use http::{Options, SHUTDOWN_WAIT, reserve_removal};
 pub use routes::Apis;
 
 /// The port the gateway listens on unless told otherwise.

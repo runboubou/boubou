@@ -89,7 +89,11 @@ pub(super) fn verified(bundle: &Path) -> Result<Version> {
 }
 
 pub(super) fn stage(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     fs::create_dir(destination)?;
+    // ditto keeps an existing folder's mode. The terminal installer uses
+    // umask 077 for its scratch directory, not for a shared application.
+    fs::set_permissions(destination, fs::Permissions::from_mode(0o755))?;
     ensure!(
         Command::new("/usr/bin/ditto")
             .arg(source)

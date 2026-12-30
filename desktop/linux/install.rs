@@ -56,7 +56,7 @@ fn selected(
     base: &Path,
     name: &str,
     repair: Option<&Inventory>,
-) -> Result<Option<(PathBuf, Inventory)>> {
+) -> Result<Option<(PathBuf, Option<Inventory>)>> {
     let link = base.join(name);
     let target = match fs::read_link(&link) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -68,24 +68,22 @@ fn selected(
     );
     let folder = base.join(target);
     let expected = folder.file_name().unwrap().as_encoded_bytes();
+    ensure!(
+        expected.len() == 70
+            && expected[..64].iter().all(u8::is_ascii_hexdigit)
+            && expected[64..].iter().all(u8::is_ascii_alphanumeric),
+        "Unrecognized release name"
+    );
     match folder.symlink_metadata() {
-        Err(e)
-            if e.kind() == ErrorKind::NotFound
-                && expected.len() == 70
-                && expected[..64].iter().all(u8::is_ascii_hexdigit)
-                && expected[64..].iter().all(u8::is_ascii_alphanumeric) =>
-        {
-            return Ok(None);
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         meta => ensure!(meta?.is_dir(), "The release folder is a link."),
     }
-    let inventory = match Inventory::read(&folder) {
-        Ok(active) if expected.starts_with(active.digest.as_bytes()) => active,
-        _ => repair
-            .filter(|candidate| expected.starts_with(candidate.digest.as_bytes()))
-            .cloned()
-            .context("The release inventory changed.")?,
-    };
+    // Keep a damaged tree pinned, but never run or prune it without its inventory.
+    let matches = |active: &Inventory| expected.starts_with(active.digest.as_bytes());
+    let inventory = Inventory::read(&folder)
+        .ok()
+        .filter(matches)
+        .or_else(|| repair.filter(|candidate| matches(candidate)).cloned());
     Ok(Some((folder, inventory)))
 }
 
@@ -122,7 +120,7 @@ pub(super) fn activate(home: &Path, source: &Path, graphical: bool) -> Result<bo
         candidate.version.to_string() == VERSION,
         "The installer does not match its files."
     );
-    if let Some((folder, active)) = &installed {
+    if let Some((folder, Some(active))) = &installed {
         if active.version >= candidate.version && active.verify(folder).is_ok() {
             register(home, &base, graphical)?;
             return Ok(false);
@@ -162,7 +160,7 @@ pub(super) fn activate(home: &Path, source: &Path, graphical: bool) -> Result<bo
             match unix::reserve(&exe) {
                 Ok(idle) => pins.push(idle),
                 Err(e) if e.is::<unix::Busy>() => {
-                    active.check_host(folder)?;
+                    active.as_ref().context(unix::Busy)?.check_host(folder)?;
                     unix::run(&exe, "--stop")?;
                     restart = true;
                     match unix::wait(&exe) {
@@ -177,7 +175,9 @@ pub(super) fn activate(home: &Path, source: &Path, graphical: bool) -> Result<bo
                 Err(e) => return Err(e),
             }
         }
-        backup = active.verify(folder).is_ok()
+        backup = active
+            .as_ref()
+            .is_some_and(|files| files.verify(folder).is_ok())
             && (previous.is_some() || base.join("previous").symlink_metadata().is_err());
     }
     // A busy refusal leaves the active program and login settings alone.
@@ -207,12 +207,12 @@ pub(super) fn activate(home: &Path, source: &Path, graphical: bool) -> Result<bo
         return Err(error);
     }
     if backup
-        && let Some((old, files)) = previous
+        && let Some((old, Some(files))) = previous
         && installed.as_ref().is_none_or(|(path, _)| *path != old)
     {
         retire(&old, &files);
     }
-    if !backup && let Some((old, files)) = installed {
+    if !backup && let Some((old, Some(files))) = installed {
         // A repaired release can have missing or modified files. Only remove
         // those that still match their inventory. Never undo a committed switch.
         let _ = files.remove(&old);
@@ -242,12 +242,14 @@ pub(super) fn uninstall(keep: bool, panel: &mut Option<File>) -> Result<()> {
     let cli = folder.join("boubou-cli");
     let _cli = cli.try_exists()?.then(|| unix::reserve(&cli)).transpose()?;
     let previous = selected(&base, "previous", None).ok().flatten();
+    let data = account_root()?;
+    let _manual = boubou_server::reserve_removal(&data).map_err(|_| unix::Busy)?;
     control::stop()?;
     // No more panel exchanges after the host exits. A subsequent failure
     // must reach the user directly, even if a manual service is still busy.
     drop(panel.take());
     let _app = unix::wait(&app)?;
-    unix_data::remove(&account_root()?, keep)?;
+    unix_data::remove(&data, keep)?;
     integration::unregister()?;
     let command = base.join("boubou");
     let path_result = unix_path::unregister(&home, &command);
@@ -256,13 +258,17 @@ pub(super) fn uninstall(keep: bool, panel: &mut Option<File>) -> Result<()> {
     }
     if let Some((old, files)) = previous {
         fs::remove_file(base.join("previous"))?;
-        if old != folder {
+        if old != folder
+            && let Some(files) = files
+        {
             retire(&old, &files);
         }
     }
     fs::remove_file(base.join("current"))?;
     File::open(&base)?.sync_all()?;
-    inventory.remove(&folder)?;
+    if let Some(files) = inventory {
+        files.remove(&folder)?;
+    }
     let _ = fs::remove_dir(base.join("releases"));
     let _ = fs::remove_dir(base);
     Ok(path_result?)
@@ -271,6 +277,37 @@ pub(super) fn uninstall(keep: bool, panel: &mut Option<File>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_or_truncated_inventory_still_identifies_the_tree_to_exclude() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let (base, _writer) = writer(home.path(), true)?;
+        let folder = base
+            .join("releases")
+            .join(format!("{}ABC123", "a".repeat(64)));
+        fs::create_dir(&folder)?;
+        select(&base, "current", &folder)?;
+        let program = folder.join("BouBou");
+        fs::write(&program, b"old")?;
+        let reader = File::open(&program)?;
+        reader.try_lock_shared()?;
+        for contents in [None, Some(b"{".as_slice())] {
+            if let Some(bytes) = contents {
+                fs::write(folder.join("inventory.json"), bytes)?;
+            }
+            let (path, inventory) = selected(&base, "current", None)?.unwrap();
+            assert_eq!(path, folder);
+            assert!(inventory.is_none());
+            assert!(
+                unix::reserve(&path.join("BouBou"))
+                    .unwrap_err()
+                    .is::<unix::Busy>()
+            );
+        }
+        select(&base, "current", &base.join("releases/unknown"))?;
+        assert!(selected(&base, "current", None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_the_account_writer_can_switch_and_a_foreign_target_is_never_a_release() -> Result<()> {

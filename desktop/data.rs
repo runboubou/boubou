@@ -122,7 +122,7 @@ fn remove_with(
         });
         sweep.clear(&service, |name| staged(name, &["key", "connection.json"]));
         drop(lock);
-        sweep.clear(&service, |name| name == "lock");
+        sweep.clear(&service, |name| matches!(name, "lock" | "manual.lock"));
     }
     drop(claim);
     for name in LOCKS {

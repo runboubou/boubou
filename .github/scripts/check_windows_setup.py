@@ -165,6 +165,15 @@ def check(machine, a, b, broken, scratch):
     machine.settled(old, "after the first install")
     machine.quit()
 
+    # Losing either entry used to pass the trial and leave a broken installation.
+    for missing in (machine.exe.with_name(LAUNCHER), machine.root / "Update.exe"):
+        missing.unlink()
+        if missing.name == LAUNCHER:
+            machine.cut(a, machine.previous.exists, None, "during a repair with no launcher")
+        machine.setup(a, DONE)
+        machine.settled(old, f"after repairing {missing.name}")
+        machine.quit()
+
     game_folder = scratch / "game"
     game_folder.mkdir()
     owner, window = smoke.launch(machine.exe, machine.env, "--game-folder", game_folder)
@@ -207,14 +216,19 @@ def check(machine, a, b, broken, scratch):
     smoke.wait(lambda: smoke.value(smoke.RUN, RECOVERY) is None, "the recovery to end")
     machine.settled(old, "after a cut with the new version there", background=False)
 
+    (machine.exe.parent / "my-save").write_bytes(b"keep")
     machine.setup(b, DONE)
     machine.settled(new, "after an update")
+    saved, = machine.data.glob(f"incomplete-*/{PACKAGE}/current/my-save")
+    require(saved.read_bytes() == b"keep", "An update removed an unrelated file")
     window = machine.owner()
     machine.setup(a, DONE)
     machine.settled(new, "after the Setup of an older version")
     require(machine.owner() == window, "The Setup of an older version restarted BouBou")
+    before = set(machine.data.glob("incomplete-*"))
     machine.setup(broken, WENT_BACK)
     machine.settled(new, "after a version that does not start")
+    require(set(machine.data.glob("incomplete-*")) == before, "Setup retained a known failed package")
 
     # Cut off after the switch, and BouBou itself started first at the next sign-in.
     window = machine.owner()
@@ -222,11 +236,18 @@ def check(machine, a, b, broken, scratch):
     require(subprocess.run([b, "--recover"], env=machine.env, timeout=60).returncode == 0, "Recovery failed")
     machine.settled(new, "after a cut that came after the switch")
     require(machine.owner() == window, "Recovery restarted BouBou")
+    foreign = machine.root / "personal"
+    foreign.write_bytes(b"keep")
+    refused = subprocess.run([machine.exe, "--uninstall", "--silent"], env=machine.env, timeout=30)
+    require(refused.returncode and machine.owner() == window and foreign.read_bytes() == b"keep",
+            "Uninstall ignored an unknown file or stopped BouBou before checking")
+    foreign.unlink()
     machine.quit()
 
     removed = subprocess.run([machine.exe, "--uninstall", "--silent"], env=machine.env, timeout=90)
     require(removed.returncode == 0, f"--uninstall ended with {removed.returncode}")
     smoke.wait(lambda: not machine.root.exists(), "the uninstall to remove the program", 25)
+    require(saved.read_bytes() == b"keep", "Uninstall reached into a preserved release")
     machine.no_terminal("after the uninstall")
 
 

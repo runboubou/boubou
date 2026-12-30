@@ -2,6 +2,11 @@
 //! desktop to leave. The last worker keeps its parent's admission alive.
 use std::{env, fs::File, io, path::Path, sync::OnceLock};
 
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::accepted_cli;
+
 static PIN: OnceLock<File> = OnceLock::new();
 
 pub(crate) fn pin() -> Option<&'static File> {
@@ -44,6 +49,20 @@ pub fn pin_program(program: &Path) -> io::Result<()> {
     let file = File::open(program)?;
     file.try_lock_shared()?;
     same_file(program, &file)?;
+    #[cfg(target_os = "macos")]
+    {
+        mac::running(&file)?;
+        if program.ends_with("boubou-cli") {
+            mac::verify_cli(
+                program,
+                &file,
+                &crate::models::cache::account_root().map_err(io::Error::other)?,
+                Path::new("/Applications"),
+                env::args_os().skip(1).eq(["--version"]),
+            )
+            .map_err(io::Error::other)?;
+        }
+    }
     #[cfg(target_os = "linux")]
     verify_linux(program, true).map_err(io::Error::other)?;
     let _ = PIN.set(file);

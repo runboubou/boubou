@@ -26,6 +26,8 @@ Open the installer again to repair or change versions. Finish active work and st
 
 Use **More → Uninstall BouBou…** on Mac or Linux, or **Installed apps** on Windows. On Linux you can also run `boubou --uninstall`. Models stay by default. Use `boubou --uninstall --remove-models` to remove managed models too. Removing the separate Linux **BouBou Installer** package only removes the installer.
 
+Keep personal files outside the program folder. Windows refuses removal if it cannot identify the contents. Move any files you added out of `%LOCALAPPDATA%\BouBouApp` and retry. If the installation is damaged, run Setup again. When replacing an unrecognized tree, Setup saves it in `%LOCALAPPDATA%\BouBou\incomplete-*`. Linux leaves unverified files in `~/.local/opt/boubou/releases`.
+
 ## Check a package
 
 Build the [Mac app](packaging/macos/stage.py), [Windows Setup](packaging/windows/release.py) or [Linux archive](packaging/linux/stage.py) with the workspace version. Distributable builds need `BOUBOU_RELEASE_KEY`, the unpadded Base64url encoding of the 32-byte Ed25519 public key. Keep signing keys outside the build.

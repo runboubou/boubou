@@ -114,6 +114,7 @@ pub(crate) fn after_claim(
                 "key.new",
                 "connection.json",
                 "connection.json.new",
+                "manual.lock",
                 "lock",
             ],
         )?;
@@ -213,6 +214,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         let key = fs::read(data.path().join("serve/key"))?;
+        assert!(boubou_server::reserve_removal(data.path()).is_err());
         let result = remove(data.path(), false);
         stopped.store(true, Ordering::SeqCst);
         handle.join().unwrap()?;

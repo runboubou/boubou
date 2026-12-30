@@ -29,7 +29,8 @@ use std::{fs, sync::mpsc};
 
 mod access;
 mod credentials;
-pub(crate) use credentials::{local_credentials, local_listener};
+pub use credentials::reserve_removal;
+pub(crate) use credentials::{local_credentials, local_listener, manual_service};
 pub(crate) mod form;
 #[cfg(unix)]
 mod names;

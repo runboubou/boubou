@@ -46,6 +46,7 @@ libloading = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 clap.workspace = true
+zip.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

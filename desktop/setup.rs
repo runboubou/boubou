@@ -9,6 +9,9 @@ mod command;
 #[path = "windows/owner.rs"]
 mod owner;
 #[cfg(windows)]
+#[path = "windows/package.rs"]
+mod package;
+#[cfg(windows)]
 #[path = "windows/setup.rs"]
 mod setup;
 #[cfg(windows)]

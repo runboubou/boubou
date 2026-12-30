@@ -6,6 +6,7 @@ mod attempts;
 mod command;
 mod icon;
 mod owner;
+mod package;
 mod pause;
 mod startup;
 mod tray;

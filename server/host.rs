@@ -135,6 +135,7 @@ fn offers_all(v: &serde_json::Value, generator: bool) -> bool {
 }
 
 pub fn serve(cache: &Path, options: &Options, stopped: &AtomicBool) -> Result<()> {
+    let _manual = crate::http::manual_service(cache)?;
     let runtime = Arc::new(Runtime::new(cache, cfg!(windows) || options.offline));
     let door = match Door::open(options, cache, runtime.clone()) {
         Ok(door) => door,
@@ -172,6 +173,31 @@ mod tests {
     fn port(door: &Door) -> u16 {
         let (_, address) = door.ready().split_once("127.0.0.1:").unwrap();
         address.split_once("/v1").unwrap().0.parse().unwrap()
+    }
+
+    #[test]
+    fn only_standalone_services_exclude_removal_before_the_desktop_stops() -> Result<()> {
+        use crate::http::{manual_service, reserve_removal};
+        let cache = &std::env::temp_dir().join(format!("boubou-removal-{}", std::process::id()));
+        assert!(reserve_removal(cache)?.is_none());
+        let desktop = Door::open(
+            &Options::loopback(0),
+            cache,
+            Arc::new(Runtime::desktop(cache)),
+        )?;
+        let first = manual_service(cache)?;
+        let second = manual_service(cache)?;
+        assert!(reserve_removal(cache).is_err());
+        drop(first);
+        assert!(reserve_removal(cache).is_err());
+        drop(second);
+        let removing = reserve_removal(cache)?.unwrap();
+        assert!(manual_service(cache).is_err());
+        drop(removing);
+        manual_service(cache)?;
+        drop(desktop);
+        std::fs::remove_dir_all(cache)?;
+        Ok(())
     }
 
     #[test]

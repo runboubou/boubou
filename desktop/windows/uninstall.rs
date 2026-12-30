@@ -157,6 +157,8 @@ fn uninstall(request: Request) -> Result<(), Ended> {
     if reserved.metadata().map_err(|_| Ended::Unchanged)?.len() != 0 {
         return Err(Ended::Busy);
     }
+    super::package::check(&root, env!("CARGO_PKG_VERSION"), true).map_err(|_| Ended::Unchanged)?;
+    let manual = boubou_server::reserve_removal(&data).map_err(|_| Ended::Busy)?;
     let owner = Owner::take(&super::owner::known_folder().map_err(|_| Ended::Unchanged)?)?;
     let service = claim_service(&data).map_err(|error| {
         if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
@@ -165,6 +167,7 @@ fn uninstall(request: Request) -> Result<(), Ended> {
             Ended::Unchanged
         }
     })?;
+    drop(manual);
     command::unregister(&data).map_err(|_| Ended::Unchanged)?;
     let keys = Keys::user();
     // Without these, the program must not go either, or Windows would look for it at each sign-in.

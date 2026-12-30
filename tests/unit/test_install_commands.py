@@ -64,7 +64,10 @@ def paste_powershell():
     channel = envelope("windows-x64", offer("windows-x64")).decode()
     return r"""
 $ErrorActionPreference = 'Stop'
-$env:LOCALAPPDATA = (New-Item -ItemType Directory 'Test Home').FullName
+$env:LOCALAPPDATA = (New-Item -ItemType Directory ('Test Home ' + [char]0x5BB6)).FullName
+$serviceFolder = Join-Path $env:LOCALAPPDATA 'BouBou\serve\127.0.0.1'
+$null = New-Item -ItemType Directory $serviceFolder
+Set-Content -LiteralPath (Join-Path $serviceFolder 'certificate.pem') -Value 'fixture'
 $folder = Join-Path $env:LOCALAPPDATA BouBouApp\current
 $binFolder = Join-Path $env:LOCALAPPDATA BouBou\bin
 $null = New-Item -ItemType Directory $folder,$binFolder
@@ -82,6 +85,11 @@ Copy-Item -LiteralPath $program -Destination $launcher
 Set-Content -LiteralPath $conflict -Value 'foreign'
 $download = {
     $name = $args[$args.Length-2]
+    if ($args -contains '--cacert') {
+        if ($PWD.Path -ne $serviceFolder -or $name -cne 'certificate.pem') { throw 'Unexpected certificate path' }
+        $global:LASTEXITCODE = 0
+        return
+    }
     $body = if ($name -eq "stable.json") { $offer } else { "x" }
     [IO.File]::WriteAllBytes((Join-Path $PWD $name), [Text.Encoding]::ASCII.GetBytes($body))
     $global:LASTEXITCODE = 0
@@ -317,7 +325,8 @@ class InstallCommands(unittest.TestCase):
                              cwd=self.root, capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("current\\boubou-cli.exe", run.stdout)
-        self.assertIn("Copy a fresh command", run.stderr)
+        self.assertIn("Local service: running.", run.stdout)
+        self.assertIn("Copy a fresh command", run.stdout + run.stderr)
 
     def test_only_a_plain_immutable_offer_becomes_a_command(self):
         good = offer("linux-x64")
