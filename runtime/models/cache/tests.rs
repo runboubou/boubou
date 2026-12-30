@@ -70,12 +70,13 @@ fn a_new_text_record_needs_an_explicit_isolated_probe_result() -> Result<()> {
             &format!(
                 r#"#!/bin/sh
 [ "$1" = --bb1 ] && [ "$6" = probe ] && [ "$7" = '{variant}' ] &&
-[ "$8" = "$BOUBOU_MODEL_FDS" ] && [ "$9" = 4 ] && [ "${{10}}" = '{digest}' ] &&
-[ "$(cat /dev/fd/$8)" = gguf ] || exit 1
+[ "$8" = '{}' ] && [ "$9" = "$BOUBOU_MODEL_FDS" ] && [ "${{10}}" = 4 ] && [ "${{11}}" = '{digest}' ] &&
+[ "$(cat /dev/fd/$9)" = gguf ] || exit 1
 printf 'bb1\n{reply}' >&4
 [ '{reply}' != 'gguf/1 ' ] || : > "$0.partial"
 read -r line <&4
-"#
+"#,
+                crate::protocol::llama::TEXT_VERSION
             ),
         );
         let pending = records::Pending::begin(
@@ -93,6 +94,11 @@ read -r line <&4
     };
     let rejected = prepare("gguf/1 invalid\n", &|| Ok(())).unwrap_err();
     assert!(rejected.is::<Incompatible>() && rejected.is::<Model>());
+    let ambiguous = prepare("gguf/1 ambiguous\n", &|| Ok(())).unwrap_err();
+    assert!(
+        ambiguous.is::<Incompatible>()
+            && ambiguous.is::<crate::protocol::llama::AmbiguousReasoning>()
+    );
     let wrong = prepare("llama/4\n", &|| Ok(())).unwrap_err();
     assert!(!wrong.is::<Incompatible>() && wrong.is::<Model>());
     let partial = dir.join("boubou-llama.partial");

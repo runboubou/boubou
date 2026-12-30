@@ -349,7 +349,7 @@ impl Model {
             }
         }
         match output {
-            Output::Text(output) => output.finish(reason, emit),
+            Output::Text(output) => Ok(output.finish(reason)),
             Output::Qwen(pending) if matches!(reason, Finish::Length) => {
                 let tail = qwen35::incomplete_text(&pending);
                 if !tail.is_empty() {

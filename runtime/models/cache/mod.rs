@@ -429,7 +429,7 @@ impl Inventory {
     // establishes that this host has accepted a new text binding.
     pub(crate) fn check_probe(&self, model: &Model) -> Result<()> {
         if matches!(model, Model::Generation(b) if b.reader == Generator::Gguf) {
-            records::load(&self.root, model.id())?;
+            records::prepared(&self.root, model.id())?;
         }
         Ok(())
     }
@@ -537,7 +537,7 @@ impl Inventory {
                 records.publish(check)?;
             }
             Err(error) => {
-                records::load(&self.root, model.id()).map_err(|_| error)?;
+                records::prepared(&self.root, model.id()).map_err(|_| error)?;
                 check()?;
             }
         }

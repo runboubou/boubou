@@ -206,7 +206,8 @@ impl GenerationStart<'_> {
             GenerationReader::Text(variant) => {
                 command
                     .arg(if probe { "probe" } else { "text" })
-                    .arg(variant);
+                    .arg(variant)
+                    .arg(llama::TEXT_VERSION.to_string());
             }
             GenerationReader::Qwen35(variant, quant) => {
                 command.arg(variant).arg(quant.to_string());
@@ -332,7 +333,7 @@ impl Launch {
 
 pub(super) fn ready(server: &Server, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
     phase(Phase::Loading);
-    banner(server, model, model.ready(), &[], check)?;
+    banner(server, model, false, check)?;
     #[cfg(windows)]
     if let Some(guard) = &server.guard {
         guard.loaded();
@@ -343,8 +344,7 @@ pub(super) fn ready(server: &Server, model: &Model, check: &dyn Fn() -> Result<(
 fn banner(
     server: &Server,
     model: &Model,
-    ready: &[u8],
-    invalid: &[u8],
+    probe: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     // Readiness includes hashing and loading the selected weights. Allow
@@ -363,19 +363,31 @@ fn banner(
         receive_until(socket, &mut status, deadline, check)?;
         ensure!(status[0] == byte, "Incompatible inference worker");
     }
-    let mut reply = Vec::with_capacity(ready.len().max(invalid.len()));
+    let ready = if probe {
+        llama::PROBE_READY
+    } else {
+        model.ready()
+    };
+    let mut reply = Vec::with_capacity(ready.len());
     while reply != ready {
         let mut status = [0];
         receive_until(socket, &mut status, deadline, check)?;
         reply.push(status[0]);
-        if reply == invalid {
-            return Err(Incompatible)
-                .context("The installed reader rejected the GGUF or its chat template");
+        if probe {
+            if reply == llama::PROBE_INVALID {
+                return Err(Incompatible)
+                    .context("The installed reader rejected the GGUF or its chat template");
+            }
+            if reply == llama::PROBE_AMBIGUOUS {
+                return Err(Incompatible).context(llama::AmbiguousReasoning);
+            }
+            if llama::PROBE_INVALID.starts_with(&reply)
+                || llama::PROBE_AMBIGUOUS.starts_with(&reply)
+            {
+                continue;
+            }
         }
-        ensure!(
-            ready.starts_with(&reply) || invalid.starts_with(&reply),
-            "Incompatible inference worker"
-        );
+        ensure!(ready.starts_with(&reply), "Incompatible inference worker");
     }
     Ok(())
 }
@@ -510,13 +522,7 @@ impl Executor {
                 .unwrap();
         check()?;
         let mut worker = launch.start(record)?;
-        let result = banner(
-            &worker,
-            model,
-            llama::PROBE_READY,
-            llama::PROBE_INVALID,
-            check,
-        );
+        let result = banner(&worker, model, true, check);
         let stopped = worker.stop();
         if stopped.is_err() {
             // Keep the charge until the whole process group has exited.

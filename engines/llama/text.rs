@@ -42,11 +42,22 @@ fn is_control(controls: &AhoCorasick, piece: &[u8]) -> bool {
 fn controls<'a>(
     rendered: &str,
     tokens: impl Iterator<Item = (LlamaTokenAttrs, bool, &'a [u8])>,
-) -> Result<AhoCorasick> {
+) -> Result<(AhoCorasick, Vec<Channel>)> {
     let mut has_end = false;
     let mut markers = Vec::new();
+    let mut channels = Vec::new();
     for (attr, eog, bytes) in tokens {
         has_end |= eog;
+        // A generated close must be distinct from ordinary text. EOG ends
+        // decoding before the output reader sees the token.
+        if !eog && attr.intersects(Control | UserDefined) {
+            channels.extend(
+                CHANNELS
+                    .iter()
+                    .copied()
+                    .filter(|(_, close)| close.as_bytes() == bytes),
+            );
+        }
         // Generation stops by ID. Only special-token spellings need
         // escaping on input. An ordinary token such as "$" can end output.
         if attr.intersects(Control | Unknown) || (eog && attr.contains(UserDefined)) {
@@ -76,7 +87,7 @@ fn controls<'a>(
         .match_kind(MatchKind::LeftmostLongest)
         .build(markers)?;
     ensure!(!controls.is_match(""), "Empty control token");
-    Ok(controls)
+    Ok((controls, channels))
 }
 
 // Transformers marks training spans with generation blocks. Like llama.cpp,
@@ -179,7 +190,7 @@ impl Template {
             role: "user",
             content: probes[0].into(),
         };
-        let (rendered, _) = format.render(&[user()])?;
+        let (rendered, start) = format.render(&[user()])?;
         let system = Message {
             role: "system",
             content: probes[1].into(),
@@ -218,20 +229,9 @@ impl Template {
         for probe in probes {
             sample = sample.replace(probe, "\0");
         }
-        let controls = controls(&sample, tokens)?;
-        // An end-of-turn token can close many channels. It cannot declare one.
-        let token = |s: &str| is_control(&controls, s.as_bytes());
-        let channels = CHANNELS
-            .iter()
-            .copied()
-            .filter(|(open, close)| {
-                // A channel header can span a control, a name and another control.
-                let head = open.split_inclusive('>').next().unwrap();
-                sample.contains(open)
-                    || token(open)
-                    || (head != *open && token(head) && token(close))
-            })
-            .collect();
+        let (controls, channels) = controls(&sample, tokens)?;
+        // The isolated probe must reject an ambiguous default before publication.
+        output::prefill(&rendered[start..], &channels)?;
         Ok((
             Self {
                 format,
@@ -348,7 +348,7 @@ impl Template {
 
     fn render(&self, messages: &[Message<'_>]) -> Result<(String, Output)> {
         let (text, start) = self.format.render(messages)?;
-        let output = Output::new(&text[start..], &self.controls, &self.channels);
+        let output = Output::new(&text[start..], &self.controls, &self.channels)?;
         Ok((text, output))
     }
 }
@@ -415,7 +415,6 @@ impl Format {
         {
             rest = prefix;
         }
-        ensure!(!prefilled(rest, TOOL_CALL), "Tools unavailable");
         let start = text.len() - rest.len();
         Ok((text, start))
     }
@@ -499,12 +498,6 @@ fn now(format: &str) -> Result<String, Error> {
 
 type Channel = (&'static str, &'static str);
 
-fn prefilled(prefix: &str, (open, close): Channel) -> bool {
-    prefix
-        .rsplit_once(open)
-        .is_some_and(|(_, tail)| !tail.contains(close))
-}
-
 const TOOL_CALL: Channel = ("<tool_call>", "</tool_call>");
 const CHANNELS: &[Channel] = &[
     ("<think>", "</think>"),
@@ -578,7 +571,7 @@ mod tests {
     #[test]
     fn normal_end_tokens_are_not_input_controls() -> Result<()> {
         use llama_cpp_2::token_type::LlamaTokenAttr::Normal;
-        let markers = controls(
+        let (markers, _) = controls(
             "",
             [(Normal, "$"), (UserDefined, "<end>"), (Control, "</s>")]
                 .into_iter()

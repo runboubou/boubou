@@ -43,6 +43,13 @@ fn main() -> std::process::ExitCode {
         let reader = if let Some((kind, variant)) = expected {
             let mut file = std::fs::File::open(&path)?;
             if matches!(kind.as_str(), "text" | "probe") {
+                anyhow::ensure!(
+                    args.next()
+                        .context("Missing text reader version")?
+                        .parse::<u32>()?
+                        == protocol::TEXT_VERSION,
+                    "Incompatible text reader"
+                );
                 let layout = gguf::layout(&mut file)?;
                 anyhow::ensure!(
                     !cuda && layout.context == maximum && layout == gguf::Layout::parse(&variant)?,
@@ -70,10 +77,10 @@ fn main() -> std::process::ExitCode {
         };
         let model = model::Model::load(&path, maximum, initial, cuda, reader);
         if matches!(reader, Reader::Text { probe: true, .. }) {
-            let status = if model.is_ok() {
-                protocol::PROBE_READY
-            } else {
-                protocol::PROBE_INVALID
+            let status = match model {
+                Ok(_) => protocol::PROBE_READY,
+                Err(e) if e.is::<protocol::AmbiguousReasoning>() => protocol::PROBE_AMBIGUOUS,
+                Err(_) => protocol::PROBE_INVALID,
             };
             return worker::serve(status, 0, |_, _| anyhow::bail!("Inspection only"));
         }

@@ -22,6 +22,29 @@ const MAX_TOTAL: u64 = 16 << 20;
 const ID_LEN: usize = 47;
 const REF_LEN: usize = ID_LEN + 32; // bd1. ID and a checksum binding it to the name.
 
+// Only the local cache records which reader accepted the exact pin. Keep
+// that result atomic with the record and out of the portable ID and pin.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    record: Record,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gguf_probe: Option<u32>,
+}
+
+impl Stored {
+    fn probe(record: &Record) -> Result<Option<u32>> {
+        Ok((record.manifest()?.reader == "gguf").then_some(crate::protocol::llama::TEXT_VERSION))
+    }
+
+    fn encode(record: &Record) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&Self {
+            gguf_probe: Self::probe(record)?,
+            record: record.clone(),
+        })?)
+    }
+}
+
 /// IDs are case sensitive, but some file systems are not. Name the file by the digest in hex.
 fn location(root: &Path, id: &str) -> Result<PathBuf> {
     ensure!(valid_id(id), "Invalid model ID");
@@ -33,15 +56,28 @@ fn location(root: &Path, id: &str) -> Result<PathBuf> {
 
 /// Never writes, not even a lock. A rename publishes each record whole.
 pub(crate) fn load(root: &Path, id: &str) -> Result<Record> {
+    read(root, id).map(|(record, _)| record)
+}
+
+pub(super) fn prepared(root: &Path, id: &str) -> Result<Record> {
+    let (record, current) = read(root, id)?;
+    ensure!(current, InferenceError::MissingFiles);
+    Ok(record)
+}
+
+fn read(root: &Path, id: &str) -> Result<(Record, bool)> {
     let path = location(root, id)?;
-    let read = || -> Result<Record> {
+    let read = || -> Result<(Record, bool)> {
         let mut bytes = Vec::new();
+        let limit = MAX_RECORD + br#","gguf_probe":4294967295"#.len();
         download::open(&path)?
-            .take(MAX_RECORD as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)?;
-        let record = Record::parse(&bytes)?;
+        ensure!(bytes.len() <= limit, "Oversized local record");
+        let Stored { record, gguf_probe } = serde_json::from_slice(&bytes)?;
         ensure!(record.id == id, "The record belongs to another model");
-        Ok(record)
+        let current = gguf_probe == Stored::probe(&record)?;
+        Ok((record, current))
     };
     match read() {
         Err(error) if error.is::<crate::models::pin::Incompatible>() => Err(error),
@@ -203,7 +239,7 @@ impl<'a> Pending<'a> {
     ) -> Result<Self> {
         let keep = if records
             .iter()
-            .all(|r| load(root, &r.id).is_ok_and(|stored| stored == *r))
+            .all(|r| prepared(root, &r.id).is_ok_and(|stored| stored == *r))
         {
             None
         } else {
@@ -224,7 +260,11 @@ impl<'a> Pending<'a> {
 
     pub(super) fn publish(self, check: &dyn Fn() -> Result<()>) -> Result<()> {
         // Without the guard, a record found at the start can be gone by now.
-        if self.records.iter().all(|r| load(self.root, &r.id).is_ok()) {
+        if self
+            .records
+            .iter()
+            .all(|r| prepared(self.root, &r.id).is_ok())
+        {
             return Ok(());
         }
         let _writer = download::preparation(self.root, "records", &waiting(self.wait, check))?;
@@ -232,11 +272,11 @@ impl<'a> Pending<'a> {
         check()?;
         check_room(self.root, &self.records, check)?;
         for record in self.records {
-            if load(self.root, &record.id).is_ok() {
+            if prepared(self.root, &record.id).is_ok() {
                 continue;
             }
             let path = location(self.root, &record.id)?;
-            write(&path, &serde_json::to_vec(&record)?, self.wait, check)?;
+            write(&path, &Stored::encode(&record)?, self.wait, check)?;
         }
         Ok(())
     }
@@ -247,7 +287,7 @@ fn check_room(root: &Path, records: &[Record], check: &dyn Fn() -> Result<()>) -
     for record in records {
         // Corrupt entries can be repaired even when the store is full.
         if !location(root, &record.id)?.try_exists()? {
-            needed += serde_json::to_vec(record)?.len() as u64;
+            needed += Stored::encode(record)?.len() as u64;
         }
     }
     if needed == 0 {
@@ -366,6 +406,25 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect()
+    }
+
+    #[test]
+    fn an_older_probe_keeps_the_pin_but_cannot_establish_readiness() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let record = crate::test_support::gguf().record()?;
+        let model = record.model(None, None)?;
+        let files = super::super::Inventory::new(root);
+        let path = location(&files.root, &record.id)?;
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, serde_json::to_vec(&record)?)?;
+        assert_eq!(load(&files.root, &record.id)?, record);
+        assert!(files.check_probe(&model).is_err());
+        let check = || Ok(());
+        save(&files.root, &record, &check)?;
+        files.check_probe(&model)?;
+        assert_eq!(load(&files.root, &record.id)?, record);
+        Ok(())
     }
 
     #[test]
