@@ -1,8 +1,20 @@
 use super::*;
-use crate::{models::catalog::POCKET, test_support::passed_alone};
+use crate::{
+    models::catalog::POCKET,
+    test_support::{passed_alone, responding_to_speech},
+};
 use std::{path::PathBuf, thread};
 
 const SPEECH: Model = Model::Speech(POCKET);
+
+// A synthetic host has no connection to the test process's cgroup.
+fn flat(host: &dyn Fn(u64) -> Option<(u64, u64)>) -> Readings<'_> {
+    Readings {
+        host,
+        #[cfg(target_os = "linux")]
+        limits: &|| Some(Vec::new()),
+    }
+}
 
 struct Scratch(PathBuf);
 
@@ -26,10 +38,10 @@ impl Scratch {
             &self.0,
             &mut claims,
             peak,
-            None,
+            &Target::default(),
             None,
             &|| Ok(()),
-            |reserve| Some((10 + reserve, free + reserve)),
+            flat(&|reserve| Some((10 + reserve, free + reserve))),
         )?
         .1)
     }
@@ -62,10 +74,10 @@ fn a_suspended_peer_cannot_hold_admission_after_cancellation_or_timeout() -> Res
             &budget.0,
             &mut [],
             Peak::default(),
-            None,
+            &Target::default(),
             None,
             active,
-            |_| unreachable!("still locked"),
+            flat(&|_| unreachable!("still locked")),
         )
         .unwrap_err()
     };
@@ -207,10 +219,10 @@ fn recovery_counts_only_held_idle_workers_and_stops_when_the_request_fits() -> R
             &scratch.0,
             &mut [],
             Peak::new(&SPEECH, bytes),
-            None,
+            &Target::default(),
             Some(mode),
             active,
-            |_| free.map(|n| (10, n)),
+            flat(&|_| free.map(|n| (10, n))),
         )
         .map(drop)
     };
@@ -305,8 +317,12 @@ fn a_replaced_voice_returns_only_the_extra_charge() -> Result<()> {
     .pop()
     .unwrap();
     for (next, expected) in [(80, 80), (60, 60), (20, 40), (40, 40)] {
-        let change = Resize::AfterVoiceExit { slot: 40, next };
-        resize(&record, &SPEECH, change, None, &|| Ok(()))?;
+        let change = Resize::AfterVoiceExit {
+            record: &record,
+            slot: 40,
+            next,
+        };
+        resize(&SPEECH, change, None, &|| Ok(()))?;
         assert_eq!(read_peak(&record)?, expected);
     }
     Ok(())
@@ -314,37 +330,26 @@ fn a_replaced_voice_returns_only_the_extra_charge() -> Result<()> {
 
 #[test]
 fn an_expansion_is_charged_before_use_and_shrink_waits_for_idle() -> Result<()> {
-    if passed_alone() {
+    if responding_to_speech()? || passed_alone() {
         return Ok(());
     }
-    let mut worker = Command::new("worker");
-    let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], None, &|| {
-        Ok(())
-    })?
-    .pop()
-    .unwrap();
-    assert_eq!(
-        resize(&record, &SPEECH, Resize::Live(80), None, &|| Ok(()))?,
-        40
-    );
-    assert_eq!(read_peak(&record)?, 80);
+    let worker = crate::workers::reserved_reader(&SPEECH, 40)?;
+    let record = worker.reservation();
+    let live = |peak| resize(&SPEECH, Resize::Live(&worker, peak), None, &|| Ok(()));
+    assert_eq!(live(80)?, 40);
+    assert_eq!(read_peak(record)?, 80);
     assert!(matches!(
-        resize(&record, &SPEECH, Resize::Live(u64::MAX), None, &|| Ok(()))
-            .unwrap_err()
-            .downcast_ref(),
+        live(u64::MAX).unwrap_err().downcast_ref(),
         Some(Unavailable::Limit(_))
     ));
-    assert_eq!(
-        resize(&record, &SPEECH, Resize::Live(40), None, &|| Ok(()))?,
-        80
-    );
-    assert_eq!(read_peak(&record)?, 80);
+    assert_eq!(live(40)?, 80);
+    assert_eq!(read_peak(record)?, 80);
     let admission = lock(&folder()?, &|| Ok(()))?;
-    shrink(&record, 40)?;
-    assert_eq!(read_peak(&record)?, 80);
+    shrink(record, 40)?;
+    assert_eq!(read_peak(record)?, 80);
     drop(admission);
-    shrink(&record, 40)?;
-    assert_eq!(read_peak(&record)?, 40);
+    shrink(record, 40)?;
+    assert_eq!(read_peak(record)?, 40);
     Ok(())
 }
 
@@ -365,10 +370,10 @@ fn warm_residency_is_not_counted_twice_and_the_last_exit_frees_the_claim() -> Re
         &budget.0,
         &mut [(&mut command, peak)],
         peak,
-        None,
+        &Target::default(),
         None,
         &|| Ok(()),
-        |_| Some((10, 10)),
+        flat(&|_| Some((10, 10))),
     )?;
     budget.refused(0, 7);
     let mut child = command
@@ -384,6 +389,42 @@ fn warm_residency_is_not_counted_twice_and_the_last_exit_frees_the_claim() -> Re
     drop(budget.hold(&[2], 2)?);
     budget.refused(2, 1);
     budget.refused(3, 10);
+    // Exercise the actual scan and lock proof even on an unlimited host.
+    #[cfg(target_os = "linux")]
+    {
+        let scoped = |group: PathBuf, total| {
+            let readings = Readings {
+                host: &|_| Some((10, 2)),
+                limits: &|| {
+                    Some(vec![platform::Limit {
+                        group: group.clone(),
+                        total,
+                        available: 2,
+                    }])
+                },
+            };
+            claim(
+                &budget.0,
+                &mut [],
+                Peak::new(&SPEECH, 2),
+                &Target::default(),
+                None,
+                &|| Ok(()),
+                readings,
+            )
+        };
+        assert!(matches!(
+            scoped(PathBuf::new(), 2).unwrap_err().downcast_ref(),
+            Some(Unavailable::Capacity)
+        ));
+        // With room for both charges, the shell only needs to prove residency.
+        assert_eq!(
+            scoped(PathBuf::new(), 10).is_ok(),
+            platform::group(child.id()).is_some()
+        );
+        let sibling = PathBuf::from(format!("boubou-sibling-{}", child.id()));
+        assert_eq!(scoped(sibling, 2).is_ok(), platform::complete_view());
+    }
     child.wait()?;
     // The leader's resident credit is gone but its child still holds the claim.
     budget.refused(2, 2);
@@ -415,10 +456,10 @@ fn a_cpu_host_accounts_for_a_gpu_peers_system_memory() -> Result<()> {
             &budget.0,
             &mut [],
             Peak::default(),
-            None,
+            &Target::default(),
             None,
             &|| Ok(()),
-            |_| Some((16 << 30, free)),
+            flat(&|_| Some((16 << 30, free))),
         )
         .map(drop)
     };
@@ -447,10 +488,10 @@ fn a_cold_cuda_claim_pins_the_visible_gpu_before_loading() -> Result<()> {
             &budget.0,
             &mut [(command, peak)],
             peak,
-            None,
+            &Target::default(),
             None,
             &|| Ok(()),
-            |_| Some((u64::MAX, u64::MAX)),
+            flat(&|_| Some((u64::MAX, u64::MAX))),
         )
         .map(|(_, records)| records)
     };
