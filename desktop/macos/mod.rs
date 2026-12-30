@@ -164,11 +164,9 @@ mod menu {
                 std::thread::scope(|scope| {
                     let api = runtime.clone();
                     scope.spawn(move || {
-                        if let Err(error) = boubou_server::local::desktop(
-                            &cache.join("boubou"),
-                            api.clone(),
-                            stopped,
-                        ) {
+                        if let Err(error) =
+                            boubou_server::desktop(&cache.join("boubou"), api.clone(), stopped)
+                        {
                             api.activity.set_listener(Listener::Failed);
                             trace("local_server_failed", format_args!("{error:#}"));
                         }
@@ -274,7 +272,7 @@ mod menu {
         fn shutdown(&mut self) {
             if let Some(background) = self.background.take() {
                 let _ = self.commands.send(Command::Quit);
-                background.stop(boubou_server::http::SHUTDOWN_WAIT);
+                background.stop(boubou_server::SHUTDOWN_WAIT);
             }
         }
     }

@@ -4,7 +4,7 @@ use serde_json::Value;
 
 #[test]
 fn the_gateway_answers_the_shared_requests() {
-    let requests: Vec<Value> = serde_json::from_str(include_str!("../vectors.json")).unwrap();
+    let requests: Vec<Value> = serde_json::from_str(include_str!("vectors.json")).unwrap();
     for apis in ["speech", "transcription", "speech,transcription"] {
         let cache = cache();
         let files = Apis {

@@ -1,8 +1,20 @@
 //! The WebSocket envelope, item lifecycle and base64 encoding stay at the edge.
-use super::*;
-use boubou_runtime::realtime::{
-    Heard, InvalidInput, Item, Output, ReplyInfo, Response, Status, Target, Update,
+use super::MAX_UNSENT;
+use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use boubou_runtime::{
+    parse_json,
+    realtime::{
+        Command, Event, Heard, InvalidInput, Item, Output, ReplyInfo, Response, Status, Target,
+        Update,
+    },
 };
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use tungstenite::Message;
 
 #[derive(Debug)]
 pub(super) struct Input {

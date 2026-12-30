@@ -52,7 +52,7 @@ Select any nonempty combination of `stt`, `llm` and `tts`. Each works alone.
 Optional fields are the matching `*_backend`, `voice`, `language` for
 recognition, `instructions`, `stop_note`, `context_budget`, `max_output_tokens`,
 `temperature`, `top_p`, `truncation`, `reply_language` and
-`output_modalities`, with the same meanings as in [Realtime](../server/README.md#realtime).
+`output_modalities`, with the same meanings as in [Realtime](../server/realtime/README.md).
 Set `interrupt_response` to `false` to queue questions instead of interrupting.
 A hold overlapping playback then returns `busy` on `playback`, even if the
 last sample plays before key verification. Gaps within one item count as
@@ -87,14 +87,14 @@ For example, an app that packages the JSON record as `reader` can use
 
 ## Requests and results
 
-- A `reply` takes the [Realtime response fields](../server/README.md#compose-a-reply).
+- A `reply` takes the [Realtime response fields](../server/realtime/README.md#compose-a-reply).
   Offer `tools` each time. The default is none. A `record` requires an LLM.
 - A `done` reports how a request ended, including refusals and presses without
   words. Check `status`, `code` and `field`. If synthesis fails, it can still
   carry verified calls.
 - Recheck the target, permissions and current state before acting on a call.
   Stop cannot undo an action. No result is owed to BouBou. Include fresh facts or a
-  [complete exchange](../server/README.md#speech-tools-and-history) in the next request if useful.
+  [complete exchange](../server/realtime/README.md#speech-tools-and-history) in the next request if useful.
 - Set `background: true` with `conversation: "none"` for a background text request. It cannot
   consume a press, change dialogue or play audio. Its deadline (30 seconds or
   `timeout_ms`) covers queueing through terminal validation. Foreground work
