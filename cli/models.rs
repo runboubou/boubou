@@ -181,7 +181,7 @@ pub fn pull(selection: Selection, cache: &Path, offline: bool) -> Result<()> {
     let record = pin::local_record(&runtime, cache, &selection.model, &check)?;
     let model = selection.resolve(record.as_ref())?;
     if record.is_some() {
-        model.check_capacity().map_err(anyhow::Error::msg)?;
+        model.check_capacity()?;
     }
     runtime.prepare(&model, &check)?;
     if record.is_some() {
@@ -265,7 +265,7 @@ pub fn doctor(selection: Selection, cache: &Path) -> Result<()> {
         return Err(error);
     }
     if record.is_some() {
-        model.check_capacity().map_err(anyhow::Error::msg)?;
+        model.check_capacity()?;
         write(b"Eligibility: eligible\n".to_vec())?;
     }
     let summary = match model {

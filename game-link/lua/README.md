@@ -185,10 +185,14 @@ end
 | `failed`, `missing_files`, `lost` | Offer Retry. With a `code` on `failed`, check the configuration or update BouBou. |
 
 The client keeps looking until BouBou first answers. After that no link,
-file-only or ordinary, asks again by itself before `ready`. If the connection
-ends first, `failed`, `missing_files` and `files_ready` stay. Any other status
-becomes `lost` with `code` set to `disconnected` or `host_changed`. Retry
-leaves the old link and opens a new one.
+file-only or ordinary, asks again by itself before `ready`. Keep ticking the
+same link through waiting, `missing_files` and plain `failed` (no `code`) so
+BouBou can continue or offer Retry. See
+[Prepare before play](../README.md#prepare-before-play) for BouBou's waiting
+and retry rules. If the connection ends first, `failed`, `missing_files` and
+`files_ready` stay. Any other status becomes `lost` with `code` set to
+`disconnected` or `host_changed`. Retry in the app leaves the old link and
+opens a new one.
 
 ## Handle results
 

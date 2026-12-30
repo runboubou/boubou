@@ -60,6 +60,22 @@ impl<W: Write> Write for Output<'_, W> {
     }
 }
 
+fn unavailable(cause: &Unavailable) -> (&'static str, Value) {
+    let (code, message) = match cause {
+        Unavailable::Busy => return Refusal::Busy.details(),
+        Unavailable::Capacity => (
+            "insufficient_capacity",
+            "The model set exceeds local capacity.",
+        ),
+        Unavailable::Limit(reason) => ("insufficient_capacity", reason.as_str()),
+        Unavailable::Measurement(reason) => ("runner_unavailable", *reason),
+    };
+    (
+        "503 Service Unavailable",
+        json!({"code":code, "type":"server_error", "message":message, "param":null}),
+    )
+}
+
 impl Request<'_, '_> {
     /// Fails once `stop` is set or the client has left.
     pub(super) fn waiting(&self, client: &mut impl Read, stop: &AtomicBool) -> Result<()> {
@@ -301,14 +317,7 @@ impl Request<'_, '_> {
             }
             None => {
                 return match error.downcast_ref::<Unavailable>() {
-                    Some(Unavailable::Busy) => Refusal::Busy.details(),
-                    Some(Unavailable::Capacity) => (
-                        "503 Service Unavailable",
-                        json!({
-                            "code":"insufficient_capacity", "type":"server_error",
-                            "message":"The model set exceeds local capacity.", "param":null
-                        }),
-                    ),
+                    Some(cause) => unavailable(cause),
                     None if error.is::<boubou_runtime::Cancelled>() => {
                         Refusal::ShuttingDown.details()
                     }
@@ -396,4 +405,22 @@ fn shutdown_interrupts_a_blocked_transfer() -> Result<()> {
     drop(door);
     fs::remove_dir_all(cache)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_distinguish_a_limit_from_a_failed_reading() {
+        for (cause, code) in [
+            (Unavailable::Limit("detail".into()), "insufficient_capacity"),
+            (Unavailable::Measurement("detail"), "runner_unavailable"),
+        ] {
+            let (status, error) = unavailable(&cause);
+            assert_eq!(status, "503 Service Unavailable");
+            assert_eq!(error["code"], code);
+            assert_eq!(error["message"], "detail");
+        }
+    }
 }

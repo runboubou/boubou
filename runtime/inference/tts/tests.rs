@@ -172,7 +172,7 @@ fn reference_workers_retire_on_partial_dispatch_cancellation_and_clean_reset() -
     let calls = std::cell::Cell::new(0);
     let partial = Reading::begin(lease()?, b"clean", &|| {
         calls.set(calls.get() + 1);
-        ensure!(calls.get() < 3, crate::Cancelled);
+        ensure!(calls.get() < 2, crate::Cancelled);
         Ok(())
     });
     assert!(partial.err().unwrap().is::<crate::Cancelled>());

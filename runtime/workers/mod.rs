@@ -11,17 +11,15 @@ mod unix;
 mod windows;
 
 use crate::{
-    Unavailable,
+    AfterVerification,
     activity::Preparing,
     models::{
         cache::Inventory,
         catalog::{Model, Selection},
     },
 };
-use anyhow::{Context, Result, ensure};
-#[cfg(all(test, unix))]
-pub(crate) use budget::DeviceMemory;
-use budget::{Peak, Resize};
+use anyhow::{Context, Result};
+use budget::{Peak, Recovery, Resize};
 pub(crate) use job::Job;
 use launch::{Launch, ready};
 pub(crate) use pool::{Lease, Pool};
@@ -51,38 +49,19 @@ pub(crate) struct Executor {
 impl Executor {
     pub(crate) fn new(cache: &Path, mode: Mode) -> Self {
         Self {
-            pool: Arc::new(Pool::new(crate::platform::memory().unwrap_or(0))),
+            pool: Arc::default(),
             files: Arc::new(Inventory::new(cache)),
             mode,
             standalone: None,
         }
     }
 
-    /// A recovering session can reclaim idle file workers without keeping
-    /// the standalone pool alive or evicting any member of a live session.
-    fn evict_idle_files(&self, device_only: bool) -> bool {
-        if let Some(pool) = &self.standalone {
-            return pool
-                .upgrade()
-                .is_some_and(|pool| pool.evict_idle(device_only));
+    // A session may reclaim idle file workers, never its own stages.
+    fn idle_pool(&self) -> Option<Arc<Pool>> {
+        match &self.standalone {
+            Some(pool) => pool.upgrade(),
+            None => Some(self.pool.clone()),
         }
-        self.pool.evict_idle(device_only)
-    }
-
-    pub(crate) fn with_capacity<T>(&self, mut start: impl FnMut() -> Result<T>) -> Result<T> {
-        // A device refusal can mask a second, independent host limit.
-        // Reclaim at most once per budget, in admission order.
-        let mut result = start();
-        for device in [true, false] {
-            if let Err(error) = &result
-                && matches!(error.downcast_ref(), Some(Unavailable::Capacity))
-                && error.is::<budget::DeviceMemory>() == device
-                && self.evict_idle_files(device)
-            {
-                result = start();
-            }
-        }
-        result
     }
 
     pub(crate) fn check_session_capacity(
@@ -91,8 +70,13 @@ impl Executor {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         check()?;
-        ensure!(choices.check_capacity().is_ok(), Unavailable::Capacity);
-        budget::check(choices.peak(), self.pool.reclaimable()?, check)
+        choices.check_capacity()?;
+        budget::check(
+            choices.peak(),
+            None,
+            Some(Recovery::Preview(&self.pool)),
+            check,
+        )
     }
 
     /// A live caller has to remain interruptible even when a file request
@@ -124,13 +108,13 @@ impl Executor {
                 .with_context(|| model.clone())?;
         }
         check()?;
-        let records = self.with_capacity(|| {
+        let records = {
             let mut claims: Vec<_> = commands
                 .iter_mut()
                 .map(|(m, c)| (&mut c.command, cost(m)))
                 .collect();
-            budget::reserve_all(&mut claims, check)
-        })?;
+            budget::reserve_all(&mut claims, Some(&self.pool), check).context(AfterVerification)?
+        };
         let mut pool = Pool::new(peak);
         // Start the independent model loads together. Failure drops the
         // entire private pool and every unconsumed reservation.
@@ -154,13 +138,13 @@ impl Executor {
             .context(model)?
             .release();
         }
-        self.with_capacity(|| {
-            budget::check(
-                choices.models().map(|m| Peak::new(&m, 0)).sum(),
-                Peak::default(),
-                check,
-            )
-        })?;
+        budget::check(
+            choices.models().map(|m| Peak::new(&m, 0)).sum(),
+            None,
+            Some(Recovery::Reclaim(&self.pool)),
+            check,
+        )
+        .context(AfterVerification)?;
         check()?;
         // An earlier worker can exit while a later stage is still loading.
         for model in choices.models() {
@@ -182,37 +166,53 @@ impl Executor {
     ) -> Result<Lease<'_>> {
         check()?;
         let slot = self.pool.speech_slot(model);
-        let needed = Peak::new(model, if slot.is_some() { 0 } else { peak });
+        let needed = Peak::new(
+            model,
+            slot.map_or(peak, |(initial, _)| initial.peak().max(peak)),
+        );
         self.pool.acquire_ready(
             model,
             // The pool owns one slot per binding. Dynamic context growth
             // is charged to the worker across all sessions and processes.
             self.pool.slot_bytes(model),
             || {
-                let mut launch = Launch::verify(model, check)?;
-                if self.mode == Mode::Online && self.standalone.is_none() {
-                    budget::check(needed, self.pool.reclaimable()?, check)?;
+                if self.standalone.is_none() {
+                    if self.mode == Mode::Online {
+                        budget::check(needed, None, Some(Recovery::Preview(&self.pool)), check)?;
+                    } else {
+                        needed.check_capacity()?;
+                    }
                 }
+                let mut launch = Launch::verify(model, check)?;
                 self.attach_files(model, &mut launch, check)?;
+                if matches!(model, Model::Speech(_)) {
+                    budget::check(
+                        needed,
+                        slot.map(|(_, file)| file),
+                        self.idle_pool().as_deref().map(Recovery::Preview),
+                        check,
+                    )?;
+                }
                 check()?;
                 Ok(launch)
             },
             |mut launch| {
+                let idle = self.idle_pool();
                 let record = if let Some((initial, record)) = slot {
-                    self.with_capacity(|| {
-                        let change = Resize::AfterVoiceExit {
-                            slot: initial.peak(),
-                            next: peak,
-                        };
-                        budget::resize(record, model, change, check)
-                    })?;
+                    let change = Resize::AfterVoiceExit {
+                        slot: initial.peak(),
+                        next: peak,
+                    };
+                    budget::resize(record, model, change, idle.as_deref(), check)?;
                     #[cfg(unix)]
                     budget::attach(&mut launch.command, record)?;
                     record.try_clone()?
                 } else {
-                    self.with_capacity(|| {
-                        budget::reserve_all(&mut [(&mut launch.command, needed)], check)
-                    })?
+                    budget::reserve_all(
+                        &mut [(&mut launch.command, needed)],
+                        idle.as_deref(),
+                        check,
+                    )?
                     .pop()
                     .unwrap()
                 };
@@ -225,9 +225,13 @@ impl Executor {
 
     pub(crate) fn lease(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<Lease<'_>> {
         let lease = self.acquire(model, model.peak(), check)?;
-        if let Err(error) = self
-            .with_capacity(|| budget::check(Peak::new(model, 0), Peak::default(), check))
-            .and_then(|_| check())
+        if let Err(error) = budget::check(
+            Peak::new(model, 0),
+            None,
+            self.idle_pool().as_deref().map(Recovery::Reclaim),
+            check,
+        )
+        .and_then(|_| check())
         {
             lease.release_unused();
             return Err(error);
@@ -245,11 +249,16 @@ impl Executor {
         let peak = model.peak_for(context);
         let lease = self.acquire(model, peak, check)?;
         let record = lease.worker().reservation();
-        let resize = || budget::resize(record, model, Resize::Live(peak), check);
-        let previous = match self.with_capacity(resize) {
+        let previous = match budget::resize(
+            record,
+            model,
+            Resize::Live(peak),
+            self.idle_pool().as_deref(),
+            check,
+        ) {
             // A cold direct request reserved the full proposed size before
             // launch. Its decoder still has only the default if counting fails.
-            Ok(_) if lease.fresh => model.peak(),
+            Ok(_) if lease.idle_since.is_none() => model.peak(),
             Ok(bytes) => bytes,
             Err(error) => {
                 lease.release_unused();

@@ -157,8 +157,9 @@ fn a_commit_queued_behind_an_update_precedes_create_and_recovers_after_failure()
     d.send(reply(json!({})));
     committed(&d.count(30));
     let id = recognition(&d, 512);
-    let failed = d.finish(&id, ResultPart::Failed);
-    transcription_failed(&failed);
+    let unread = anyhow::Error::new(crate::Unavailable::Measurement("reading"));
+    let failed = d.finish(&id, unread.into());
+    assert_eq!(transcription_failed(&failed), "transcription_failed");
     error(&failed);
     d.idle();
     commit(&d, 768);

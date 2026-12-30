@@ -24,19 +24,27 @@ keys or records. See the [Lua example](lua/README.md#prepare-files-before-play).
 | --- | --- |
 | `setup` | Complete the handshake. |
 | `awaiting_approval` | Keep the instruction to open BouBou and choose Download visible. |
-| `waiting`, `busy`, `waiting_for_memory` | Wait for files, another caller or memory. |
+| `waiting`, `busy`, `waiting_for_memory` | Wait on the same load for files, another caller or memory. |
 | `downloading`, `verifying`, `paused` | Show byte progress from `downloaded` and `total`, verification or a pause in BouBou. |
 | `files_ready` | The files are verified. No session has started. |
 | `loading`, `ready` | Wait for `state.ready` before submitting work. |
 | `missing_files`, `failed` | Offer a deliberate retry. Check any `code` and `field` first. |
 
-Keep the same load through approval and transfer. Back leaves the request
-pending. More can cancel it. File preparation can finish while paused.
+Keep the same load through approval, waiting and transfer. Back leaves the
+request pending. More can cancel it. File preparation can finish while paused.
 Only after `files_ready`, when play is running and interaction is possible,
 open a fresh normal session with current settings. It can start before
 the first key press. A game that can already play can skip file-only setup.
-An older v3 host may reject the new configuration. Explain how to check
-the settings or update BouBou and stop.
+
+Before starting models, BouBou keeps waiting on `busy` or `waiting_for_memory`.
+If contention or memory pressure interrupts startup after verification, it
+waits and retries once automatically on that load, then stops with plain
+`failed` (no `code`). A failed memory check also stops with plain `failed`,
+including during `prepare_only`. When `failed` includes `code` and `field`
+(such as an over-budget selection or an older v3 host rejecting the
+configuration), explain how to check the settings or update BouBou and stop.
+On `missing_files` or plain `failed`, use Retry in BouBou or open a fresh load
+to recheck.
 
 ## Configure a session
 

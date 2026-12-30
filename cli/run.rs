@@ -182,7 +182,7 @@ impl Run {
             if let Some(manifest) = &trial {
                 stderr(pin::summary(manifest))?;
             }
-            model.check_capacity().map_err(anyhow::Error::msg)?;
+            model.check_capacity()?;
             if record.is_some() && !self.offline {
                 runtime.prepare(&model, check)?;
             }

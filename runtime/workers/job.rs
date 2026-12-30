@@ -79,28 +79,32 @@ impl<'a> Job<'a> {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let _processing = processing();
         let mut socket = lease.worker().stream();
-        if let Err(error) = check() {
-            if let Some((old, new)) = resize
-                && old < new
-            {
-                // No bytes have reached the worker. Use the admission lock's
-                // own timeout so this cancellation cannot abort its rollback.
-                budget::shrink(lease.worker().reservation(), old)?;
-            }
-            lease.release_unused();
-            return Err(error);
-        }
+        let mut sent = false;
         let message = header(id, input.len().try_into()?);
         // A stalled decoder may not have read a long recording. Retire
         // the lease on a partial write, before the stream can be reused.
         let until = Instant::now() + Duration::from_secs(30);
         for mut input in [message.as_slice(), input] {
             while !input.is_empty() {
-                check()?;
+                if let Err(error) = check() {
+                    if !sent {
+                        if let Some((old, new)) = resize
+                            && old < new
+                        {
+                            // No bytes reached the worker. Cancellation must not abort rollback.
+                            budget::shrink(lease.worker().reservation(), old)?;
+                        }
+                        lease.release_unused();
+                    }
+                    return Err(error);
+                }
                 ensure!(Instant::now() < until, InferenceError::Timeout);
                 match socket.write(input) {
                     Ok(0) => bail!(InferenceError::Failed),
-                    Ok(n) => input = &input[n..],
+                    Ok(n) => {
+                        sent = true;
+                        input = &input[n..];
+                    }
                     Err(error)
                         if matches!(
                             error.kind(),
@@ -197,7 +201,9 @@ impl<'a> Job<'a> {
                             !self.produced && self.resize.is_none(),
                             InferenceError::Failed
                         );
-                        lease.release_unused();
+                        if lease.idle_since.is_some() {
+                            lease.release();
+                        }
                         return Err(InferenceError::InvalidInput.into());
                     }
                     ensure!(can_end || cancelled.is_some(), InferenceError::Failed);
@@ -269,7 +275,10 @@ mod tests {
         command
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("BOUBOU_TEST_READER", "1");
-        let record = budget::reserve_all(&mut [(&mut command, Peak::new(&model, 40))], &|| Ok(()))?
+        let record =
+            budget::reserve_all(&mut [(&mut command, Peak::new(&model, 40))], None, &|| {
+                Ok(())
+            })?
             .pop()
             .unwrap();
         let reader = record.try_clone()?;
@@ -283,7 +292,9 @@ mod tests {
         let lease = pool.acquire(&model, 1, || panic!("lost the warm worker"))?;
         let grow = |lease: &Lease<'_>, size| {
             let change = budget::Resize::Live(size);
-            budget::resize(lease.worker().reservation(), &model, change, &|| Ok(()))
+            budget::resize(lease.worker().reservation(), &model, change, None, &|| {
+                Ok(())
+            })
         };
         let old = grow(&lease, 80)?;
         let start = Job::start(
