@@ -201,14 +201,10 @@ impl State {
                     return;
                 }
                 Heard::Samples(_) | Heard::Millis(_) => {
-                    if r.synthesis.is_some() {
-                        r.playback.unfinished();
-                    }
-                    let (frames, ms) = r.playback.offset(heard).unwrap();
-                    r.heard = Some((heard, frames));
+                    let (text, ms) = r.report(heard);
                     r.playback.explicit_stop |= stopped;
                     r.playback.queued = false;
-                    (r.playback.heard(frames), ms, r.turn.is_none())
+                    (text, ms, r.turn.is_none())
                 }
             }
         } else if matches!(heard, Heard::Queued)

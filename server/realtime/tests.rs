@@ -182,6 +182,32 @@ fn malformed_audio_is_an_ordered_refusal_without_samples() {
     }
 }
 
+#[test]
+fn malformed_fragments_keep_the_first_target() {
+    for (fields, line) in [
+        (r#"append","response_id":"r1""#, Some("r1")),
+        (r#"append","response_id":"r1","text":1"#, Some("r1")),
+        (r#"end","response_id":"r1","text":"lost""#, Some("r1")),
+        (r#"append","text":"lost""#, None),
+        (r#"end""#, None),
+        (r#"end","response_id":"r1","response_id":"r2""#, Some("r1")),
+        (
+            r#"append","text":"a","text":"b","response_id":"r1","response_id":"r2""#,
+            Some("r1"),
+        ),
+    ] {
+        let sent = format!(r#"{{"type":"response.say.{fields}}}"#);
+        let Command::Invalid {
+            input: InvalidInput::Say(target),
+            ..
+        } = parse(&sent, false).unwrap().command
+        else {
+            panic!("{sent}")
+        };
+        assert_eq!(target.as_deref(), line, "{sent}");
+    }
+}
+
 fn audio(pcm: Vec<i16>) -> Event {
     Event {
         request: None,
@@ -983,6 +1009,60 @@ fn compact_failure(text: String, calls: Vec<boubou_runtime::realtime::Call>) {
     );
     assert_eq!(result["response"]["position"], "p");
     assert_eq!(result["response"]["output"], json!([]));
+}
+
+#[test]
+fn streamed_speech_uses_one_response_until_end_or_a_bad_fragment() {
+    session([("tts", "kokoro:82m")], |client, jobs, opened| {
+        assert_eq!(opened["streaming"], json!({"say":true, "tts":false}));
+        for malformed in [false, true] {
+            say(
+                client,
+                r#"{"type":"response.create","event_id":"line","response":{"conversation":"none","say":{"stream":true}}}"#,
+            );
+            let created = hear(client);
+            assert_eq!(created["type"], "response.created");
+            let id = &created["response"]["id"];
+            say(
+                client,
+                &format!(r#"{{"type":"response.say.append","response_id":{id},"text":"Look. "}}"#),
+            );
+            let (job, Work::Speak(_, _, text)) = job(jobs) else {
+                panic!()
+            };
+            assert_eq!(text, "Look.");
+            job.send(ResultPart::Pcm(vec![1; 2400]));
+            job.send(ResultPart::Spoken);
+            loop {
+                let part = hear(client);
+                assert_eq!(part["response_id"], *id);
+                if part["type"] == "response.output_audio.delta" {
+                    break;
+                }
+            }
+            let extra = if malformed { r#","text":"lost""# } else { "" };
+            say(
+                client,
+                &format!(r#"{{"type":"response.say.end","response_id":{id}{extra}}}"#),
+            );
+            loop {
+                let event = hear(client);
+                assert_ne!(event["type"], "error");
+                if event["type"] == "response.done" {
+                    let reply = &event["response"];
+                    assert_eq!(reply["id"], *id);
+                    assert_eq!(event["request_id"], "line");
+                    if malformed {
+                        assert_eq!(reply["status"], "failed");
+                        assert_eq!(reply["status_details"]["error"]["code"], "invalid_request");
+                    } else {
+                        assert_eq!(reply["status"], "completed");
+                    }
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[test]

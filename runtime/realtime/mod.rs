@@ -26,6 +26,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use audio::{Boundary, Buffer};
 use history::History;
+use items::Say;
 use jobs::{Jobs, ResultPart, Ticket, Work};
 use prepare::{Change, Preparation};
 use reply::Reply;
@@ -444,6 +445,11 @@ impl State {
                 }
             }
             Command::Reply(response) => self.begin_reply(id, response, None, bytes, prior),
+            Command::Say { response_id, text } => self.say(id, Some(response_id), Ok(text)),
+            Command::Invalid {
+                input: InvalidInput::Say(target),
+                ..
+            } => self.say(id, target, Err(())),
             Command::Playback {
                 item_id,
                 heard,
