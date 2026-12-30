@@ -247,12 +247,21 @@ fn a_stale_commit_cannot_redirect_a_reply_behind_queued_audio() {
 
 #[test]
 fn repeated_refusals_during_detection_share_one_failure() {
-    let d = stream();
+    let d = voice_chat(false);
     d.submit("clip", Command::Transcribe(vec![1; WINDOW]));
     let (clip, _) = d.job();
-    for _ in 0..100 {
+    let stale_record = || Command::Record {
+        item: Item::try_from(user("new")).unwrap(),
+        after: Some("stale".into()),
+    };
+    for attempt in 0..100 {
+        d.send(stale_record());
         d.append(vec![2; WINDOW]);
         let (vad, _) = check(&d, VAD.1);
+        if attempt == 0 {
+            d.submit("waiting", reply(json!({})));
+        }
+        d.send(stale_record());
         d.send(Command::Commit {
             after: Some("stale".into()),
         });
@@ -260,7 +269,12 @@ fn repeated_refusals_during_detection_share_one_failure() {
     }
     assert!(d.session.can_queue(1));
     assert!(!clip.cancelled());
-    transcript(&d.finish(&clip, ResultPart::Transcript("kept".into(), None)));
+    let events = d.finish(&clip, ResultPart::Transcript("kept".into(), None));
+    transcript(&events);
+    assert_eq!(
+        refusal_for(&events, "waiting"),
+        "input_audio_transcription_failed"
+    );
     d.append(vec![3; WINDOW]);
     check(&d, VAD.1);
 }

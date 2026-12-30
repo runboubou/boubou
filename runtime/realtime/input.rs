@@ -332,21 +332,22 @@ impl State {
         if !allow_endpoint || !self.audio.may_end(&self.models) {
             self.checking = None;
         }
-        let mut previous_failure = false;
-        self.waiting.retain_mut(|pending| {
+        // Only the last of adjacent failures can reach the next reply.
+        for at in (0..self.waiting.len()).rev() {
+            let pending = &mut self.waiting[at];
             if self.checking.is_some()
                 && let Input::Listening { damaged } = pending
             {
                 *damaged = true;
             } else if pending.pending_audio() {
-                if previous_failure {
-                    return false;
-                }
                 *pending = Input::Failed(TRANSCRIPTION_FAILED);
             }
-            previous_failure = matches!(pending, Input::Failed(TRANSCRIPTION_FAILED));
-            true
-        });
+            if matches!(pending, Input::Failed(_))
+                && matches!(self.waiting.get(at + 1), Some(Input::Failed(_)))
+            {
+                self.waiting.remove(at);
+            }
+        }
     }
 
     // Keep a failed clip behind any earlier boundary. Consecutive refusals
