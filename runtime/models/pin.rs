@@ -498,16 +498,14 @@ impl crate::Runtime {
         let (model, verified) = self.executor.files.author(
             asset.borrowed(),
             |file| {
-                let layout = inspect::gguf::layout(file).context(Incompatible)?;
+                let (layout, qualified) =
+                    inspect::gguf::identify(file, quant(&part.path).ok()).context(Incompatible)?;
                 ensure!(
                     hub::gguf_quant(&part.path).is_none_or(|kind| kind == layout.quant),
                     "The GGUF quantization does not match the selected file"
                 );
                 // Keep old IDs and typed calls only for qualified Qwen exports.
-                if let Some(size) = layout.qwen()
-                    && quant(&part.path).ok() == Some(layout.quant)
-                    && inspect::gguf::inspect(file, size).is_ok()
-                {
+                if let Some(size) = qualified {
                     manifest.reader = "qwen35".into();
                     manifest.variant = size.into();
                 } else {

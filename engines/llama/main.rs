@@ -91,3 +91,20 @@ fn main() -> std::process::ExitCode {
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::gguf;
+    use llama_cpp_sys_2 as sys;
+
+    #[test]
+    fn host_tensor_sizes_match_the_linked_reader() {
+        for kind in 0..sys::GGML_TYPE_COUNT {
+            // SAFETY: in-range IDs index the library's static type table.
+            let ty = unsafe { &*sys::ggml_get_type_traits(kind) };
+            let weight = kind == sys::GGML_TYPE_F32 || ty.to_float.is_some();
+            let expected = weight.then_some((ty.blck_size as u64, ty.type_size as u64));
+            assert_eq!(gguf::tensor_block(kind as _), expected, "GGML type {kind}");
+        }
+    }
+}

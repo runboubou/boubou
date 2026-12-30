@@ -864,12 +864,16 @@ fn background_timeout_races_cancellation_in_both_queues_and_during_count() {
 }
 
 #[test]
-fn a_text_only_model_refuses_functions_without_yielding_other_work() {
+fn invalid_records_and_unsupported_tools_leave_background_generation_running() {
     let llm = boubou_runtime::test_support::gguf().record().unwrap().pin;
     let mut c = Client::open(json!({"llm":llm}));
+    let previous = json!({"type":"message","role":"user","id":"saved",
+        "content":[{"type":"input_text","text":"Earlier."}]});
+    c.send(json!({"seq":1,"type":"record","item":previous}));
+    c.count();
     let private = json!({"conversation":"none","input":[
         {"type":"message","role":"user","content":[{"type":"input_text","text":"Private."}]}]});
-    c.send(json!({"seq":1,"type":"reply","background":true,"response":private}));
+    c.send(json!({"seq":2,"type":"reply","background":true,"response":private}));
     c.count();
     let (job, Work::Generate(_)) = c.player.job() else {
         panic!()
@@ -879,25 +883,39 @@ fn a_text_only_model_refuses_functions_without_yielding_other_work() {
         {"type":"function_call_output","call_id":"c1","output":"on"}]});
     let offer = json!([{"type":"function","name":"light"}]);
     for (seq, mut request, field) in [
-        (2, json!({"type":"record","item":exchange}), "item"),
+        (3, json!({"type":"record","item":exchange}), "item"),
+        (4, json!({"type":"record","item":previous}), "item"),
         (
-            3,
+            5,
+            json!({"type":"record","item":{"type":"message","role":"system",
+            "content":[{"type":"input_text","text":"Rule."}]}}),
+            "item",
+        ),
+        (
+            6,
             json!({"type":"reply","response":{"user_text":"Which?","context":[exchange]}}),
             "context",
         ),
         (
-            4,
+            7,
             json!({"type":"reply","response":{"user_text":"Which?","tools":offer}}),
             "tools",
         ),
     ] {
         request["seq"] = seq.into();
-        let refused = record(&c.send(request), seq, "done");
+        let mail = c.send(request);
+        assert!(
+            !job.cancelled(),
+            "request {seq} interrupted background work"
+        );
+        let refused = record(&mail, seq, "done");
         assert_eq!(refused["admitted"], false);
         assert_eq!(refused["field"], field);
-        assert!(!job.cancelled());
+        if field == "item" {
+            assert_eq!(refused["code"], "invalid_conversation_item");
+        }
     }
     job.send(ResultPart::Text("Done.".into()));
     job.send(ResultPart::Finished(Decoded::Stop));
-    assert_eq!(record(&c.step(), 1, "done")["text"], "Done.");
+    assert_eq!(record(&c.step(), 2, "done")["text"], "Done.");
 }

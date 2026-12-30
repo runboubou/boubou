@@ -410,9 +410,13 @@ impl Inventory {
         Ok(missing)
     }
 
-    pub(crate) fn needs_probe(&self, model: &Model) -> bool {
-        matches!(model, Model::Generation(b) if b.text_only())
-            && records::load(&self.root, model.id()).is_err()
+    // A cached file may have failed its native check. Only publication
+    // establishes that this host has accepted a new text binding.
+    pub(crate) fn check_probe(&self, model: &Model) -> Result<()> {
+        if matches!(model, Model::Generation(b) if b.text_only()) {
+            records::load(&self.root, model.id())?;
+        }
+        Ok(())
     }
 
     // A stored record already passed its versioned reader's check. A new
@@ -424,7 +428,7 @@ impl Inventory {
         files: &[(Asset<&str>, fs::File)],
         probe: Probe<'_>,
     ) -> Result<()> {
-        if self.needs_probe(model) {
+        if self.check_probe(model).is_err() {
             let (_, file) = files.first().context("Missing GGUF weights")?;
             probe(model, file).with_context(|| model.clone())?;
         }

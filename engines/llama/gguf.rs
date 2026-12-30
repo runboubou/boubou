@@ -10,7 +10,18 @@ use std::{
 
 #[path = "gguf/decoder.rs"]
 mod decoder;
-pub use decoder::{Layout, layout};
+pub use decoder::Layout;
+
+// llama_ftype (general.file_type) names, indexed by file ID. Empty slots
+// are retired. This describes a recipe, not the type of every tensor.
+#[rustfmt::skip]
+pub const FILE_TYPES: &[&str] = &[
+    "F32", "F16", "Q4_0", "Q4_1", "", "", "", "Q8_0", "Q5_0", "Q5_1",
+    "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_S", "Q4_K_M", "Q5_K_S", "Q5_K_M", "Q6_K",
+    "IQ2_XXS", "IQ2_XS", "Q2_K_S", "IQ3_XS", "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S",
+    "IQ3_M", "IQ2_S", "IQ2_M", "IQ4_XS", "IQ1_M", "BF16", "", "", "",
+    "TQ1_0", "TQ2_0", "MXFP4_MOE", "NVFP4", "Q1_0", "Q2_0",
+];
 
 // The Qwen3.5 tokenizer alone takes 11 MB.
 const MAX_HEADER: u64 = 16 << 20;
@@ -97,9 +108,36 @@ struct Tensor {
 pub fn inspect(file: &mut File, variant: &str) -> Result<u32> {
     let sizes = sizes(variant)?;
     let (values, weights) = read(file)?;
+    qwen(values, weights, sizes)
+}
+
+fn qwen(values: Metadata, weights: Tensors, sizes: Sizes) -> Result<u32> {
     let file_type = metadata(values, sizes)?;
     tensors(weights, sizes, file_type)?;
     Ok(file_type)
+}
+
+pub fn layout(file: &mut File) -> Result<Layout> {
+    identify(file, None).map(|(layout, _)| layout)
+}
+
+/// A Hub candidate can qualify for Qwen tools using the same header as text.
+pub fn identify(
+    file: &mut File,
+    qwen_quant: Option<u32>,
+) -> Result<(Layout, Option<&'static str>)> {
+    let (values, weights) = read(file)?;
+    let layout = decoder::layout(&values, &weights)?;
+    if layout.architecture == "qwen35" && qwen_quant == Some(layout.quant) {
+        for variant in ["0.8b", "2b", "4b", "9b"] {
+            let size = sizes(variant)?;
+            if size.width == layout.width && size.layers == layout.layers {
+                let qualified = qwen(values, weights, size).is_ok();
+                return Ok((layout, qualified.then_some(variant)));
+            }
+        }
+    }
+    Ok((layout, None))
 }
 
 fn read(file: &mut File) -> Result<(Metadata, Tensors)> {
@@ -144,8 +182,8 @@ fn header(reader: impl Read, size: u64) -> Result<(Metadata, Tensors)> {
     Ok((values, weights))
 }
 
-// (elements, bytes) per block from ggml-common.h in llama-cpp-sys-2 0.1.161.
-// File types are different identifiers. One export may mix tensor types.
+// (elements, bytes) per GGML block. The worker test checks these against
+// its linked GGML so the host can size the file without loading native code.
 fn block(kind: u32) -> Result<(u64, u64)> {
     Ok(match kind {
         F32 => (1, 4),
@@ -235,22 +273,6 @@ struct Sizes {
     heads: u32,
     /// Stores an output matrix instead of reusing the embedding.
     output: bool,
-}
-
-impl Layout {
-    /// A candidate for the existing strict inspector, never a capability grant.
-    #[allow(
-        dead_code,
-        reason = "Only Runtime chooses whether to try the specialized reader"
-    )]
-    pub fn qwen(&self) -> Option<&'static str> {
-        if self.architecture != "qwen35" {
-            return None;
-        }
-        ["0.8b", "2b", "4b", "9b"].into_iter().find(|variant| {
-            sizes(variant).is_ok_and(|s| s.width == self.width && s.layers == self.layers)
-        })
-    }
 }
 
 fn sizes(variant: &str) -> Result<Sizes> {
@@ -518,6 +540,11 @@ fn string(value: &[u8]) -> Option<&str> {
 }
 
 #[cfg(test)]
+pub(super) fn tensor_block(kind: u32) -> Option<(u64, u64)> {
+    block(kind).ok()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -559,7 +586,7 @@ mod tests {
                 .into_iter()
                 .map(|(name, (shape, types))| {
                     let kind = types[0];
-                    let (elements, bytes) = block(kind).unwrap();
+                    let (elements, bytes) = tensor_block(kind).unwrap();
                     let offset = end;
                     let size = shape.iter().product::<u64>() / elements * bytes;
                     end += size.next_multiple_of(ALIGNMENT);
@@ -646,8 +673,9 @@ mod tests {
                 .find(|(quantization, _)| name.contains(quantization))
                 .unwrap();
             let mut file = File::open(&path)?;
-            let profile = layout(&mut file)?;
-            assert_eq!(profile.qwen(), Some(variant));
+            let (profile, qualified) = identify(&mut file, Some(file_type))?;
+            assert_eq!(qualified, Some(variant));
+            assert_eq!(layout(&mut file)?, profile);
             assert_eq!(Layout::parse(&profile.variant())?, profile);
             assert_eq!(file.stream_position()?, 0);
             for other in variants.into_iter().chain(["27b", "2B", ""]) {
@@ -682,6 +710,9 @@ mod tests {
                 + 24;
             renamed[name..name + 4].copy_from_slice(b"Phi3");
             assert!(inspect_altered(&renamed, size).is_err());
+            let (fallback, qualified) = identify(&mut File::open(&altered)?, Some(file_type))?;
+            assert_eq!(fallback, profile);
+            assert_eq!(qualified, None);
             let key = b"general.file_type\x04\0\0\0";
             let at = header.windows(key.len()).position(|w| w == key).unwrap() + key.len();
             for label in [7, 14, 15, 17] {

@@ -5,7 +5,7 @@ use crate::{
     activity::{Operation, Preparing, Transition},
     models::{
         cache::{Access, Missing, Recheck},
-        catalog::Model,
+        catalog::{Model, Selection},
         pin::Record,
     },
     workers::{Executor, Mode},
@@ -21,6 +21,14 @@ impl Runtime {
     /// No files are fetched or copied. Opening still checks the worker and every digest.
     pub fn can_reuse(&self, model: &Model) -> bool {
         self.executor.files.can_reuse(model, true)
+    }
+
+    /// A local session can skip file preparation only after any required
+    /// native check has succeeded. Opening still verifies the files.
+    pub fn can_open_locally(&self, models: &Selection) -> bool {
+        models
+            .models()
+            .all(|m| self.can_reuse(&m) && self.executor.files.check_probe(&m).is_ok())
     }
 
     /// Verify a binding. Online may download, offline only inspects this cache.
@@ -75,11 +83,7 @@ impl Runtime {
     /// or launching a worker.
     pub fn verify(&self, model: &Model, check: &dyn Fn() -> Result<()>) -> Result<()> {
         Executor::check_runner(model, check)?;
-        // A digest can be cached even when the native probe refused the file.
-        // Only a published binding has passed that check on this host.
-        if matches!(model, Model::Generation(b) if b.text_only()) {
-            self.record(model.id())?;
-        }
+        self.executor.files.check_probe(model)?;
         self.executor
             .files
             .open(model, Access::Inspect, Duration::ZERO, check)?;

@@ -535,17 +535,8 @@ impl Binding {
                         return reject(self, refusal("invalid_request", field));
                     }
                 };
-                let Some(model) = &self.setup.as_ref().unwrap().models.llm else {
-                    return reject(self, refusal("invalid_request", "llm"));
-                };
-                if !item.supported_by(model) {
-                    return reject(self, refusal("invalid_request", "item"));
-                }
-                if after
-                    .as_deref()
-                    .is_some_and(|p| p != host.session().position())
-                {
-                    return reject(self, refusal("stale_position", "after"));
+                if let Err(error) = host.session().validate_record(&item, after.as_deref()) {
+                    return reject(self, refusal(error.code, error.field));
                 }
                 self.submitted(seq, item.is_user(), source);
                 self.requests.yield_background(host.session())?;

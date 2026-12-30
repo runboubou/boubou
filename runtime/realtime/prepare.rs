@@ -102,19 +102,31 @@ impl Plan {
     }
 }
 
+impl InvalidSetting {
+    fn new(code: &'static str, field: &'static str) -> Self {
+        Self {
+            code,
+            field,
+            range: None,
+        }
+    }
+}
+
 impl Session {
+    /// Check a record before consuming input or displacing background work.
+    /// The queue can change before submission, so check again when applying it.
+    pub fn validate_record(&self, item: &Item, after: Option<&str>) -> Result<(), InvalidSetting> {
+        let state = self.0.borrow();
+        state.validate_item(item)?;
+        state.check_position(after)
+    }
+
     /// Validate settings and capabilities before interrupting a prior reply.
     /// The eventual submission still owns its position and capacity checks.
     /// Return the requested speaker rate, or None for text.
     pub fn validate_response(&self, response: &Response) -> Result<Option<u32>, InvalidSetting> {
         let state = self.0.borrow();
-        if state.stale(response.after.as_deref()) {
-            return Err(InvalidSetting {
-                code: "stale_position",
-                field: "after",
-                range: None,
-            });
-        }
+        state.check_position(response.after.as_deref())?;
         state
             .reply_settings(response, &state.settings)
             .map(|s| s.audio.then_some(s.output_rate))
@@ -122,6 +134,13 @@ impl Session {
 }
 
 impl State {
+    fn check_position(&self, after: Option<&str>) -> Result<(), InvalidSetting> {
+        if self.stale(after) {
+            return Err(InvalidSetting::new("stale_position", "after"));
+        }
+        Ok(())
+    }
+
     fn candidate(
         &self,
         base: &Settings,
@@ -135,11 +154,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|voice| self.jobs.missing_voice(voice))
         {
-            return Err(InvalidSetting {
-                code: "missing_files",
-                field: "audio.output.voice",
-                range: None,
-            });
+            return Err(InvalidSetting::new("missing_files", "audio.output.voice"));
         }
         Ok(settings)
     }
@@ -150,11 +165,7 @@ impl State {
         base: &Settings,
     ) -> Result<Settings, InvalidSetting> {
         if response.say.is_none() && self.models.llm.is_none() {
-            return Err(InvalidSetting {
-                code: "invalid_request",
-                field: "llm",
-                range: None,
-            });
+            return Err(InvalidSetting::new("invalid_request", "llm"));
         }
         if let Some(model) = &self.models.llm {
             for (field, items) in [
@@ -162,11 +173,7 @@ impl State {
                 ("input", response.input.as_deref().unwrap_or_default()),
             ] {
                 if !items.iter().all(|item| item.supported_by(model)) {
-                    return Err(InvalidSetting {
-                        code: "invalid_value",
-                        field,
-                        range: None,
-                    });
+                    return Err(InvalidSetting::new("invalid_value", field));
                 }
             }
         }
@@ -182,11 +189,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|s| s.chars().count() > crate::models::MAX_INPUT_CHARS)
         {
-            return Err(InvalidSetting {
-                code: "invalid_value",
-                field: "say",
-                range: None,
-            });
+            return Err(InvalidSetting::new("invalid_value", "say"));
         }
         Ok(settings)
     }
@@ -235,17 +238,12 @@ impl State {
         self.emit(request, Output::Updated(self.describe()));
     }
 
-    pub(super) fn record(
-        &mut self,
-        request: Option<String>,
-        item: Item,
-        after: Option<String>,
-        bytes: usize,
-        prior: Option<&Settings>,
-    ) {
-        let Some(model) = &self.models.llm else {
-            return self.refuse(request, "invalid_request", "llm");
-        };
+    fn validate_item(&self, item: &Item) -> Result<(), InvalidSetting> {
+        let model = self
+            .models
+            .llm
+            .as_ref()
+            .ok_or(InvalidSetting::new("invalid_request", "llm"))?;
         if item.is_system()
             || !item.supported_by(model)
             || self.history.contains(&item.id)
@@ -255,7 +253,21 @@ impl State {
                 .iter()
                 .any(|i| matches!(i, Input::Capture(c) if c.item == item.id))
         {
-            self.refuse(request, "invalid_conversation_item", "item");
+            return Err(InvalidSetting::new("invalid_conversation_item", "item"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn record(
+        &mut self,
+        request: Option<String>,
+        item: Item,
+        after: Option<String>,
+        bytes: usize,
+        prior: Option<&Settings>,
+    ) {
+        if let Err(error) = self.validate_item(&item) {
+            self.refuse(request, error.code, error.field);
         } else {
             self.prepare(
                 Plan {

@@ -449,16 +449,8 @@ fn open(
     prepared: bool,
     stop: &AtomicBool,
 ) -> Result<Option<Session>> {
-    // A cached GGUF may have failed the reader probe. Let a file job
-    // validate it before starting a full decoder, even on a local hit.
-    if !prepared {
-        let needs_probe = models
-            .llm
-            .as_ref()
-            .is_some_and(|m| m.text_only() && runtime.record(m.id()).is_err());
-        if needs_probe || !available_locally(runtime, &models) {
-            return Ok(None);
-        }
+    if !prepared && !runtime.can_open_locally(&models) {
+        return Ok(None);
     }
     match runtime.open(models, &|| check_cancel(stop)) {
         Err(e) if !prepared && matches!(e.downcast_ref(), Some(InferenceError::MissingFiles)) => {

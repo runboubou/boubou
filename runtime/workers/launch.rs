@@ -3,7 +3,7 @@
 use super::windows::Guard;
 use super::{Executor, Mode, Peak, Server, budget, job::receive_until};
 use crate::{
-    InferenceError, Unavailable,
+    AfterVerification, InferenceError, Unavailable,
     activity::{Phase, phase},
     models::{
         cache::{Access, Verified},
@@ -383,7 +383,7 @@ impl Executor {
         // Desktop retries under pressure. Don't hash the same cached weights
         // each time while even the temporary reader cannot start.
         if self.mode == Mode::Desktop
-            && self.files.needs_probe(model)
+            && self.files.check_probe(model).is_err()
             && self.files.can_reuse(model, true)
         {
             self.pool.reap_probes();
@@ -424,7 +424,8 @@ impl Executor {
                 budget::Target::default(),
                 Some(budget::Recovery::Preview(pool)),
                 check,
-            )?;
+            )
+            .context(AfterVerification)?;
         }
         let mut launch = Launch::verify(model, true, check)?;
         // Only inspect native dimensions, vocabulary and template. Compiling
@@ -434,7 +435,8 @@ impl Executor {
         launch.attach(model.assets()[0], file.try_clone()?)?;
         let peak = Peak::new(model, llama::PROBE_MEMORY);
         let record =
-            budget::reserve_all(&mut [(&mut launch.command, peak)], idle.as_deref(), check)?
+            budget::reserve_all(&mut [(&mut launch.command, peak)], idle.as_deref(), check)
+                .context(AfterVerification)?
                 .pop()
                 .unwrap();
         check()?;
@@ -592,16 +594,20 @@ mod tests {
             .unwrap();
         let file = File::open(&path)?;
         let check = || Ok(());
-        for result in [
-            host.prepare(&model, &check),
-            host.prepare_for(std::slice::from_ref(&model), &operation, &check),
-            executor.probe(&model, &file, &check),
+        for (result, late) in [
+            (host.prepare(&model, &check), false),
+            (
+                host.prepare_for(std::slice::from_ref(&model), &operation, &check),
+                false,
+            ),
+            (executor.probe(&model, &file, &check), true),
         ] {
             let error = result.unwrap_err();
             assert!(
                 matches!(error.downcast_ref(), Some(Unavailable::Capacity)),
                 "{error:#}"
             );
+            assert_eq!(error.is::<AfterVerification>(), late);
         }
         let active =
             |bytes| executor.launch_probe(&model, &file, Some(Peak::new(&model, bytes)), &check);

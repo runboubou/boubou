@@ -1,11 +1,10 @@
 //! Portable dimensions for a single-file causal transformer. The isolated
 //! reader still checks the native graph and the actual chat template.
 use super::{
-    ARRAY, BOOL, F32, INT32, Metadata, Q6_K, Q8_0, STRING, Tensors, UINT32, read, read_u32,
-    read_u64, string, uint,
+    ARRAY, BOOL, F32, INT32, Metadata, Q6_K, Q8_0, STRING, Tensors, UINT32, read_u32, read_u64,
+    string, uint,
 };
 use anyhow::{Context, Result, ensure};
-use std::fs::File;
 
 const MAX_LAYERS: u32 = 512;
 const MAX_WIDTH: u32 = 1 << 20;
@@ -114,7 +113,9 @@ impl Layout {
             "GGUF recurrent state is too large for inspection"
         );
         ensure!(
-            matches!(self.quant, 0..=3 | 7..=32 | 36..=41),
+            super::FILE_TYPES
+                .get(self.quant as usize)
+                .is_some_and(|name| !name.is_empty()),
             "Unsupported GGUF file type {}",
             self.quant
         );
@@ -165,12 +166,7 @@ fn per_layer(mut raw: &[u8], layers: u32) -> Result<Vec<u32>> {
     Ok(values)
 }
 
-pub fn layout(file: &mut File) -> Result<Layout> {
-    let (values, weights) = read(file)?;
-    decoder(&values, &weights)
-}
-
-fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
+pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     let text = |name: &str| {
         values
             .get(name)
@@ -439,7 +435,7 @@ mod tests {
         let size = (bytes.len() as u64).next_multiple_of(32) + 544 + 2 * 36864;
         let (values, mut weights) = header(bytes.as_slice(), size)?;
         add(&mut weights);
-        decoder(&values, &weights)
+        layout(&values, &weights)
     }
 
     #[test]

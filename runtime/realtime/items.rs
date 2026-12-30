@@ -188,7 +188,7 @@ impl Item {
     }
 
     /// A text-only model cannot read a function exchange.
-    pub fn supported_by(&self, model: &LanguageModel) -> bool {
+    pub(super) fn supported_by(&self, model: &LanguageModel) -> bool {
         !model.text_only() || matches!(self.body, Body::Message { .. })
     }
 
