@@ -102,7 +102,7 @@ read -r line <&4
     let wrong = prepare("llama/4\n", &|| Ok(())).unwrap_err();
     assert!(!wrong.is::<Incompatible>() && wrong.is::<Model>());
     let partial = dir.join("boubou-llama.partial");
-    let reservation = dirs::data_local_dir().unwrap().join("boubou/workers/0");
+    let reservation = crate::models::cache::account_root()?.join("workers/0");
     let cancel = prepare("gguf/1 ", &|| {
         if partial.exists() {
             assert!(fs2::FileExt::try_lock_exclusive(&fs::File::open(&reservation)?).is_err());

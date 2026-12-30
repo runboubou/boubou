@@ -330,7 +330,7 @@ fn a_game_checks_headroom_and_every_worker_before_preparing_its_first_asset() ->
     test_support::write_program(&dir.join("boubou-whisper"), "#!/bin/sh\nexit 1\n");
     let open = || runtime.open(models.clone(), &|| Ok(())).err().unwrap();
 
-    let workers = dirs::data_local_dir().unwrap().join("boubou/workers");
+    let workers = crate::models::cache::account_root()?.join("workers");
     assert!(workers.starts_with(&dir));
     fs::create_dir_all(&workers)?;
     let mut held = fs::File::create_new(workers.join("0"))?;
@@ -396,7 +396,7 @@ fn a_local_group_waits_for_every_reader_before_hashing_its_first_file() -> Resul
     )?;
     assert!(models.iter().all(|m| runtime.can_reuse(m)));
 
-    let workers = dirs::data_local_dir().unwrap().join("boubou/workers");
+    let workers = crate::models::cache::account_root()?.join("workers");
     assert!(workers.starts_with(&dir));
     fs::create_dir_all(&workers)?;
     let mut held = fs::File::create_new(workers.join("0"))?;

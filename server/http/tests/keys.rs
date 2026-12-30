@@ -193,7 +193,7 @@ fn a_key_file_without_read_access_is_not_called_damaged() {
 #[test]
 fn a_service_refuses_a_key_file_that_other_users_can_read() {
     use std::os::unix::fs::PermissionsExt;
-    let cache = cache();
+    let cache = cache().with_extension("user's data");
     let made = credentials::key(&cache).unwrap();
     let stored = cache.join("serve/key");
     assert_eq!(
@@ -203,7 +203,10 @@ fn a_service_refuses_a_key_file_that_other_users_can_read() {
     fs::set_permissions(&stored, fs::Permissions::from_mode(0o644)).unwrap();
     let error = credentials::key(&cache).unwrap_err().to_string();
     assert!(
-        error.contains(&format!("chmod 600 {}", stored.display())),
+        error.contains(&format!(
+            "chmod 600 '{}'",
+            stored.to_string_lossy().replace('\'', "'\\''")
+        )),
         "{error}"
     );
     assert!(!error.contains(&made));

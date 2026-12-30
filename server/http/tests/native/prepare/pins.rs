@@ -19,7 +19,7 @@ fn missing(reply: &str, param: &str) {
     let error = &body(reply)["error"];
     assert_eq!(error["code"], "missing_files", "{reply}");
     assert_eq!(error["param"], param, "{reply}");
-    assert!(reply.contains("boubou pull @file"), "{reply}");
+    assert!(reply.contains("BOUBOU_HOME or --cache-dir"), "{reply}");
 }
 
 #[test]
@@ -46,6 +46,7 @@ fn content_and_checks_accept_only_ids_and_report_a_missing_record_before_use() {
         let validate = |reply: String, field| {
             if model == id {
                 missing(&reply, field);
+                assert!(reply.contains("boubou pull @file"));
             } else {
                 refused(&reply, field, "invalid_request");
             }
@@ -299,6 +300,8 @@ fn preparation_persists_the_pin_and_a_fresh_host_verifies_the_exact_speaker() ->
     let absent = check(link, &select);
     missing(&absent, "model");
     assert!(!absent.contains(first));
+    assert!(absent.contains(&format!("boubou pull {} --backend onnxruntime", record.id)));
+    assert!(absent.contains("--voice") && !absent.contains("@file"));
     let staged = check(link, &ready);
     assert!(staged.starts_with("HTTP/1.1 200 "), "{staged}");
     assert_eq!(body(&staged), json!({"status":"ready"}));
@@ -316,7 +319,9 @@ fn preparation_persists_the_pin_and_a_fresh_host_verifies_the_exact_speaker() ->
         .unwrap()?
         .path();
     fs::write(&saved, b"broken")?;
-    missing(&check(link, &ready), "model");
+    let broken = check(link, &ready);
+    missing(&broken, "model");
+    assert!(broken.contains("boubou pull @file") && broken.contains("--voice"));
     assert_eq!(fs::read(saved)?, b"broken");
     drop(door);
     let door = desktop(&cache);

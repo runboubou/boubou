@@ -118,7 +118,7 @@ fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<
         turn: None,
     };
     let session = runtime.session_workers(&models, &Default::default(), &|| Ok(()))?;
-    let folder = dirs::data_local_dir().unwrap().join("boubou/workers");
+    let folder = crate::models::cache::account_root()?.join("workers");
     let record = fs::File::open(folder.join("0"))?;
     assert_eq!(runtime.state(&first), (true, true));
     let state = dir.join("models").join(FIRST.state.as_ref().unwrap().path);
@@ -187,7 +187,7 @@ fn a_session_preserves_its_reader_and_file_workers_when_reclaim_cannot_help() ->
     let session = runtime.session_workers(&models, &Default::default(), &|| Ok(()))?;
     let model = Model::Recognition(Bound::builtin(&STT));
     let file = runtime.executor.lease(&model, &|| Ok(()))?;
-    let folder = dirs::data_local_dir().unwrap().join("boubou/workers");
+    let folder = crate::models::cache::account_root()?.join("workers");
     let peer = full_peer(&folder.join("2"))?;
     let refused = || session.lease(&model, &|| Ok(())).err().unwrap();
     assert!(matches!(
@@ -215,7 +215,7 @@ fn only_capacity_lost_after_preflight_is_reported_as_late() -> Result<()> {
     let Some((runtime, models)) = whisper_host()? else {
         return Ok(());
     };
-    let folder = dirs::data_local_dir().unwrap().join("boubou/workers");
+    let folder = crate::models::cache::account_root()?.join("workers");
     fs::create_dir_all(&folder)?;
     // Admission ignores the locked record until its name becomes a number.
     let [hidden, live] = ["peer", "9"].map(|name| folder.join(name));

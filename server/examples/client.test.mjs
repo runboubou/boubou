@@ -76,8 +76,8 @@ async function host(t, routes) {
 }
 
 test("default discovery pins trust, rejects foreign records and prepares again on rotation", async (t) => {
-  const { dir, server, seen, paths } = await host(t);
-  const local = { version: 1, url: "https://127.0.0.1:2682", certificate: "127.0.0.1/certificate.pem", key: "key", default_serve: true };
+  const { dir, server, seen, paths, replies } = await host(t);
+  const local = { version: 1, url: "https://127.0.0.1:2682", certificate: "127.0.0.1/certificate.pem", key: "key", default_serve: true, listener: "0".repeat(32) };
   // Exercise the installed record without binding or reaching the user's default port.
   const request = https.request;
   t.mock.method(https, "request", (url, ...args) => {
@@ -89,7 +89,7 @@ test("default discovery pins trust, rejects foreign records and prepares again o
   const connection = join(dir, "connection.json");
   await writeFile(connection, "{");
   await assert.rejects(client.generate(record, "Hi"), /Invalid BouBou connection record/);
-  for (const bad of [{ version: 2 }, { default_serve: "false" }, { url: "https://example.com" }, { url: "https://127.0.0.1:2683" },
+  for (const bad of [{ version: 2 }, { listener: "" }, { listener: undefined }, { default_serve: "false" }, { url: "https://example.com" }, { url: "https://127.0.0.1:2683" },
     { key: "../secret" }, { certificate: "/other.pem" }, { private_key: "unused" }]) {
     await writeFile(connection, JSON.stringify({ ...local, ...bad }));
     await assert.rejects(client.generate(record, "Hi"), /Invalid BouBou connection record/);
@@ -97,6 +97,24 @@ test("default discovery pins trust, rejects foreign records and prepares again o
   assert.deepEqual(paths(), []);
   await writeFile(connection, JSON.stringify(local));
   await client.generate(record, "Hi");
+  assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);
+
+  // The account key, certificate and default launch options all survive a handoff.
+  local.listener = "1".repeat(32);
+  await writeFile(connection, JSON.stringify(local));
+  replies[CAPABILITIES] = [200, standalone];
+  replies[CHECK] = [503, refusal("missing_files")];
+  await assert.rejects(client.generate(record, "Wait"), { code: "missing_files" });
+  assert.deepEqual(paths(), [CAPABILITIES, CHECK]);
+  replies[CHECK] = [200, { status: "ready" }];
+  await client.generate(record, "Try again");
+  await client.generate(record, "Warm");
+  assert.deepEqual(paths(), [CAPABILITIES, CHECK, GENERATE, GENERATE]);
+
+  local.listener = "2".repeat(32);
+  await writeFile(connection, JSON.stringify(local));
+  replies[CAPABILITIES] = [200, desktop];
+  await client.generate(record, "Back to Desktop");
   assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);
 
   const nextKey = "b".repeat(64);
@@ -122,20 +140,9 @@ test("the installed account location works without BOUBOU_HOME", async (t) => {
   const run = () => promisify(execFile)(process.execPath,
     [fileURLToPath(new URL("client.mjs", import.meta.url)), address, "generate", "@model.json", "Hi"], { cwd: root, env });
   await writeFile(join(root, "model.json"), JSON.stringify(record));
-  if (process.platform === "linux") {
-    const folder = join(root, ".local/state/boubou");
-    await mkdir(folder, { recursive: true });
-    const location = join(folder, "location");
-    for (const bad of [root + "\r\n", root + "\n\n", "\uFEFF" + root, "/" + "测".repeat(1365), Buffer.from([47, 255])]) {
-      await writeFile(location, bad);
-      await assert.rejects(run(), { stderr: /Invalid BouBou data location/ });
-    }
-    await writeFile(location, root + "\n");
-  } else {
-    const data = join(root, process.platform === "win32" ? "BouBou" : "Library/Application Support/boubou");
-    await mkdir(data, { recursive: true });
-    await rename(dir, join(data, "serve"));
-  }
+  const data = join(root, process.platform === "win32" ? "BouBou" : ".boubou");
+  await mkdir(data, { recursive: true });
+  await rename(dir, join(data, "serve"));
   assert.deepEqual(paths(), []);
   await run();
   assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);

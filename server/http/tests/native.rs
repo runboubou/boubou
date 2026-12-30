@@ -100,22 +100,70 @@ fn there_is_no_phone_page() {
     fs::remove_dir_all(cache).unwrap();
 }
 
+#[test]
+fn plaintext_gets_no_http_response_or_upgrade() -> Result<()> {
+    let cache = cache();
+    for door in [
+        offline(&cache),
+        #[cfg(unix)]
+        at_lan(&cache),
+    ] {
+        let link = &door.links.here;
+        let host = address(link);
+        let headers = format!("Authorization: Bearer {}\r\n\r\n", key(link));
+        let upgrade = UPGRADE.replace("localhost", host);
+        let get = format!("GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\n{headers}");
+        let conversation =
+            format!("GET /v1/realtime?tts={POCKET}&voice=marius HTTP/1.1\r\n{upgrade}{headers}");
+        for request in [&get, &conversation] {
+            let mut socket = connect(host);
+            socket.write_all(request.as_bytes())?;
+            let mut bytes = Vec::new();
+            // A TLS alert, EOF or a reset can all end a bad handshake.
+            if let Err(e) = socket.read_to_end(&mut bytes) {
+                assert!(!matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ));
+            }
+            assert!(!bytes.windows(5).any(|s| s == b"HTTP/"));
+        }
+        let desk = door.desk.upgrade().unwrap();
+        assert!(desk.runtime.activity.snapshot().entries.is_empty());
+        // The very same requests still succeed inside TLS on this listener.
+        let secure = || {
+            #[cfg(unix)]
+            if desk.network.is_some() {
+                return lan_tls(&cache, link);
+            }
+            local_tls(link)
+        };
+        assert!(exchange(secure(), &get).starts_with("HTTP/1.1 200 "));
+        let mut socket = secure();
+        socket.write_all(conversation.as_bytes())?;
+        let mut status = [0; 12];
+        socket.read_exact(&mut status)?;
+        assert_eq!(&status, b"HTTP/1.1 101");
+    }
+    fs::remove_dir_all(cache)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn the_network_needs_both_tls_and_the_key() {
     let cache = cache();
     let door = at_lan(&cache);
     let link = &door.links.here;
-    let plain = |text: &str| exchange(connect(address(link)), text);
+
     let secure = |text: &str| exchange(lan_tls(&cache, link), text);
     let visit = |auth: &str| format!("GET /v1/realtime HTTP/1.1\r\n{UPGRADE}{auth}\r\n");
     // Nobody can approve a robot here, so its placeholder key is only a wrong one.
     for auth in ["", "Authorization: Bearer DUMMY\r\n"] {
-        api_refusal(&plain(&visit(auth)), 403, "tls_required");
         api_refusal(&secure(&visit(auth)), 401, "invalid_api_key");
     }
     let auth = format!("Authorization: Bearer {}\r\n", key(link));
-    api_refusal(&plain(&visit(&auth)), 403, "tls_required");
+
     refused(&secure(&visit(&auth)), "selection", "invalid_request");
     let models = secure(&format!(
         "GET /v1/models HTTP/1.1\r\nOrigin: https://page.test\r\n{auth}\r\n"

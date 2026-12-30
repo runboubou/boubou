@@ -132,13 +132,6 @@ fn run() -> Result<()> {
     }
     let cache = match cli.cache_dir {
         Some(dir) => dir,
-        #[cfg(target_os = "linux")]
-        None => match &command {
-            Action::List { .. } | Action::Doctor(_) => cache::account_root()?,
-            Action::Pin(pin) if pin.stored() => cache::account_root()?,
-            _ => cache::claim()?,
-        },
-        #[cfg(not(target_os = "linux"))]
         None => cache::account_root()?,
     };
     boubou_runtime::models::cache::listen(|label| {

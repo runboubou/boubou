@@ -7,20 +7,6 @@ use std::{path::PathBuf, thread};
 
 const SPEECH: Model = Model::Speech(POCKET);
 
-#[cfg(target_os = "linux")]
-#[test]
-fn a_new_login_uses_the_same_worker_reservations() -> Result<()> {
-    let Some(home) = crate::test_support::isolated_host()? else {
-        return Ok(());
-    };
-    let dir = home.join(".local/state/boubou");
-    let original = home.join("initial data/boubou");
-    fs::create_dir_all(&dir)?;
-    fs::write(dir.join("location"), original.to_str().unwrap())?;
-    assert_eq!(folder()?, original.join("workers"));
-    Ok(())
-}
-
 // A synthetic host has no connection to the test process's cgroup.
 fn flat(host: &dyn Fn(u64) -> Option<(u64, u64)>) -> Readings<'_> {
     Readings {

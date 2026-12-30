@@ -5,6 +5,8 @@ use super::names;
 #[cfg(windows)]
 use super::windows::{lock_file, read_key, read_secret};
 use anyhow::{Result, ensure};
+#[cfg(windows)]
+use boubou_runtime::platform::random_hex;
 use rustls::{
     ServerConfig,
     client::{WebPkiServerVerifier, danger::ServerCertVerifier},
@@ -132,8 +134,8 @@ pub(super) fn private(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn random_key() -> Result<String> {
-    let mut bytes = [0; 16];
+fn random_hex<const N: usize>() -> Result<String> {
+    let mut bytes = [0; N];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(boubou_runtime::hex(&bytes))
 }
@@ -189,8 +191,8 @@ fn read_key(stored: &Path) -> Result<String> {
     let mode = metadata.permissions().mode();
     ensure!(
         mode & 0o077 == 0,
-        "Other users can read the key in {0}. Run `chmod 600 {0}` and retry.",
-        stored.display()
+        "Other users can read the key. Run `chmod 600 '{}'` and retry.",
+        stored.to_string_lossy().replace('\'', "'\\''")
     );
     // Something that is no file or not text is as damaged as the wrong length.
     let mut key = Vec::new();
@@ -224,11 +226,6 @@ pub(super) fn read_secret(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(windows)]
-fn random_key() -> Result<String> {
-    boubou_runtime::platform::random_hex::<32>()
-}
-
 /// Serialize binding the socket through publishing a ready connection. A
 /// concurrent start can then verify the owner even on the first launch.
 pub(super) fn start(folder: &Path) -> Result<File> {
@@ -258,9 +255,10 @@ pub(super) fn key(cache: &Path) -> Result<String> {
 pub(super) fn load_key(cache: &Path) -> Result<String> {
     let stored = cache.join("serve/key");
     if !stored.try_exists()? {
-        let key = random_key()?;
+        #[cfg(unix)]
+        let key = random_hex::<16>()?;
         #[cfg(windows)]
-        let key = key + "\n";
+        let key = random_hex::<32>()? + "\n";
         publish(&stored, key.as_bytes())?;
     }
     read_key(&stored)
@@ -338,13 +336,14 @@ struct Identity {
 /// Paths in the connection record are relative to the private service directory.
 pub(super) const PEM: &str = "127.0.0.1/certificate.pem";
 
-fn connection(default_serve: bool) -> serde_json::Value {
+fn connection(default_serve: bool, listener: &str) -> serde_json::Value {
     serde_json::json!({
         "version": 1,
         "url": format!("https://127.0.0.1:{}", crate::DEFAULT_PORT),
         "certificate": PEM,
         "key": "key",
         "default_serve": default_serve,
+        "listener": listener,
     })
 }
 
@@ -352,11 +351,8 @@ fn connection(default_serve: bool) -> serde_json::Value {
 /// port gets the same local trust but never replaces this address.
 pub(super) fn publish_connection(folder: &Path, default_serve: bool) -> Result<()> {
     let path = folder.join("connection.json");
-    let bytes = serde_json::to_vec(&connection(default_serve))?;
-    // Windows readers may have the record open without delete sharing.
-    if read_secret(&path).is_ok_and(|old| old == bytes) {
-        return Ok(());
-    }
+    // The account keeps its credentials across handoff. Only readiness belongs to this listener.
+    let bytes = serde_json::to_vec(&connection(default_serve, &random_hex::<16>()?))?;
     publish(&path, &bytes)
 }
 
@@ -365,8 +361,12 @@ pub(crate) fn local_credentials(cache: &Path, port: u16) -> Result<(reqwest::Cer
     let folder = cache.join("serve");
     if port == crate::DEFAULT_PORT {
         let bytes = read_secret(&folder.join("connection.json"))?;
+        let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let listener = record["listener"].as_str().unwrap_or_default();
         ensure!(
-            serde_json::from_slice::<serde_json::Value>(&bytes)? == connection(true),
+            listener.len() == 32
+                && listener.bytes().all(|b| b.is_ascii_hexdigit())
+                && record == connection(true, listener),
             "Unexpected local service record."
         );
     }

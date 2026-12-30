@@ -91,7 +91,7 @@ impl Request<'_, '_> {
         let message = if self.runtime().is_desktop() {
             "The model record is missing or corrupt. Prepare the original pin again."
         } else {
-            "The model record is missing or corrupt. Run `boubou pull @file` on the server with the original record."
+            "The model record is missing or corrupt. Use the service account and its BOUBOU_HOME or --cache-dir. Run `boubou pull @file` with the original record and any requested --backend and --voice."
         };
         self.send(
             client,

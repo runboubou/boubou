@@ -317,10 +317,9 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
                 let transport = Transport {
                     peer: socket.peer_addr()?.ip(),
                     local,
-                    encrypted: true,
                 };
-                let stream = StreamOwned::new(session, socket.try_clone()?);
-                answer(stream, &socket, transport, &desk)?;
+                let mut stream = StreamOwned::new(session, socket.try_clone()?);
+                answer(&mut stream, &socket, transport, &desk)?;
                 drop(desk);
                 assert!(runtime.state(&model).1);
 

@@ -91,7 +91,6 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
         | Refusal::Method(_)
         | Refusal::Upgrade
         | Refusal::LocalOnly
-        | Refusal::TlsRequired
         | Refusal::KeyInUrl
         | Refusal::InvalidKey
         | Refusal::AmbiguousCredentials
@@ -123,7 +122,7 @@ fn operations(refusal: &Refusal) -> &'static [Operation] {
     }
 }
 
-fn refusals() -> [Refusal; 18] {
+fn refusals() -> [Refusal; 17] {
     [
         Refusal::NotFound,
         Refusal::NoPrefix,
@@ -132,7 +131,6 @@ fn refusals() -> [Refusal; 18] {
         Refusal::Framing,
         Refusal::ContentType,
         Refusal::LongHead,
-        Refusal::TlsRequired,
         Refusal::LocalOnly,
         Refusal::KeyInUrl,
         Refusal::InvalidKey,

@@ -47,16 +47,10 @@ def regular(path):
 
 def cold_cache(cache):
     require(cache.is_absolute(), "cache must be absolute")
-    home = Path.home()
-    defaults = [home / "Library/Application Support/boubou", home / ".local/share/boubou"]
-    for name in ("XDG_DATA_HOME", "LOCALAPPDATA"):
-        base = Path(os.environ.get(name, ""))
-        if base.is_absolute():
-            defaults.append(base / ("BouBou" if name == "LOCALAPPDATA" else "boubou"))
-    location = home / ".local/state/boubou/location"
-    if location.exists():
-        require(regular(location) and location.stat().st_size <= 4096, "invalid account data location")
-        defaults.append(Path(location.read_bytes().decode().removesuffix("\n")))
+    defaults = [Path.home() / ".boubou"]
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    if local.is_absolute():
+        defaults.append(local / "BouBou")
     resolved = cache.resolve()
     require(resolved != Path(resolved.anchor) and not any(resolved.is_relative_to(path.resolve()) for path in defaults),
             "use an isolated cache, not the default cache")

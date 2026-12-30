@@ -324,15 +324,6 @@ fn cli_with_onnx(home: &Path) -> Command {
 }
 
 #[cfg(unix)]
-fn account(home: &Path) -> std::path::PathBuf {
-    home.join(if cfg!(target_os = "macos") {
-        "Library/Application Support/boubou"
-    } else {
-        "data/boubou"
-    })
-}
-
-#[cfg(unix)]
 #[test]
 fn an_explicit_default_cache_can_override_boubou_home() {
     if passed_alone() {
@@ -345,7 +336,7 @@ fn an_explicit_default_cache_can_override_boubou_home() {
     let output = doctor.output().unwrap();
     assert!(String::from_utf8_lossy(&output.stderr).contains("`boubou pull silero-vad:5`"));
 
-    let cache = account(&home);
+    let cache = home.join(".boubou");
     let output = doctor
         .env("BOUBOU_HOME", "fallback")
         .arg("--cache-dir")
@@ -365,7 +356,7 @@ fn an_explicit_default_cache_can_override_boubou_home() {
 fn only_the_selected_models_directory_supplies_pins() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();
-    let root = account(&home);
+    let root = home.join(".boubou");
     let record = vad();
     let bytes = serde_json::to_vec(&record).unwrap();
     let seed = |store: &Path| {
@@ -384,7 +375,10 @@ fn only_the_selected_models_directory_supplies_pins() {
     let empty = cli.output().unwrap();
     assert!(empty.status.success() && empty.stdout.is_empty());
     let current = seed(&root.join("models"));
-    let listed = cli.output().unwrap();
+    let listed = cli
+        .env("XDG_DATA_HOME", home.join("second"))
+        .output()
+        .unwrap();
     assert!(listed.status.success());
     assert_eq!(String::from_utf8(listed.stdout).unwrap().trim(), record.id);
     let other = cli

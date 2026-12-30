@@ -26,13 +26,9 @@ pub struct Pin {
 }
 
 impl Pin {
-    pub fn stored(&self) -> bool {
-        pin::valid_id(pin::alias(&self.source))
-    }
-
     pub fn execute(self, cache: &Path) -> Result<()> {
         let source = pin::alias(&self.source);
-        let stored = self.stored();
+        let stored = pin::valid_id(source);
         ensure!(
             stored || is_hub_source(source) || source == "phonon:31m-en",
             Usage::new(

@@ -1,9 +1,8 @@
 // Send one prompt or recording to BouBou. Needs Node 22.18 or later.
 // node client.mjs generate qwen3.5:2b "Explain gravity"
 // node client.mjs transcribe "@stt.json" sample.wav
-import { isUtf8 } from "node:buffer";
 import { createHash, X509Certificate } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import https from "node:https";
 import { homedir } from "node:os";
 import { isAbsolute, join, win32 } from "node:path";
@@ -28,8 +27,8 @@ const OPERATIONS = {
 
 const failure = (message, code, status) => Object.assign(new Error(message), { code, status });
 
-async function dataRoot() {
-  const { BOUBOU_HOME, LOCALAPPDATA, XDG_DATA_HOME } = process.env;
+function dataRoot() {
+  const { BOUBOU_HOME, LOCALAPPDATA } = process.env;
   if (BOUBOU_HOME) return BOUBOU_HOME;
   if (process.platform === "win32") {
     if (!LOCALAPPDATA || !win32.isAbsolute(LOCALAPPDATA) || win32.parse(LOCALAPPDATA).root.length < 2) {
@@ -37,37 +36,28 @@ async function dataRoot() {
     }
     return join(LOCALAPPDATA, "BouBou");
   }
-  if (process.platform === "darwin") return join(homedir(), "Library/Application Support/boubou");
-  try {
-    const path = join(homedir(), ".local/state/boubou/location");
-    const file = await lstat(path);
-    if (!file.isFile() || file.size > 4096) throw new Error("Invalid BouBou data location.");
-    const location = await readFile(path);
-    const root = location.toString().replace(/\n$/, "");
-    if (!isUtf8(location) || !isAbsolute(root) || Buffer.byteLength(root) >= 4096 || /[\r\n\0]/.test(root)) {
-      throw new Error("Invalid BouBou data location.");
-    }
-    return root;
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-    return join(isAbsolute(XDG_DATA_HOME ?? "") ? XDG_DATA_HOME : join(homedir(), ".local/share"), "boubou");
-  }
+  const home = homedir();
+  if (!isAbsolute(home)) throw new Error("Cannot locate the home directory.");
+  return join(home, ".boubou");
 }
 
 async function localCredentials(url) {
-  const dir = join(await dataRoot(), "serve");
+  const dir = join(dataRoot(), "serve");
+  let listener;
   if (url.origin === LOCAL.url) {
     const contents = await readFile(join(dir, "connection.json"), "utf8");
     const invalid = "Invalid BouBou connection record.";
     const record = parse(contents, invalid);
-    if (typeof record?.default_serve !== "boolean" || !isDeepStrictEqual(record, { ...LOCAL, default_serve: record.default_serve })) {
+    listener = record?.listener;
+    if (typeof listener !== "string" || !/^[\da-f]{32}$/i.test(listener) ||
+        typeof record.default_serve !== "boolean" || !isDeepStrictEqual(record, { ...LOCAL, listener, default_serve: record.default_serve })) {
       throw new Error(invalid);
     }
   }
   const ca = new X509Certificate(await readFile(join(dir, LOCAL.certificate))).toString();
   const key = (await readFile(join(dir, LOCAL.key), "utf8")).replace(/\r?\n$/, "");
   if (!/^(?:[\da-f]{32}){1,2}$/i.test(key)) throw new Error("Invalid BouBou API key.");
-  return { ca, key };
+  return { ca, key, listener };
 }
 
 // API v3 limits apply to the encoded request, before asking for a model download.
@@ -209,9 +199,11 @@ export function createClient(address = LOCAL.url, { key, signal, onState } = {})
 
   async function infer(operation, model, { backend, signal }, body, type, fileBytes) {
     signal.throwIfAborted();
-    // Keep the same credentials from discovery through upload. A rotation invalidates warm readiness.
+    // A new listener can share credentials but require a different setup flow.
     const auth = local ? await localCredentials(url) : { key };
-    if (current?.ca !== auth.ca || current?.key !== auth.key) current = { ...auth, ready: new Map() };
+    if (current?.listener !== auth.listener || current?.ca !== auth.ca || current?.key !== auth.key) {
+      current = { ...auth, ready: new Map() };
+    }
     const { ready } = current;
     const selection = JSON.stringify([operation, model.id, backend]);
     const cached = ready.get(selection);

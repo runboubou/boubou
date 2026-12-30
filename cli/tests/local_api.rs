@@ -423,20 +423,6 @@ fn speech_checks_model_kind_before_backend_and_never_registers_a_voice() {
 #[test]
 fn loopback_requires_tls_and_the_account_key() {
     let server = Server::start("access");
-    let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    write!(
-        socket,
-        "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-        server.port
-    )
-    .unwrap();
-    let mut raw = String::new();
-    socket.read_to_string(&mut raw).unwrap();
-    assert!(raw.starts_with("HTTP/1.1 403 "), "{raw}");
-    assert!(raw.contains("tls_required"), "{raw}");
     for auth in ["", "Authorization: Bearer unused\r\n"] {
         refused(
             server.send("GET /v1/capabilities", auth, b""),

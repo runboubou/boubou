@@ -83,7 +83,12 @@ fn only_a_default_service_can_be_reused() -> Result<()> {
     let mut options = Options::loopback(port);
     assert!(options.default_serve());
     credentials::publish_connection(&folder, options.default_serve())?;
-    assert!(local_credentials(&cache, port).is_ok());
+    let (_, key) = local_credentials(&cache, port)?;
+    let record = || fs::read(folder.join("connection.json"));
+    let first = record()?;
+    credentials::publish_connection(&folder, true)?;
+    assert_ne!(first, record()?);
+    assert!(local_credentials(&cache, port)?.1 == key);
     options.offline = true;
     assert!(!options.default_serve());
     // An existing client may still be reading the old record during handover.

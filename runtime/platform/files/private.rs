@@ -6,7 +6,7 @@ use std::{
     ffi::c_void,
     fs::File,
     io,
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::FromRawHandle},
+    os::windows::{fs::OpenOptionsExt, io::FromRawHandle},
     path::Path,
     ptr::null_mut,
 };
@@ -175,9 +175,7 @@ fn with_attributes<T>(
             lpSecurityDescriptor: descriptor.0,
             bInheritHandle: 0,
         };
-        let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
-        ensure!(!name.contains(&0), "Invalid file name");
-        name.push(0);
+        let name = super::extended_name(&std::path::absolute(path)?)?;
         create(user, &name, &attributes)
     })
 }
@@ -250,6 +248,24 @@ pub fn create(path: &Path) -> Result<File> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn private_service_files_work_beyond_max_path() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let component = "data 语音 ".repeat(12) + "x";
+        let store = root
+            .path()
+            .join(&component)
+            .join(&component)
+            .join(&component);
+        std::fs::create_dir_all(&store)?;
+        let folder = store.join("serve");
+        directory(&folder)?;
+        directory(&folder)?;
+        let key = folder.join("key");
+        drop(create(&key)?);
+        verify(&File::open(key)?)
+    }
 
     #[test]
     fn only_an_ordinary_private_folder_can_be_reused() -> Result<()> {

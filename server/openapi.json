@@ -4,7 +4,7 @@
     "title": "boubou serve",
     "version": "3",
     "summary": "Local voice and text generation API of `boubou serve`.",
-    "description": "Each request selects its own models. Use GET /models to find this host's supported built-in bindings, then specify a built-in name, short alias or prepared bd1. ID and optionally its exact backend. Full bb1. pins are accepted only by POST /models/prepare. A busy or unavailable model never selects a replacement. Use pinned HTTPS or WSS with the API key from the account’s serve/connection.json record. The default listener is 127.0.0.1:2682. Windows requires a Host of 127.0.0.1 at the bound port and, when present, the matching HTTPS Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection, generation and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights. Desktop content requests never download files. Standalone hosts on macOS and Linux can download missing built-in files on demand unless started with --offline. Windows uses only local files. Models selected by bd1. ID always need local files. Each POST checks the route, access, headers and declared body size before 100 Continue, which only admits the upload. Body fields and the model selection are checked after the upload. Work URLs accept an optional app_name label for Desktop activity. Use a public label because clients can log URLs. The label does not authorize requests."
+    "description": "Connect over TLS from the start. Plain HTTP and WebSocket requests receive no HTTP response. Each request selects its own models. Use GET /models to find this host's supported built-in bindings, then specify a built-in name, short alias or prepared bd1. ID and optionally its exact backend. Full bb1. pins are accepted only by POST /models/prepare. A busy or unavailable model never selects a replacement. Use pinned HTTPS or WSS with the API key from the account’s serve/connection.json record. The default listener is 127.0.0.1:2682. Windows requires a Host of 127.0.0.1 at the bound port and, when present, the matching HTTPS Origin. Network access on macOS and Linux requires an explicit --headless --lan, an API key and HTTPS or WSS. A listener admits up to 32 connections. Each accepts one request with a head of up to 8 KiB and 64 fields. OPTIONS reports the available methods without taking credentials. Windows also checks Host and Origin on OPTIONS. Use --apis with a comma-separated selection of speech, transcription, detection, generation and realtime. The speech operation accepts both built-in and reference voices. Omitting --apis enables all operations. Discovery fetches and loads no weights. Desktop content requests never download files. Standalone hosts on macOS and Linux can download missing built-in files on demand unless started with --offline. Windows uses only local files. Models selected by bd1. ID always need local files. Each POST checks the route, access, headers and declared body size before 100 Continue, which only admits the upload. Body fields and the model selection are checked after the upload. Work URLs accept an optional app_name label for Desktop activity. Use a public label because clients can log URLs. The label does not authorize requests."
   },
   "servers": [
     {
@@ -1295,7 +1295,6 @@
         "in": "header",
         "name": "Sec-WebSocket-Protocol",
         "description": "A browser can offer realtime and openai-insecure-api-key.<key> as WebSocket subprotocols. Only realtime is echoed."
-
       }
     },
     "parameters": {
@@ -1378,7 +1377,6 @@
           "runner_timeout",
           "runner_unavailable",
           "shutting_down",
-          "tls_required",
           "unsupported_backend",
           "unsupported_model",
           "upload_timeout"
@@ -2853,7 +2851,7 @@
         }
       },
       "BadRequest": {
-        "description": "Check the request, including duplicate fields or credentials. A URL key requires TLS.",
+        "description": "Check the request, including duplicate fields or credentials. URL keys are rejected on loopback.",
         "headers": {
           "Cache-Control": {
             "$ref": "#/components/headers/CacheControlNoStore"
@@ -3020,7 +3018,7 @@
         }
       },
       "Transport": {
-        "description": "Use TLS for network access. Windows accepts the exact loopback Host and corresponding Origin only.",
+        "description": "Access denied for this address or client origin. Windows requires the exact loopback Host and a matching Origin when present.",
         "headers": {
           "Cache-Control": {
             "$ref": "#/components/headers/CacheControlNoStore"
@@ -3048,7 +3046,6 @@
                   "properties": {
                     "code": {
                       "enum": [
-                        "tls_required",
                         "invalid_request"
                       ]
                     }

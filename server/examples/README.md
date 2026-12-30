@@ -38,8 +38,8 @@ console.log(reply.response);
 
 - **Connection.** Use `createClient()` for local discovery, `createClient(address)` for a custom local port or `createClient(address, { key })` for a LAN service.
 - **Inputs.** Pass a built-in name or an unchanged, parsed `{ id, pin }` record. `transcribe(record, recording)` accepts a Blob or audio bytes. Both methods accept a third argument with `backend` and an abort `signal`. Transcription also accepts `language`.
-- **Before upload.** The client checks request sizes, including a smaller recording limit advertised by the host, then prepares or verifies the model. A failed or incomplete setup stops the first upload.
-- **Later calls.** The client reuses readiness for the same operation, model and backend until a call fails or local credentials change. If files disappear between calls, the host may receive the content before reporting the failure. Create another client when switching hosts.
+- **Before upload.** The client checks request sizes, including a smaller recording limit advertised by the host, then prepares or verifies the model. A failed or incomplete setup stops the upload.
+- **Later calls.** The client reuses readiness for the same operation, model and backend until a call fails, local credentials change or another listener takes the default port. If files disappear between calls, the host may receive the content before reporting the failure. For a custom port or LAN address, create another client when switching hosts.
 - **Failures.** Inspect `error.code` and, if available, `error.status`. Each call sends content at most once and follows no redirects. A lost response may hide completed work, so let the app decide whether to call again.
 - **Length.** A `done_reason` of `length` means the reply reached the context limit.
 

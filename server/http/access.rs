@@ -104,7 +104,6 @@ mod tests {
             let transport = Transport {
                 peer: at.ip(),
                 local: at,
-                encrypted: true,
             };
             authorize(&headers, "", &transport, "secret")
         };
@@ -127,7 +126,6 @@ mod tests {
         let transport = Transport {
             peer: address.ip(),
             local: address,
-            encrypted: true,
         };
         let host = Header {
             name: "Host",

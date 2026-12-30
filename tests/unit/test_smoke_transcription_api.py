@@ -13,14 +13,8 @@ class NativeFiles(unittest.TestCase):
     def test_cold_cache_leaves_account_stores_untouched(self):
         with TemporaryDirectory() as directory:
             home = Path(directory).resolve()
-            location = home / ".local/state/boubou/location"
-            location.parent.mkdir(parents=True)
-            saved = home / "previous data "
-            location.write_bytes(f"{saved}\n".encode())
-            with patch.dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "xdg"),
-                            LOCALAPPDATA=str(home / "local")):
-                for path in (home / "Library/Application Support/boubou", home / ".local/share/boubou",
-                             home / "xdg/boubou", home / "local/BouBou", saved):
+            with patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home / "local")):
+                for path in (home / ".boubou", home / ".boubou/models", home / "local/BouBou"):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     with self.assertRaises(smoke.SmokeError):
                         smoke.cold_cache(path)

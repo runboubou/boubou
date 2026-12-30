@@ -4,6 +4,7 @@ import ctypes
 import json
 import msvcrt
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -558,8 +559,10 @@ def check(exe, data):
     connection = data / "BouBou/serve/connection.json"
     wait(connection.is_file, "the owner's API connection")
     check_acl(connection)
-    if json.loads(connection.read_bytes()) != {"version": 1, "url": "https://127.0.0.1:2682",
-                                                "certificate": api.CERTIFICATE, "key": "key", "default_serve": True}:
+    record = json.loads(connection.read_bytes())
+    if not re.fullmatch("[0-9a-f]{32}", record.pop("listener", "")) or record != {
+            "version": 1, "url": "https://127.0.0.1:2682",
+            "certificate": api.CERTIFICATE, "key": "key", "default_serve": True}:
         raise AssertionError("Unexpected Desktop connection record")
     client = local_client(data / "BouBou", 2682)
     api.json_response(client, "GET", "/v1/models", 401)

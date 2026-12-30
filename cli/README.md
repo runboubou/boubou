@@ -90,15 +90,14 @@ Desktop, `run` and `serve` share one data root per OS account.
 
 | System | Default model directory |
 | --- | --- |
-| macOS | `~/Library/Application Support/boubou/models` |
+| macOS and Linux | `~/.boubou/models` |
 | Windows | `%LOCALAPPDATA%\BouBou\models` |
-| Linux | `$XDG_DATA_HOME/boubou/models` or `~/.local/share/boubou/models` |
 
-The `models` directory holds every model family, saved names, IDs and partial downloads. BouBou verifies files before use. Use `boubou list --pins` and `boubou forget ID` to manage selections. The [local service credentials](../server/README.md#connect-from-the-same-account) live in `serve` beside `models`.
+Paste the path in Finder’s Go to Folder or the File Explorer address bar. Back up only `models`. It holds every model family, saved names, IDs and partial downloads. Keep [service credentials](../server/README.md#connect-from-the-same-account) in `serve` private. BouBou verifies files before use. Use `boubou list --pins` and `boubou forget ID` to manage selections.
 
-For a separate root, set `BOUBOU_HOME` or pass `--cache-dir PATH`. The flag takes precedence. BouBou uses only `models` and `serve` in the selected root for model files and service identity.
+For a separate CLI or service root, set `BOUBOU_HOME` or pass `--cache-dir PATH`. The flag takes precedence. Use the same root for `pull`, `run` and `serve`. Each root has its own `models` and `serve` directories. Desktop uses the account default. Worker memory reservations apply across roots.
 
-On Linux the first write saves the default data root in `~/.local/state/boubou/location`. Later sessions reuse it even if the graphical login and terminal set different XDG directories.
+On Linux a different `XDG_DATA_HOME` at login never changes the store. Use a local account with a writable data directory for service credentials and worker reservations.
 
 ## Run alongside apps
 

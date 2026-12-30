@@ -225,9 +225,12 @@ fn a_sender_already_uploading_receives_the_complete_access_error() {
     let cache = cache();
     let door = offline(&cache);
     let network = at_lan(&cache);
+    let link = &network.links.here;
+    let auth = "Authorization: Bearer wrong\r\n";
+    let reply = send(lan_tls(&cache, link), address(link), "", auth);
+    api_error(&reply, 401, "invalid_api_key");
     fs::remove_dir_all(cache).unwrap();
     let link = &door.links.here;
-    let auth = "Authorization: Bearer wrong\r\n";
     for (query, header, status, code) in [
         ("", auth, 401, "invalid_api_key"),
         ("?key=wrong", auth, 400, "ambiguous_credentials"),
@@ -235,8 +238,5 @@ fn a_sender_already_uploading_receives_the_complete_access_error() {
     ] {
         let reply = send(local_tls(link), address(link), query, header);
         api_error(&reply, status, code);
-    }
-    for host in [address(link), address(&network.links.here)] {
-        api_error(&send(connect(host), host, "", auth), 403, "tls_required");
     }
 }

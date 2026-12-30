@@ -51,6 +51,7 @@ pub(crate) trait Stream: Read + Write + Send {
         self.flush()
     }
 }
+#[cfg(test)]
 impl Stream for TcpStream {}
 impl Stream for StreamOwned<ServerConnection, TcpStream> {
     fn finish(&mut self) -> io::Result<()> {
@@ -566,11 +567,10 @@ fn trusted(peer: IpAddr) -> bool {
     peer.is_loopback() || matches!(peer, IpAddr::V4(ip) if ip.is_private())
 }
 
-/// What the socket and TLS session tell us, independently of any request headers.
+/// Socket addresses are independent of request headers.
 struct Transport {
     peer: IpAddr,
     local: SocketAddr,
-    encrypted: bool,
 }
 
 fn accept(stream: TcpStream, desk: &Arc<Desk>) -> Result<()> {
@@ -579,23 +579,13 @@ fn accept(stream: TcpStream, desk: &Arc<Desk>) -> Result<()> {
     accept_from(stream, peer, local, desk)
 }
 
-/// Takes a new connection as HTTPS or plain HTTP and answers its request.
+/// Only the TLS stream can reach the HTTP parser.
 fn accept_from(stream: TcpStream, peer: IpAddr, local: SocketAddr, desk: &Arc<Desk>) -> Result<()> {
     ensure!(trusted(peer), "Not from here");
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let mut first = [0];
-    ensure!(stream.peek(&mut first)? == 1, "The connection closed");
     let socket = stream.try_clone()?;
-    let transport = Transport {
-        peer,
-        local,
-        encrypted: first[0] == 22,
-    };
-    if !transport.encrypted {
-        // Answer old HTTP clients with the TLS requirement only.
-        return answer(stream, &socket, transport, desk);
-    }
+    let transport = Transport { peer, local };
     let identity = &desk.local;
     #[cfg(unix)]
     let identity = desk
@@ -636,7 +626,7 @@ fn preflight(stream: &mut impl Write, method: &str) -> Result<()> {
 
 /// Handles one request. `socket` is the TCP connection underneath `stream`.
 fn answer(
-    mut stream: impl Stream,
+    mut stream: &mut StreamOwned<ServerConnection, TcpStream>,
     socket: &TcpStream,
     transport: Transport,
     desk: &Desk,
@@ -679,9 +669,6 @@ fn answer(
         query,
         cors: if page { API_CORS } else { "" },
     };
-    if !transport.encrypted {
-        return request.reject(&mut stream, Refusal::TlsRequired);
-    }
     if path == GENERATE || path == "/v1" || path.starts_with("/v1/") {
         if transport.local.ip().is_loopback() && !transport.peer.is_loopback()
             || cfg!(windows) && !access::local_address(parsed.headers, &transport)

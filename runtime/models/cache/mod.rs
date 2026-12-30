@@ -1,5 +1,4 @@
 //! Model files, offline reuse and bounded downloads. Never selects or launches a worker.
-mod account;
 mod download;
 mod integrity;
 pub(crate) mod records;
@@ -8,9 +7,6 @@ use crate::{
     InferenceError, Unavailable,
     activity::{Phase, phase},
 };
-pub use account::account_root;
-#[cfg(target_os = "linux")]
-pub use account::claim;
 use anyhow::{Context, Result, ensure};
 use download::Download;
 pub(crate) use download::abandonable;
@@ -53,6 +49,21 @@ impl Verified {
 }
 
 type Probe<'a> = &'a dyn Fn(&Model, &fs::File) -> Result<()>;
+
+/// All local entry points use the same account directory, regardless of login environment.
+pub fn account_root() -> Result<PathBuf> {
+    #[cfg(windows)]
+    return std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("Cannot locate LocalAppData.")
+        .map(|dir| dir.join("BouBou"));
+    #[cfg(unix)]
+    dirs::home_dir()
+        .filter(|path| path.is_absolute())
+        .context("Cannot locate the home directory.")
+        .map(|dir| dir.join(".boubou"))
+}
 
 pub(super) fn root(cache: &Path) -> PathBuf {
     cache.join("models")

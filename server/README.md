@@ -1,6 +1,6 @@
 # Local API
 
-BouBou serves text and audio on `127.0.0.1:2682`. Your app chooses the model on each request.
+BouBou serves text and audio on `127.0.0.1:2682`. Your app chooses the model on each request. Start with TLS for HTTPS and WSS. Plain HTTP and WebSocket requests receive no HTTP response or upgrade.
 
 ## Start a local server
 
@@ -38,11 +38,14 @@ Read `serve/connection.json` under the [account data directory](../cli/README.md
   "url": "https://127.0.0.1:2682",
   "certificate": "127.0.0.1/certificate.pem",
   "key": "key",
+  "listener": "28a8da69ea7247dfabea91c81947817b",
   "default_serve": true
 }
 ```
 
 Validate the version, loopback address and relative names. Only the CLI uses `default_serve` to check launch options before probing the live API. Read both files beside the record. Trust only this certificate for this address. Send the trimmed key as `Authorization: Bearer <key>` over HTTPS or WSS. Windows requires `Host: 127.0.0.1:PORT` and a matching HTTPS Origin if supplied. On a custom port use the address printed by `boubou serve` and the same two files. It leaves the default record alone.
+
+Read the record before each new call. The `listener` value changes on each start, even when the same certificate and key remain valid. After a change, discard cached readiness, fetch capabilities again and prepare or check the selection before sending content. The listener identifier grants no access.
 
 Disable proxies, redirects and automatic retries. Reload the files on a new connection after rotation. A record can outlive the service. A failed connection never authorizes sending content over plain HTTP or to a different host. Keep the key out of URLs and logs. No system trust changes are needed.
 
@@ -53,19 +56,7 @@ In Bash or zsh, use this helper for the examples below. It passes the header on 
 ```sh
 boubou_api() {
   local root endpoint
-  root=${BOUBOU_HOME:-}
-  if [ -z "$root" ]; then
-    case "$(uname)" in
-      Darwin) root="$HOME/Library/Application Support/boubou" ;;
-      Linux)
-        if [ -f "$HOME/.local/state/boubou/location" ]; then
-          root=$(cat "$HOME/.local/state/boubou/location") || return 1
-        else
-          root="${XDG_DATA_HOME:-$HOME/.local/share}/boubou"
-        fi ;;
-      *) return 1 ;;
-    esac
-  fi
+  root=${BOUBOU_HOME:-"$HOME/.boubou"}
   endpoint=$1
   shift
   printf 'Authorization: Bearer %s\n' "$(cat "$root/serve/key")" |
@@ -109,7 +100,7 @@ A new [GGUF text model](../runtime/models/README.md#gguf-text) may need temporar
 
 ### Standalone check
 
-Run `boubou pull MODEL` on the host with the same `BOUBOU_HOME` or `--cache-dir` as the service. Add `--voice NAME` for a voice other than the default. Post the selection to `/v1/models/check` and require `{"status":"ready"}`. This check never downloads files. Start with `boubou serve --offline` to prevent downloads on content requests too. Windows always serves from local files. See the [CLI guide](../cli/README.md) and [pinned models](../runtime/models/README.md).
+Post the selection to `/v1/models/check`. If files are missing, run the suggested `boubou pull` command under the service account. Use the same `BOUBOU_HOME` or append `--cache-dir "/path/to/store"` for a custom root. For a saved ID, use the requested `--backend` and `--voice`. Pass each label as a single argument. A missing or damaged record needs the original `"@model.json"`. Check again until every requested stage reports `{"status":"ready"}`. This check never downloads files. Start with `boubou serve --offline` to prevent downloads on content requests too. Windows always serves from local files. See the [CLI guide](../cli/README.md) and [pinned models](../runtime/models/README.md).
 
 ## Plain generation
 

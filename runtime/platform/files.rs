@@ -79,8 +79,20 @@ pub fn local(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn check_listing(path: &Path) -> Result<()> {
+fn extended_name(path: &Path) -> Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
+    // Win32 needs an extended absolute drive path even when Rust's file APIs work.
+    let mut name: Vec<_> = r"\\?\"
+        .encode_utf16()
+        .chain(path.as_os_str().encode_wide())
+        .collect();
+    ensure!(!name.contains(&0), "Invalid file name");
+    name.push(0);
+    Ok(name)
+}
+
+#[cfg(windows)]
+fn check_listing(path: &Path) -> Result<()> {
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
@@ -88,11 +100,7 @@ fn check_listing(path: &Path) -> Result<()> {
 
     // RECALL_ON_OPEN is only reported during enumeration. Even symlink_metadata
     // opens a handle, so check the listing first, including for the index.
-    let wide: Vec<_> = r"\\?\"
-        .encode_utf16()
-        .chain(path.as_os_str().encode_wide())
-        .chain([0])
-        .collect();
+    let wide = extended_name(path)?;
     let mut data = WIN32_FIND_DATAW::default();
     // SAFETY: wide is a terminated absolute drive path and data is writable.
     let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };

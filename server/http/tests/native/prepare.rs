@@ -270,7 +270,11 @@ fn a_check_verifies_the_named_files_and_changes_nothing() {
             (&error["param"], &error["code"]),
             (&json!(param), &json!(code))
         );
-        let pull = format!("boubou pull {RECOGNIZER} ");
+        let pull = format!("boubou pull {RECOGNIZER} --backend whisper.cpp");
+        if code == "missing_files" {
+            assert!(reply.contains("BOUBOU_HOME or --cache-dir"));
+            assert!(!reply.contains(&cache.display().to_string()));
+        }
         let staged = error["message"].as_str().unwrap().contains(&pull);
         assert_eq!(staged, code == "missing_files", "{reply}");
     }
