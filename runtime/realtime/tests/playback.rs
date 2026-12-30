@@ -760,3 +760,52 @@ fn cancelling_an_unread_end_excludes_the_resampler_tail() {
         assert_eq!(*audio_end_ms, (sent as u64).div_ceil(16));
     });
 }
+
+#[test]
+fn a_mid_passage_report_uses_the_real_duration_when_it_becomes_known() {
+    let d = Driver::new(all());
+    let line = "Alpha beta gamma delta.";
+    let events = d.send(reply(json!({"say":line,"after":d.session.position()})));
+    let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+    let (voice, _) = d.voice();
+    d.finish(&voice, ResultPart::Pcm(vec![1; 48000]));
+    d.send(report(&item, Heard::Millis(2000)));
+    let events = d.speak(&voice, vec![1; 48000]);
+    assert_eq!(done(&events, Status::Completed), "Alpha beta");
+    let position = d.session.position();
+    d.send(report(&item, Heard::Millis(2000)));
+    assert_eq!(d.session.position(), position);
+    let (_, p) = d.continuation();
+    assert_eq!(contents(&p), ["Alpha beta"]);
+}
+
+#[test]
+fn a_playback_report_freezes_the_words_without_moving_the_next_passage() {
+    for more in [true, false] {
+        let d = Driver::new(all());
+        d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+        let line = d.open(Some(&d.session.position()));
+        let events = d.send(fragment(&line, Some("Alpha beta gamma delta. ")));
+        let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+        d.speak(&d.voice().0, vec![1; if more { 24000 } else { 300 }]);
+        let events = d.send(report(&item, Heard::Millis(u64::MAX)));
+        let heard = one!(events, Output::Truncated { text, .. } => text.clone());
+        assert_eq!(heard, "Alpha beta gamma delta.");
+        if more {
+            d.send(fragment(
+                &line,
+                Some("I am here to tell you what happened today. "),
+            ));
+            d.speak(&d.voice().0, vec![1; 300]);
+        }
+        let events = d.send(fragment(&line, None));
+        let answer = done(&events, Status::Completed);
+        if more {
+            let events = d.send(report(&item, Heard::Millis(1000)));
+            one!(events, Output::Truncated { text, .. } => assert_eq!(text, &heard));
+        }
+        assert_eq!(answer, heard);
+        let (_, prompt) = d.continuation();
+        assert_eq!(contents(&prompt), [heard.as_str()]);
+    }
+}

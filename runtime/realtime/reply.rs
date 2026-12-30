@@ -24,8 +24,6 @@ pub(super) struct Reply {
     boundary: Sentence,
     pub playback: Playback,
     convert: Downsample,
-    // Playback reports can shorten the delivered prefix, not the converter's input.
-    passage_start: usize,
     // Keep the exact frame count at receipt. A rounded full-drain report
     // must never claim samples emitted after it arrived.
     pub heard: Option<(Heard, usize)>,
@@ -71,7 +69,6 @@ impl Reply {
             },
             settings,
             convert: Downsample::default(),
-            passage_start: 0,
             heard: None,
             caption_receipt: None,
         }
@@ -103,8 +100,36 @@ impl Reply {
         self.generation.is_none() && self.finish.is_none()
     }
 
-    /// Fix each passage's end before estimating the words heard in a cut.
-    pub fn settle(&mut self) {
+    /// Estimate a live cut without moving any completed sentence boundary.
+    pub fn report(&mut self, heard: Heard) -> (String, u64) {
+        let (frames, ms) = self.playback.offset(heard).unwrap();
+        // The last delivered frame can precede the converter's tail.
+        // Only a fully played, finished passage has a known text boundary.
+        self.playback.prefix = if frames != 0
+            && frames == self.playback.samples
+            && self.synthesis.is_none()
+            && self.speech_error.is_none()
+        {
+            self.sent
+        } else {
+            0
+        };
+        if self.synthesis.is_some() {
+            self.playback.unfinished();
+        }
+        self.heard = Some((heard, frames));
+        (self.heard_text(frames), ms)
+    }
+
+    fn heard_text(&self, frames: usize) -> String {
+        if self.playback.prefix != 0 {
+            self.text[..self.playback.prefix].trim().to_owned()
+        } else {
+            self.playback.heard(frames)
+        }
+    }
+
+    fn settle(&mut self) {
         // The rate converter can still hold the end of a drained passage.
         // A speech failure already flushed it and estimated the last one.
         if self.speech_error.is_none() {
@@ -153,7 +178,6 @@ impl Reply {
                     break;
                 };
                 self.synthesis = Some(ticket);
-                self.passage_start = self.convert.boundary(self.playback.samples);
                 // A heading containing only symbols consumes no speech
                 // job. Keep it with the first sentence for a full drain.
                 let source = if self.playback.sentences.is_empty() {
@@ -472,7 +496,8 @@ impl State {
             }
             ResultPart::Spoken => {
                 let end = r.convert.boundary(r.playback.samples);
-                if end == r.passage_start {
+                let before = r.playback.sentences.iter().rev().nth(1).map_or(0, |s| s.1);
+                if end == before {
                     r.speech_error = Some("inference_failed");
                 } else {
                     r.synthesis = None;
@@ -610,7 +635,7 @@ impl State {
                 } else {
                     r.playback.samples
                 };
-                r.text = r.playback.heard(frames);
+                r.text = r.heard_text(frames);
                 if let Some(answer) = &mut item {
                     answer.set_transcript(r.text.clone());
                 }
