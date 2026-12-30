@@ -231,7 +231,7 @@ impl Template {
         }
         let (controls, channels) = controls(&sample, tokens)?;
         // The isolated probe must reject an ambiguous default before publication.
-        output::prefill(&rendered[start..], &channels)?;
+        output::prefill(&rendered[start..], &controls, &channels)?;
         Ok((
             Self {
                 format,

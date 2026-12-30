@@ -29,6 +29,8 @@ impl std::fmt::Display for AmbiguousReasoning {
     }
 }
 
+impl std::error::Error for AmbiguousReasoning {}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prompt {
     pub messages: Vec<Value>,

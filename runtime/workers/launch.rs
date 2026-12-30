@@ -379,7 +379,7 @@ fn banner(
                     .context("The installed reader rejected the GGUF or its chat template");
             }
             if reply == llama::PROBE_AMBIGUOUS {
-                return Err(Incompatible).context(llama::AmbiguousReasoning);
+                return Err(llama::AmbiguousReasoning).context(Incompatible);
             }
             if llama::PROBE_INVALID.starts_with(&reply)
                 || llama::PROBE_AMBIGUOUS.starts_with(&reply)

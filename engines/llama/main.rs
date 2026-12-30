@@ -38,18 +38,24 @@ fn main() -> std::process::ExitCode {
         } else {
             None
         };
+        let text = expected
+            .as_ref()
+            .is_some_and(|(kind, _)| matches!(kind.as_str(), "text" | "probe"));
+        if text {
+            let version: u32 = args
+                .next()
+                .context("Missing text reader version")?
+                .parse()?;
+            anyhow::ensure!(
+                version == protocol::TEXT_VERSION,
+                "Incompatible text reader"
+            );
+        }
         let path = worker::asset(&mut args, false)?.0;
         anyhow::ensure!(args.next().is_none(), "Unexpected generation resource");
         let reader = if let Some((kind, variant)) = expected {
             let mut file = std::fs::File::open(&path)?;
-            if matches!(kind.as_str(), "text" | "probe") {
-                anyhow::ensure!(
-                    args.next()
-                        .context("Missing text reader version")?
-                        .parse::<u32>()?
-                        == protocol::TEXT_VERSION,
-                    "Incompatible text reader"
-                );
+            if text {
                 let layout = gguf::layout(&mut file)?;
                 anyhow::ensure!(
                     !cuda && layout.context == maximum && layout == gguf::Layout::parse(&variant)?,

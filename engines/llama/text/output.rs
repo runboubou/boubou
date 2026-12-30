@@ -24,18 +24,34 @@ pub(in crate::model) struct Output {
     assistant: Option<String>,
 }
 
-pub(super) fn prefill(prefix: &str, channels: &[Channel]) -> Result<Option<&'static str>> {
+fn head(open: &str) -> &str {
+    open.split_inclusive('>').next().unwrap()
+}
+
+pub(super) fn prefill(
+    prefix: &str,
+    controls: &AhoCorasick,
+    channels: &[Channel],
+) -> Result<Option<&'static str>> {
+    use crate::protocol::AmbiguousReasoning;
     let mut hidden = None;
-    for &channel in CHANNELS {
-        let (open, close) = channel;
-        if prefix
-            .rsplit_once(open)
-            .is_some_and(|(_, tail)| !tail.contains(close))
-        {
-            ensure!(channel != TOOL_CALL, "Tools unavailable");
+    for &(open, close) in CHANNELS {
+        let first = head(open);
+        let Some((_, tail)) = prefix.rsplit_once(first) else {
+            continue;
+        };
+        let rest = &open[first.len()..];
+        if !tail.starts_with(rest) {
+            // A template may leave a reserved composite header half written.
             ensure!(
-                hidden.is_none() && channels.contains(&channel),
-                crate::protocol::AmbiguousReasoning
+                !rest.starts_with(tail) || !is_control(controls, first.as_bytes()),
+                AmbiguousReasoning
+            );
+        } else if !tail.contains(close) {
+            ensure!((open, close) != TOOL_CALL, "Tools unavailable");
+            ensure!(
+                hidden.is_none() && channels.contains(&(open, close)),
+                AmbiguousReasoning
             );
             hidden = Some(close);
         }
@@ -46,7 +62,7 @@ pub(super) fn prefill(prefix: &str, channels: &[Channel]) -> Result<Option<&'sta
 impl Output {
     pub(super) fn new(prefix: &str, controls: &AhoCorasick, channels: &[Channel]) -> Result<Self> {
         // A request can select a different prefix from the startup probe.
-        let hidden = prefill(prefix, channels)?;
+        let hidden = prefill(prefix, controls, channels)?;
         // Only recognize an assistant header that the template just used
         // as one control. A fragment of a multi-token header is ambiguous.
         // A template can put a thought immediately after the header.
@@ -112,14 +128,11 @@ impl Output {
         if !self.header.is_empty() {
             // A reserved opener may be followed by a channel name and a
             // second reserved token, e.g. <|channel|>analysis<|message|>.
-            if control {
-                if self.header != text || !text.starts_with('<') {
-                    return Ok(Some(Finish::Invalid));
-                }
-                self.header = "";
-            } else if !text.contains('<') && self.header.starts_with(text) {
+            if !text.contains('<') && self.header.starts_with(text) {
                 self.header = &self.header[text.len()..];
-            } else if !self.header.contains('<') && text.starts_with(self.header) {
+            } else if (control && self.header == text)
+                || (!control && !self.header.contains('<') && text.starts_with(self.header))
+            {
                 self.header = "";
             } else {
                 return Ok(Some(Finish::Invalid));
@@ -131,11 +144,12 @@ impl Output {
                 }
                 self.hidden = None;
             } else if self.visible && self.newline && self.assistant.as_deref() == Some(text) {
+                self.pending.clear();
                 return Ok(Some(Finish::Stop));
             } else if let Some(&(open, close)) = self
                 .channels
                 .iter()
-                .find(|&&(open, _)| open == text || open.split_inclusive('>').next() == Some(text))
+                .find(|&&(open, _)| open == text || head(open) == text)
             {
                 if (open, close) == TOOL_CALL {
                     return Ok(Some(Finish::Invalid));
@@ -192,7 +206,7 @@ mod tests {
             let mut answer = String::new();
             for &(attr, piece) in pieces {
                 if let Some(stop) = self.feed(attr, piece.as_bytes(), &mut answer)? {
-                    return Ok((stop, answer));
+                    return Ok((self.finish(stop), answer));
                 }
             }
             Ok((self.finish(Finish::Stop), answer))
@@ -338,10 +352,24 @@ mod tests {
     }
 
     #[test]
+    fn partial_channel_prefills_cannot_publish_an_unmarked_continuation() {
+        for prefix in ["<|channel>", "<|channel|>ana"] {
+            let source = format!("{{{{ messages[0].content }}}} assistant:{prefix}");
+            let tokens = [
+                (Control, "</s>"),
+                (Control, "<|channel>"),
+                (Control, "<|channel|>"),
+            ];
+            assert!(with_tokens(&source, &tokens).is_err());
+            assert!(template(&source).is_ok());
+        }
+    }
+
+    #[test]
     fn composite_headers_require_the_actual_control_tokens() -> Result<()> {
         for attr in [Control, UserDefined] {
             let chat = with_tokens(
-                "{{ messages[0].content }} assistant:",
+                "{{ messages[0].content }} assistant:<|channel>thought<channel|>",
                 &[
                     (Control, "</s>"),
                     (attr, "<|channel|>"),
@@ -349,6 +377,7 @@ mod tests {
                     (attr, "<|end|>"),
                     (attr, "<|channel>"),
                     (attr, "<channel|>"),
+                    (attr, "thought"),
                 ],
             )?;
             let request = prompt(vec![json!({"role":"user","content":"Go."})]);
@@ -362,7 +391,7 @@ mod tests {
                 (attr, "<|end|>"),
                 (Normal, "Blue"),
                 (attr, "<|channel>"),
-                (Normal, "thought\n"),
+                (attr, "thought"),
                 (Normal, "private"),
                 (attr, "<channel|>"),
                 (Normal, " sky"),

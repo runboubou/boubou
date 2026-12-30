@@ -69,11 +69,10 @@ fn read(root: &Path, id: &str) -> Result<(Record, bool)> {
     let path = location(root, id)?;
     let read = || -> Result<(Record, bool)> {
         let mut bytes = Vec::new();
-        let limit = MAX_RECORD + br#","gguf_probe":4294967295"#.len();
         download::open(&path)?
-            .take(limit as u64 + 1)
+            .take(MAX_RECORD as u64 + 1)
             .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= limit, "Oversized local record");
+        ensure!(bytes.len() <= MAX_RECORD, "Oversized local record");
         let Stored { record, gguf_probe } = serde_json::from_slice(&bytes)?;
         ensure!(record.id == id, "The record belongs to another model");
         let current = gguf_probe == Stored::probe(&record)?;
