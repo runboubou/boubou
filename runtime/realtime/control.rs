@@ -201,9 +201,7 @@ impl State {
                     return;
                 }
                 Heard::Samples(_) | Heard::Millis(_) => {
-                    if r.synthesis.is_some() {
-                        r.playback.unfinished();
-                    }
+                    r.settle();
                     let (frames, ms) = r.playback.offset(heard).unwrap();
                     r.heard = Some((heard, frames));
                     r.playback.explicit_stop |= stopped;

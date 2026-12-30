@@ -24,6 +24,8 @@ pub(super) struct Reply {
     boundary: Sentence,
     pub playback: Playback,
     convert: Downsample,
+    // Playback reports can shorten the delivered prefix, not the converter's input.
+    passage_start: usize,
     // Keep the exact frame count at receipt. A rounded full-drain report
     // must never claim samples emitted after it arrived.
     pub heard: Option<(Heard, usize)>,
@@ -69,6 +71,7 @@ impl Reply {
             },
             settings,
             convert: Downsample::default(),
+            passage_start: 0,
             heard: None,
             caption_receipt: None,
         }
@@ -93,6 +96,25 @@ impl Reply {
 
     pub fn ready(&self) -> bool {
         self.finish.is_some() && self.synthesis.is_none()
+    }
+
+    // The app still owes words. No generation job will supply them.
+    fn open(&self) -> bool {
+        self.generation.is_none() && self.finish.is_none()
+    }
+
+    /// Fix each passage's end before estimating the words heard in a cut.
+    pub fn settle(&mut self) {
+        // The rate converter can still hold the end of a drained passage.
+        // A speech failure already flushed it and estimated the last one.
+        if self.speech_error.is_none() {
+            for (_, end) in &mut self.playback.sentences {
+                *end = (*end).min(self.playback.samples);
+            }
+        }
+        if self.synthesis.is_some() {
+            self.playback.unfinished();
+        }
     }
 
     fn stage(&mut self, state: &State) -> Result<(), Status> {
@@ -131,6 +153,7 @@ impl Reply {
                     break;
                 };
                 self.synthesis = Some(ticket);
+                self.passage_start = self.convert.boundary(self.playback.samples);
                 // A heading containing only symbols consumes no speech
                 // job. Keep it with the first sentence for a full drain.
                 let source = if self.playback.sentences.is_empty() {
@@ -210,7 +233,7 @@ impl State {
         &mut self,
         request: Option<String>,
         settings: Settings,
-        text: String,
+        text: Say,
         isolated: bool,
         metadata: Value,
     ) {
@@ -222,33 +245,49 @@ impl State {
             (!isolated).then(|| self.history.answer_turn()),
             metadata,
         );
-        reply.finish = Some(Finish::Stop);
-        if reply.settings.audio {
-            reply.sent = text.len();
-            reply.playback.sentences.push((text.clone(), 0));
-        }
-        let bytes = if !isolated && self.models.llm.is_some() {
-            Item::answer(
-                reply.item.clone(),
-                text.clone(),
-                reply.settings.audio,
-                Status::Completed,
-            )
-            .bytes()
-        } else {
-            0
+        let stored = !isolated && self.models.llm.is_some();
+        let (bytes, source) = match &text {
+            Say::Text(text) => {
+                reply.finish = Some(Finish::Stop);
+                if reply.settings.audio {
+                    reply.sent = text.len();
+                    reply.playback.sentences.push((text.clone(), 0));
+                }
+                let bytes = if stored {
+                    Item::answer(
+                        reply.item.clone(),
+                        text.clone(),
+                        reply.settings.audio,
+                        Status::Completed,
+                    )
+                    .bytes()
+                } else {
+                    0
+                };
+                let source = if reply.settings.audio {
+                    reply.playback.bytes()
+                } else {
+                    0
+                };
+                reply.reserved = bytes + source;
+                (bytes, source)
+            }
+            Say::Stream if stored => (reply.reserved, 0),
+            // Only stored passages are checked as they arrive. Admit the
+            // longest line now, at worst one passage per character.
+            Say::Stream => (
+                0,
+                reply.playback.bytes()
+                    + crate::models::MAX_INPUT_CHARS * (4 + std::mem::size_of::<(String, usize)>()),
+            ),
         };
-        let source = if reply.settings.audio {
-            reply.playback.bytes()
-        } else {
-            0
-        };
-        reply.reserved = bytes + source;
         let Some(skip) = self.output_room(bytes, source, &reply) else {
             self.refuse(reply.request, "input_too_long", "response.say");
             return;
         };
-        if reply.settings.audio {
+        if let Say::Text(text) = &text
+            && reply.settings.audio
+        {
             let Ok(ticket) = self.jobs.submit(Work::Speak(
                 reply.settings.voice.clone().unwrap(),
                 reply.settings.reply_language.map(|(code, _)| code),
@@ -263,8 +302,50 @@ impl State {
             self.advance_history(skip);
         }
         self.created(&reply);
-        self.delta(&mut reply, text);
+        if let Say::Text(text) = text {
+            self.delta(&mut reply, text);
+        }
         self.reply = Some(reply);
+    }
+
+    /// Append to the open line or end it. A fragment for any other target
+    /// leaves the active reply alone.
+    pub(super) fn say(
+        &mut self,
+        request: Option<String>,
+        response_id: Option<String>,
+        text: Result<Option<String>, ()>,
+    ) {
+        let Some(mut r) = self
+            .reply
+            .take_if(|r| r.open() && response_id.as_ref().is_none_or(|id| *id == r.info.id))
+        else {
+            let code = if response_id.is_some() {
+                "response_not_found"
+            } else {
+                "invalid_request"
+            };
+            self.refuse(request, code, "response_id");
+            return;
+        };
+        let code = match text {
+            Ok(Some(text)) => {
+                let chars = |s: &str| s.chars().count();
+                if chars(&r.leading) + chars(&r.text) + chars(&text)
+                    <= crate::models::MAX_INPUT_CHARS
+                {
+                    self.write(&mut r, text);
+                    return self.proceed(r);
+                }
+                "input_too_long"
+            }
+            Ok(None) if !r.text.is_empty() => {
+                r.finish = Some(Finish::Stop);
+                return self.proceed(r);
+            }
+            _ => "invalid_request",
+        };
+        self.finish(r, Status::Failed(code), vec![]);
     }
 
     fn created(&mut self, reply: &Reply) {
@@ -295,6 +376,23 @@ impl State {
             );
         }
         r.text.push_str(&text);
+        // Small fragments must not fill the queue of a reader that is busy.
+        if let Some(Event {
+            kind:
+                Output::Delta {
+                    item_id,
+                    text: unsent,
+                    audio,
+                    ..
+                },
+            ..
+        }) = self.events.back_mut()
+            && *item_id == r.item
+            && *audio == r.settings.audio
+        {
+            unsent.push_str(&text);
+            return;
+        }
         self.emit(
             r.request.clone(),
             Output::Delta {
@@ -328,6 +426,22 @@ impl State {
         );
     }
 
+    fn write(&mut self, r: &mut Reply, text: String) {
+        // Wait for a speakable word before opening an audio item.
+        if r.settings.audio && r.text.is_empty() && !text.contains(char::is_alphanumeric) {
+            r.leading.push_str(&text);
+        } else {
+            let leading = std::mem::take(&mut r.leading);
+            // A supplied line keeps even a whitespace-only first fragment.
+            let text = if leading.is_empty() || (!r.open() && leading.trim().is_empty()) {
+                text
+            } else {
+                leading + &text
+            };
+            self.delta(r, text);
+        }
+    }
+
     pub(super) fn progress(&mut self, mut r: Reply, source: &Arc<AtomicBool>, part: ResultPart) {
         match part {
             ResultPart::Text(delta) => {
@@ -335,16 +449,7 @@ impl State {
                     self.finish(r, Status::Failed("input_too_long"), vec![]);
                     return;
                 }
-                // Wait for a speakable word before opening an audio item.
-                if r.settings.audio && r.text.is_empty() && !delta.contains(char::is_alphanumeric) {
-                    r.leading.push_str(&delta);
-                } else {
-                    if !r.leading.is_empty() {
-                        let prefix = std::mem::take(&mut r.leading);
-                        self.delta(&mut r, prefix);
-                    }
-                    self.delta(&mut r, delta);
-                }
+                self.write(&mut r, delta);
             }
             ResultPart::Finished(finish) => {
                 r.generation = None;
@@ -367,8 +472,7 @@ impl State {
             }
             ResultPart::Spoken => {
                 let end = r.convert.boundary(r.playback.samples);
-                let before = r.playback.sentences.iter().rev().nth(1).map_or(0, |s| s.1);
-                if end == before {
+                if end == r.passage_start {
                     r.speech_error = Some("inference_failed");
                 } else {
                     r.synthesis = None;
@@ -383,26 +487,26 @@ impl State {
                 return;
             }
         }
+        self.proceed(r);
+    }
+
+    fn proceed(&mut self, mut r: Reply) {
         if let Err(status) = r.stage(self) {
             self.finish(r, status, vec![]);
             return;
         }
-        if r.settings.audio && (r.ready() || r.speech_error.is_some()) {
+        if r.settings.audio && r.speech_error.is_some() {
             // Drain the resampler before estimating an unfinished sentence.
             // Its lookahead can still include the end of the previous one.
             let tail = r.convert.finish();
             self.audio_delta(&mut r, tail);
             if r.synthesis.take().is_some() {
                 r.playback.unfinished();
-            } else if r.speech_error.is_none()
-                && let Some(last) = r.playback.sentences.last_mut()
-            {
-                last.1 = r.playback.samples;
             }
         }
         // Only keep a running generation if it can still propose tools.
         if let Some(code) = r.speech_error
-            && (r.settings.tools.is_empty() || r.settings.choice == "none")
+            && (r.open() || r.settings.tools.is_empty() || r.settings.choice == "none")
         {
             self.finish(r, Status::SpeechFailed(code), vec![]);
             return;
@@ -411,6 +515,17 @@ impl State {
     }
 
     pub(super) fn complete(&mut self, mut r: Reply) {
+        // An end message can arrive while the player is blocked. Only
+        // count the converter's tail when the reader can take it.
+        if r.settings.audio && r.speech_error.is_none() {
+            let tail = r.convert.finish();
+            if !tail.is_empty() {
+                self.audio_delta(&mut r, tail);
+                r.playback.sentences.last_mut().unwrap().1 = r.playback.samples;
+                self.reply = Some(r);
+                return;
+            }
+        }
         // The player may have switched to captions while generation was running.
         let status = match r.speech_error {
             Some(code) if r.settings.audio => Status::SpeechFailed(code),
@@ -477,9 +592,7 @@ impl State {
             .then(|| Item::answer(r.item.clone(), r.text.clone(), r.settings.audio, status));
         let bytes = item.as_ref().map_or(0, Item::bytes);
         if r.settings.audio && has_item {
-            if r.synthesis.is_some() {
-                r.playback.unfinished();
-            }
+            r.settle();
             if status != Status::Completed || r.heard.is_some() {
                 r.playback.paused = status == Status::Cancelled
                     && r.heard.is_none()

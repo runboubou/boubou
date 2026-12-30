@@ -32,6 +32,11 @@ pub enum Command {
         after: Option<String>,
     },
     Reply(Response),
+    /// Supply more text for an open line. None seals the line.
+    Say {
+        response_id: String,
+        text: Option<String>,
+    },
     Cancel {
         target: Option<Target>,
         stopped: Option<bool>,
@@ -49,11 +54,12 @@ pub enum Command {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub enum InvalidInput {
     User,
     Append,
     Commit,
+    Say(Option<String>),
 }
 
 #[derive(Debug)]

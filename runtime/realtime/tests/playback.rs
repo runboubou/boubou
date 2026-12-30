@@ -326,6 +326,7 @@ fn leading_symbols_survive_a_full_drain_without_invalidating_dependent_work() {
     let d = Driver::new(all());
     let (g, _) = d.begin(json!({"user_text":"question"}));
     let text = "😊\n\nHello.";
+    assert!(d.finish(&g, ResultPart::Text("\n ".into())).is_empty());
     let events = d.finish(&g, ResultPart::Text(text.into()));
     let item = one!(events,Output::Delta{item_id,..}=>item_id.clone());
     d.finish(&g, ResultPart::Finished(Finish::Stop));
@@ -647,4 +648,115 @@ fn sixteen_khz_sentence_boundaries_include_the_resampler_lookahead() {
             expected
         );
     }
+}
+
+#[test]
+fn fragments_and_cancel_pass_queued_edits_and_history_keeps_the_heard_prefix() {
+    for cancel in [false, true] {
+        let d = Driver::new(all());
+        d.insert("question");
+        let line = d.open(Some(&d.session.position()));
+        assert!(d.send(record("next")).is_empty());
+        let queued = reply(json!({"conversation":"none","say":{"stream":true}}));
+        assert!(d.submit("queued", queued).is_empty());
+
+        let events = d.send(fragment(&line, Some("Alpha beta gamma delta. ")));
+        let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+        d.speak(&d.voice().0, vec![1; 48000]);
+        let (last, status) = if cancel {
+            let target = Some(Target::Response(line.clone()));
+            let stopped = Some(false);
+            (Command::Cancel { target, stopped }, Status::Cancelled)
+        } else {
+            (fragment(&line, None), Status::Completed)
+        };
+        done(&d.send(last), status);
+
+        let events = d.count(20);
+        recorded(&events);
+        let next = created(&events);
+        d.send(fragment(&next, Some("Aside")));
+        d.send(fragment(&next, None));
+        let events = d.speak(&d.voice().0, vec![1; 2400]);
+        assert_eq!(done(&events, Status::Completed), "Aside");
+
+        d.send(report(&item, Heard::Samples(24000)));
+        let (_, p) = d.begin(json!({}));
+        assert_eq!(contents(&p), ["question", "Alpha beta", "next"]);
+    }
+}
+
+#[test]
+fn reporting_playback_cannot_hide_a_silent_second_passage() {
+    let d = Driver::new(all());
+    d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+    let line = d.open(None);
+    let events = d.send(fragment(&line, Some("First. Second.")));
+    let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+    d.send(fragment(&line, None));
+    d.speak(&d.voice().0, vec![1; 24000]);
+    d.send(report(&item, Heard::Samples(100)));
+    let events = d.finish(&d.voice().0, ResultPart::Spoken);
+    done(&events, Status::SpeechFailed("inference_failed"));
+}
+
+#[test]
+fn a_pause_between_fragments_keeps_sixteen_khz_audio_continuous() {
+    let samples = |events: Vec<Event>| -> Vec<i16> {
+        let pcm = events.into_iter().filter_map(|e| match e.kind {
+            Output::Audio { pcm, .. } => Some(pcm),
+            _ => None,
+        });
+        pcm.flatten().collect()
+    };
+    let d = Driver::new(all());
+    d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+    let pcm: Vec<i16> = (0..24000).map(|i| i % 50 * 400).collect();
+    d.send(reply(json!({"conversation":"none","say":"First. Second."})));
+    let (voice, _) = d.voice();
+    let mut whole = d.finish(&voice, ResultPart::Pcm(pcm.clone()));
+    whole.extend(d.speak(&voice, pcm.clone()));
+
+    let line = d.open(None);
+    let mut events = Vec::new();
+    for text in ["First. ", "Second. "] {
+        d.send(fragment(&line, Some(text)));
+        events.extend(d.speak(&d.voice().0, pcm.clone()));
+    }
+    events.extend(d.send(fragment(&line, None)));
+    assert_eq!(done(&events, Status::Completed), "First. Second. ");
+    assert_eq!(samples(events), samples(whole));
+
+    // The converter still holds this passage's tail when the player reports.
+    let line = d.open(None);
+    let events = d.send(fragment(&line, Some("Alpha. ")));
+    let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+    d.speak(&d.voice().0, pcm);
+    let events = d.send(report(&item, Heard::Samples(u64::MAX)));
+    one!(events, Output::Truncated { text, .. } => assert_eq!(text, "Alpha."));
+}
+
+#[test]
+fn cancelling_an_unread_end_excludes_the_resampler_tail() {
+    let d = Driver::new(all());
+    d.update(json!({"audio":{"output":{"format":{"rate":16000}}}}));
+    let line = d.open(None);
+    let events = d.send(fragment(&line, Some("Alpha. ")));
+    let item = one!(events, Output::Announced { item_id, .. } => item_id.clone());
+    let events = d.speak(&d.voice().0, vec![1; 24000]);
+    let sent = one!(events, Output::Audio { pcm, .. } => pcm.len());
+    assert!(sent < 16000);
+    d.session.send(None, fragment(&line, None)).unwrap();
+    let events = d.cancel();
+    done(&events, Status::Cancelled);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, Output::Audio { .. }))
+    );
+    let events = d.send(report(&item, Heard::Samples(sent as u64)));
+    one!(events, Output::Truncated { text, audio_end_ms, .. } => {
+        assert_eq!(text, "Alpha.");
+        assert_eq!(*audio_end_ms, (sent as u64).div_ceil(16));
+    });
 }

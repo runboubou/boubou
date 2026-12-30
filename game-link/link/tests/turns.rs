@@ -402,6 +402,9 @@ fn a_refusal_cannot_consume_a_source_or_cut_independent_output() {
     assert_eq!(record(&invalid, 6, "done")["field"], "llm");
     assert_eq!(invalid["state"]["position"], position);
     assert_eq!(invalid["state"]["foreground"], 1);
+    let stream =
+        c.send(json!({"seq":7,"type":"reply","response":{"after":position,"say":{"stream":true}}}));
+    assert_eq!(record(&stream, 7, "done")["field"], "say");
     assert!(c.player.playing());
     assert_eq!(c.player.cuts, 0);
 }

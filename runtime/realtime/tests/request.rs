@@ -147,6 +147,10 @@ fn invalid_forms_cannot_retain_system_instructions_or_mix_prompt_sources() {
         json!({"say":"line","after":"p","instructions":"hidden"}),
         json!({"say":"line","after":"p","temperature":1.0}),
         json!({"say":"line","after":"p","conversation":"none"}),
+        json!({"say":{"stream":true}}),
+        json!({"say":{"stream":false},"after":"p"}),
+        json!({"say":{"stream":true,"text":"x"},"after":"p"}),
+        json!({"say":{"stream":true},"after":"p","tools":[]}),
     ] {
         assert!(Response::try_from(raw.clone()).is_err(), "{raw}");
     }
@@ -331,6 +335,11 @@ fn missing_stages_are_checked_per_request_and_captions_have_no_speech_limit() {
     let settings = d.update(json!({"reply_language":"EN","audio":{"output":{"voice":"marius"}}}));
     assert_eq!(settings["reply_language"], "en");
     assert_eq!(settings["audio"]["output"]["voice"], "marius");
+    let silent = json!({"conversation":"none","say":{"stream":true},"output_modalities":["text"]});
+    assert_eq!(
+        error(&d.send(reply(silent))),
+        ("invalid_value", "response.output_modalities")
+    );
     assert_eq!(error(&d.send(Command::Transcribe(vec![1; 512]))).1, "stt");
     let after = d.session.position();
     for options in [
@@ -458,4 +467,194 @@ fn recording_a_delivered_answer_closes_the_unanswered_question() {
     assert_eq!(error(&d.send(reply(json!({})))).1, "response.after");
     let (_, prompt) = d.continuation();
     assert_eq!(contents(&prompt), ["question", "answer"]);
+}
+
+#[test]
+fn streaming_support_follows_the_voice_and_ignores_the_current_modality() {
+    for (voice, incremental) in [("pocket-tts:english_2026-10", true), ("kokoro:82m", false)] {
+        let d = Driver::new(Selection::resolve([("tts", voice)]).unwrap());
+        for modality in ["text", "audio"] {
+            let settings = d.update(json!({"output_modalities":[modality]}));
+            assert_eq!(settings["streaming"], json!({"say":true,"tts":incremental}));
+        }
+    }
+}
+
+#[test]
+fn ready_passages_play_before_the_writer_ends_without_a_language_model() {
+    let d = Driver::new(Selection::resolve([("tts", "pocket-tts:english_2026-10")]).unwrap());
+    let line = d.open(None);
+    let mut events = Vec::new();
+    for waiting in ["The train leaves at 3", "."] {
+        events.extend(d.send(fragment(&line, Some(waiting))));
+        d.idle();
+    }
+    events.extend(d.send(fragment(&line, Some("15. Please "))));
+    let (first, text) = d.voice();
+    assert_eq!(text, "The train leaves at 3.15.");
+    let audio = d.finish(&first, ResultPart::Pcm(vec![1; 2400]));
+    one!(audio, Output::Audio { response_id, .. } => assert_eq!(*response_id, line));
+    events.extend(d.send(fragment(&line, Some("take your seat"))));
+    events.extend(d.finish(&first, ResultPart::Spoken));
+    d.idle();
+
+    events.extend(d.send(fragment(&line, None)));
+    let (last, text) = d.voice();
+    assert_eq!(text, "Please take your seat");
+    for late in [Some("again"), None] {
+        assert_eq!(
+            error(&d.send(fragment(&line, late))),
+            ("response_not_found", "response_id")
+        );
+    }
+    assert!(!last.cancelled());
+    events.extend(d.speak(&last, vec![1; 2400]));
+    one!(events, Output::Announced { response_id, audio: true, .. } => assert_eq!(*response_id, line));
+    assert_eq!(
+        done(&events, Status::Completed),
+        "The train leaves at 3.15. Please take your seat"
+    );
+}
+
+#[test]
+fn fragment_boundaries_never_change_the_words_or_spoken_passages() {
+    let text = "  😊 Dr. Lee paid $3.50 for tea.\nReady? 你好。再见！ Take your seat";
+    let chars: Vec<_> = text.chars().collect();
+    for size in [1, 3, chars.len()] {
+        let d = Driver::new(all());
+        let before = d.session.position();
+        let line = d.open(None);
+        let mut events = Vec::new();
+        let mut passages = Vec::new();
+        let fragments = chars
+            .chunks(size)
+            .map(|c| Some(c.iter().collect::<String>()));
+        for part in fragments.chain([Some(String::new()), None]) {
+            events.extend(d.send(fragment(&line, part.as_deref())));
+            while let Some((voice, Work::Speak(_, _, passage))) = d.controller.next() {
+                passages.push(passage);
+                events.extend(d.speak(&voice, vec![1; 2400]));
+            }
+        }
+        assert_eq!(
+            passages,
+            [
+                "😊 Dr. Lee paid $3.50 for tea.",
+                "Ready?",
+                "你好。",
+                "再见！",
+                "Take your seat"
+            ],
+            "{size}"
+        );
+        let deltas: String = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Output::Delta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, text);
+        assert_eq!(done(&events, Status::Completed), text);
+        assert_eq!(d.session.position(), before);
+    }
+}
+
+#[test]
+fn an_open_line_ends_once_on_error_and_frees_the_reply_slot() {
+    let d = Driver::new(all());
+    d.update(json!({"tools":[{"type":"function","name":"look"}],"tool_choice":"required"}));
+    for (case, status) in [
+        ("empty", Status::Failed("invalid_request")),
+        ("symbols", Status::Failed("invalid_request")),
+        ("malformed", Status::Failed("invalid_request")),
+        ("no target", Status::Failed("invalid_request")),
+        ("oversized", Status::Failed("input_too_long")),
+        ("voice", Status::SpeechFailed("inference_failed")),
+        ("cancelled", Status::Cancelled),
+    ] {
+        let before = d.session.position();
+        let line = d.open(Some(&before));
+        let send = |text: Option<&str>| d.send(fragment(&line, text));
+        let events = match case {
+            "empty" => send(None),
+            "symbols" => {
+                send(Some("… 😊"));
+                send(None)
+            }
+            "malformed" => d.send(malformed(Some(&line))),
+            "no target" => d.send(malformed(None)),
+            "oversized" => {
+                // Count characters over the whole line, not bytes or fragments.
+                // A busy reader may leave every small fragment unread.
+                for _ in 0..4095 {
+                    d.session.send(None, fragment(&line, Some("é"))).unwrap();
+                }
+                d.idle();
+                send(Some("é"));
+                let (voice, _) = d.voice();
+                assert!(send(Some("")).is_empty());
+                assert!(!voice.cancelled());
+                let events = send(Some("é"));
+                assert!(voice.cancelled());
+                events
+            }
+            "voice" => {
+                send(Some("First. Second"));
+                d.finish(&d.voice().0, ResultPart::Failed)
+            }
+            _ => d.cancel(),
+        };
+        done(&events, status);
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e.kind, Output::Refused { .. })),
+            "{case}"
+        );
+        assert_eq!(
+            d.session.position() == before,
+            status != Status::Cancelled,
+            "{case}"
+        );
+        assert_eq!(error(&send(Some("late"))).0, "response_not_found", "{case}");
+        d.idle();
+    }
+    let line = d.open(Some(&d.session.position()));
+    d.send(fragment(&line, Some("Kept.")));
+    d.send(fragment(&line, None));
+    let events = d.speak(&d.voice().0, vec![1; 2400]);
+    assert_eq!(done(&events, Status::Completed), "Kept.");
+}
+
+#[test]
+fn misdirected_fragments_leave_the_active_reply_alone() {
+    let d = Driver::new(all());
+    d.send(reply(json!({"user_text":"question"})));
+    let generated = created(&d.count(80));
+    let (generation, _) = d.job();
+    for target in [generated.as_str(), "resp_unknown"] {
+        assert_eq!(
+            error(&d.send(fragment(target, Some("Lost. ")))),
+            ("response_not_found", "response_id")
+        );
+    }
+    assert_eq!(error(&d.send(malformed(None))).0, "invalid_request");
+    assert!(!generation.cancelled());
+    d.cancel();
+
+    let line = d.open(None);
+    for stray in [
+        fragment("resp_unknown", Some("Lost. ")),
+        fragment("resp_unknown", None),
+        malformed(Some("resp_unknown")),
+    ] {
+        let events = d.submit("stray", stray);
+        assert_eq!(error(&events), ("response_not_found", "response_id"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].request.as_deref(), Some("stray"));
+    }
+    d.send(fragment(&line, Some("Kept")));
+    d.send(fragment(&line, None));
+    assert_eq!(d.voice().1, "Kept");
 }

@@ -172,7 +172,14 @@ impl State {
             match &request.command {
                 // Never retain control behind a resize or a blocked writer.
                 // Changed playback makes an in-flight count stale.
-                Command::Cancel { .. } | Command::Playback { .. } => {
+                // An edit may itself be waiting for the line to end.
+                Command::Cancel { .. }
+                | Command::Playback { .. }
+                | Command::Say { .. }
+                | Command::Invalid {
+                    input: InvalidInput::Say(_),
+                    ..
+                } => {
                     return self.dispatch(input, 0);
                 }
                 Command::Update(edit) if edit.changes_offers(&self.settings) => {

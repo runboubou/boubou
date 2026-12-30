@@ -88,6 +88,7 @@ For example, an app that packages the JSON record as `reader` can use
 ## Requests and results
 
 - A `reply` takes the [Realtime response fields](../server/realtime/README.md#compose-a-reply).
+  For `say`, send the complete line as a string.
   Offer `tools` each time. The default is none. A `record` requires an LLM.
 - A `done` reports how a request ended, including refusals and presses without
   words. Check `status`, `code` and `field`. If synthesis fails, it can still

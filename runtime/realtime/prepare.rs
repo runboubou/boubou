@@ -162,19 +162,20 @@ impl State {
             .isolated
             .then_some(response.say.is_some() && base.audio);
         let settings = self.candidate(base, &response.settings, isolated_audio)?;
-        if settings.audio
-            && response
-                .say
-                .as_ref()
-                .is_some_and(|s| s.chars().count() > crate::models::MAX_INPUT_CHARS)
-        {
-            return Err(InvalidSetting {
-                code: "invalid_value",
-                field: "say",
-                range: None,
-            });
-        }
-        Ok(settings)
+        let field = match &response.say {
+            Some(Say::Stream) if !settings.audio => "output_modalities",
+            Some(Say::Text(s))
+                if settings.audio && s.chars().count() > crate::models::MAX_INPUT_CHARS =>
+            {
+                "say"
+            }
+            _ => return Ok(settings),
+        };
+        Err(InvalidSetting {
+            code: "invalid_value",
+            field,
+            range: None,
+        })
     }
 
     fn invalid(&mut self, request: Option<String>, scope: &str, invalid: InvalidSetting) {

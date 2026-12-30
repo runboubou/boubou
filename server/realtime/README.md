@@ -46,6 +46,8 @@ Every event accepts a nonempty `event_id`. Direct results return it as `request_
 | --- | --- | --- |
 | `session.update` | `session` | `session.updated` |
 | `response.create` | `response` | `response.created`, streamed parts, then `response.done` |
+| `response.say.append` | `response_id`, `text` | Add text to an [open line](#speak-as-text-arrives) |
+| `response.say.end` | `response_id` | Seal the line and speak the remaining text |
 | `response.cancel` | optional `request_id` or `response_id`, optional `stopped` | [Check the terminal event](#playback-and-interruption) |
 | `input_audio.transcribe` | `audio` | `conversation.item.input_audio_transcription.completed` or `.failed` |
 | `input_audio_buffer.append` | `audio` | Speech and transcription events as turns are detected |
@@ -72,7 +74,30 @@ Put everything one reply needs in `response.create`.
 
 `context` and `input` hold ordered items such as `{"type":"message","role":"user","content":[{"type":"input_text","text":"The door is open."}]}`. Use one content part per message. System messages can only lead `input`.
 
-`say` takes a nonblank line and output options only. Synthesis accepts up to 4,096 characters. An isolated line keeps the selected voice and modality and ignores the dialogue's reply language. An isolated request must have `input` or `say` and omit `after`.
+Use a nonblank string for a complete `say` line. Only output options apply to supplied lines. An isolated line keeps the selected voice and modality and ignores the dialogue's reply language. An isolated request must have `input` or `say` and omit `after`.
+
+### Speak as text arrives
+
+When your app writes the line in parts, open one audio response. For a TTS-only session use `ws://127.0.0.1:2682/v1/realtime?tts=pocket-tts:english_2026-10`. In a text-mode session with a voice, include `"output_modalities":["audio"]` in the response. If BouBou generates the reply, it already speaks by sentence.
+
+Wait for `session.created`. Both this event and `session.updated` report read-only `session.streaming` fields for the selected voice, including stored model IDs. `say:true` means you may append text. `tts:true` means the voice can deliver audio while a passage is still being synthesized. A voice with `tts:false` delivers each passage once it is ready.
+
+```jsonl
+{"type":"response.create","event_id":"line","response":{"conversation":"none","say":{"stream":true}}}
+```
+
+Wait for `response.created` with `request_id:"line"`. Use its `response.id` in place of `r1`.
+
+```jsonl
+{"type":"response.say.append","response_id":"r1","text":"The gate "}
+{"type":"response.say.append","response_id":"r1","text":"is open. Watch "}
+{"type":"response.say.append","response_id":"r1","text":"your step"}
+{"type":"response.say.end","response_id":"r1"}
+```
+
+Send the spaces you want. The first sentence can play before the last fragment arrives. End flushes the tail even without punctuation. A spoken line can contain up to 4,096 characters in total. To keep it in dialogue, replace `"conversation":"none"` with the current `after` position.
+
+Append and end need no acknowledgements. Read the [usual events](#follow-a-reply) as you write. End or cancel every line, even if the writer stops early. Later questions can wait behind it. An invalid fragment for the open line or an end with nothing speakable fails the response with `invalid_request`. Excess text fails with `input_too_long`. A different ID or a write after end returns `response_not_found`. Stop writing on error or cancellation.
 
 ### Continue from a position
 
