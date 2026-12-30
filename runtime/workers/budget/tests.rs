@@ -244,17 +244,21 @@ fn recovery_counts_only_held_idle_workers_and_stops_when_the_request_fits() -> R
     let recover = Recovery::Reclaim(&pool);
     // The 6-unit reader is leased after projection. Recompute before stopping
     // the 3-unit reader: it suffices for 4 but cannot make room for 7.
-    for bytes in [7, 4] {
+    let preview = Recovery::Preview(&pool);
+    for (mode, bytes) in [(preview, 7), (preview, 4), (recover, 7), (recover, 4)] {
         let taken = std::cell::RefCell::new(None);
         let first = std::cell::Cell::new(true);
-        let result = admit(recover, Some(10), bytes, &|| {
+        let result = admit(mode, Some(10), bytes, &|| {
             if !first.replace(false) && taken.borrow().is_none() {
                 taken.replace(Some(pool.acquire(&other, 6, || panic!("warm"))?));
             }
             Ok(())
         });
         assert_eq!(result.is_ok(), bytes == 4);
-        assert_eq!(pool.loaded(&SPEECH), bytes == 7);
+        assert_eq!(
+            pool.loaded(&SPEECH),
+            bytes == 7 || matches!(mode, Recovery::Preview(_))
+        );
         taken.take().unwrap().release();
     }
     assert!(pool.loaded(&other));

@@ -646,15 +646,16 @@ fn claim(
             let Some(Recovery::Preview(pool) | Recovery::Reclaim(pool)) = recovery else {
                 return Err(shortage);
             };
-            let Some(mut candidates) = remaining.take() else {
+            let Some(prior) = remaining.take() else {
                 // Freeze the set before reaping crashed readers outside both
                 // locks. A warm hit never needs this second scan.
                 remaining = Some(pool.candidates());
                 continue;
             };
-            // An idle entry can be gone or belong to a different scan. Credit
-            // only locked records actually charged here, never the resize target.
-            candidates.retain(|item| charges.contains_key(&item.record));
+            // A busy worker or a peer can now hold the same record. Credit
+            // only workers still idle in this pool and charged in this scan.
+            let mut candidates = pool.candidates();
+            candidates.retain(|item| prior.contains(item) && charges.contains_key(&item.record));
             fits(candidates.iter().map(|item| charges[&item.record]).sum())?;
             if matches!(recovery, Some(Recovery::Preview(_))) {
                 return Ok((admission, Vec::new()));
