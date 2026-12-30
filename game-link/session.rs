@@ -306,7 +306,6 @@ pub fn run(
                                 #[cfg(windows)]
                                 audio: Audio::new(game.selection().unwrap().tts.is_some()),
                             });
-                            ready = true;
                         }
                         Err(error) => {
                             let reason = preparation_failure(&error);
@@ -380,6 +379,7 @@ pub fn run(
                 } else {
                     Status::Standby
                 };
+                ready |= matches!(status, Status::Connected(_));
                 if previous.as_ref() != Some(&status) {
                     show(status.clone());
                     previous = Some(status);

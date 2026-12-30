@@ -8,7 +8,7 @@ pub(super) mod key;
 pub(super) struct Setup {
     pub game: String,
     pub models: Selection,
-    pub update: Option<Update>,
+    pub update: Update,
     pub interrupt_response: bool,
     pub prepare_only: bool,
 }
@@ -109,7 +109,7 @@ impl Setup {
         Ok(Self {
             game,
             models,
-            update: Some(update),
+            update,
             interrupt_response,
             prepare_only,
         })
@@ -237,7 +237,7 @@ impl Game {
             _ if fallback == Waiting::Paused => fallback,
             // File preparation is independent of the game using the session.
             Files::Needed => b.deferred.map_or(Waiting::Resource, |(_, reason)| reason),
-            _ if b.activated
+            _ if b.connection != Connection::Idle
                 || matches!(
                     fallback,
                     Waiting::Busy | Waiting::Verifying | Waiting::Loading
@@ -299,7 +299,7 @@ impl Game {
 
     pub(crate) fn waiting_for_memory(&self) -> bool {
         self.binding.as_ref().is_some_and(|b| {
-            !b.activated
+            b.connection == Connection::Idle
                 && (b.usable(Instant::now())
                     || b.prepare_only() && b.operation.is_some() && b.heard.elapsed() < STALE)
                 && self.pending(Waiting::Resource) == Waiting::Memory
@@ -342,6 +342,14 @@ impl DesktopGroup {
         find_games(&mut self.mailboxes, &mut self.games, pinned);
         for (index, game) in self.games.iter_mut().enumerate() {
             let owns = pinned == Some(index);
+            // Keep a retry's wait visible until the open passes preflight.
+            if owns
+                && started
+                && matches!(waiting, Waiting::Verifying | Waiting::Loading)
+                && let Some(binding) = &mut game.binding
+            {
+                binding.deferred = None;
+            }
             game.waiting =
                 game.pending(if pinned.is_some() && !owns && waiting != Waiting::Paused {
                     Waiting::Busy

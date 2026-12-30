@@ -112,12 +112,19 @@ enum Files {
     Ready,
 }
 
+#[derive(PartialEq)]
+enum Connection {
+    Idle,
+    Starting,
+    Linked,
+}
+
 struct Binding {
     load: String,
     host: String,
     setup: Result<Setup, Value>,
     confirmed: bool,
-    activated: bool,
+    connection: Connection,
     ready: Option<Value>,
     position: Option<String>,
     publication: u64,
@@ -262,12 +269,16 @@ impl Game {
     pub(crate) fn linked(&self) -> bool {
         self.binding
             .as_ref()
-            .is_some_and(|b| b.activated && b.setup.as_ref().is_ok_and(|s| s.update.is_none()))
+            .is_some_and(|b| b.connection == Connection::Linked)
     }
 
     pub(crate) fn activate(&mut self, available: impl FnOnce(App) -> bool) {
-        if self.reserved().is_some() && self.binding.as_ref().is_some_and(|b| !b.prepare_only()) {
-            self.binding.as_mut().unwrap().activated = true;
+        if self.reserved().is_some()
+            && let Some(b) = &mut self.binding
+            && !b.prepare_only()
+            && b.connection == Connection::Idle
+        {
+            b.connection = Connection::Starting;
             self.offer_desktop_voice(available);
         }
     }
@@ -332,7 +343,11 @@ impl Game {
             {
                 // An unread echo can predate a handoff. After a polling gap
                 // require fresh evidence before promoting a waiting client.
-                let window = if b.activated { SILENT } else { STALE };
+                let window = if b.connection != Connection::Idle {
+                    SILENT
+                } else {
+                    STALE
+                };
                 if now.duration_since(b.heard) < window
                     || path
                         .metadata()
@@ -378,13 +393,20 @@ impl Game {
             host.silence()?;
         }
         if let Some(b) = &mut self.binding {
-            if b.activated {
-                if let Some(update) = b.setup.as_mut().unwrap().update.take() {
-                    host.session().send(None, Command::Update(update))?;
-                }
+            if b.connection == Connection::Starting {
+                // A manual retry opens a fresh session with the original settings.
+                let update = b.setup.as_ref().unwrap().update.clone();
+                host.session().send(None, Command::Update(update))?;
+                b.connection = Connection::Linked;
+            }
+            if b.connection == Connection::Linked {
                 b.tick(host, held, &self.folder, &self.origin)?;
             }
-            b.publish(&self.writer, self.waiting, Instant::now());
+            b.publish(
+                &self.writer,
+                b.halted.unwrap_or(self.waiting),
+                Instant::now(),
+            );
         }
         Ok(linked != self.linked())
     }
@@ -417,7 +439,7 @@ impl Binding {
             host,
             setup,
             confirmed: false,
-            activated: false,
+            connection: Connection::Idle,
             ready: None,
             position: None,
             publication: 0,

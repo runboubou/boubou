@@ -527,6 +527,79 @@ fn late_refusals_share_one_automatic_retry_per_load() {
 }
 
 #[test]
+fn only_transient_initial_settings_failures_offer_a_manual_retry() {
+    for (result, failure) in [
+        (ResultPart::Busy, Some(Waiting::Failed)),
+        (ResultPart::Capacity, Some(Waiting::Failed)),
+        (ResultPart::Failed, Some(Waiting::Failed)),
+        (ResultPart::MissingFiles, Some(Waiting::MissingFiles)),
+        (ResultPart::InvalidInput, None),
+        (ResultPart::Count(None), None),
+        (ResultPart::Incompatible, None),
+    ] {
+        let activity = Activity::default();
+        let folder = Folder::new();
+        let path = folder.0.join("to_boubou.txt");
+        let config = json!({"game":"reader","llm":LLM,"instructions":"Be brief."});
+        let state = json!({"paused":false});
+        let start = protocol::header("L", 1, "", 0, 0, &state);
+        fs::write(
+            &path,
+            format!("{start},\"records\":[],\"config\":{config}}}\n"),
+        )
+        .unwrap();
+        let mut group = DesktopGroup::new(vec![folder.0.clone()], |_| true);
+        poll(&mut group, &activity);
+        let host = answer(&folder, "L", "setup");
+        fs::write(&path, frame("L", 2, &host, 0, 0, &state, &[])).unwrap();
+        let open = |group: &mut DesktopGroup| {
+            poll(group, &activity);
+            let game = group.active().unwrap();
+            let mut player = Player::new(game.selection().unwrap());
+            game.activate(|_| false);
+            game.tick_with(&mut player, false).unwrap();
+            let (job, Work::Count(prompt)) = player.job() else {
+                panic!()
+            };
+            assert_eq!(prompt.messages[0]["content"], "Be brief.");
+            assert!(game.connected_app().is_none());
+            (player, job)
+        };
+        let (mut player, job) = open(&mut group);
+        job.send(result);
+        group
+            .poll(&activity, Waiting::Loading, true, |g| {
+                g.tick_with(&mut player, false).map(|_| ())
+            })
+            .unwrap();
+        assert!(group.active().is_none() && group.failure() == failure);
+        drop(player);
+        poll(&mut group, &activity);
+        assert!(group.active().is_none());
+        if let Some(reason) = failure {
+            let status = reason.state();
+            assert_eq!(
+                answer(&folder, "L", status["status"].as_str().unwrap()),
+                host
+            );
+            let [(token, _)] = &group.retries()[..] else {
+                panic!()
+            };
+            group.retry(*token);
+            let (mut player, job) = open(&mut group);
+            job.send(ResultPart::Count(Some(10)));
+            let game = group.active().unwrap();
+            game.tick_with(&mut player, false).unwrap();
+            assert_eq!(game.connected_app(), Some("reader"));
+            assert!(group.retries().is_empty());
+        } else {
+            answer(&folder, "L", "failed");
+            assert!(group.retries().is_empty());
+        }
+    }
+}
+
+#[test]
 fn an_incompatible_reader_refuses_the_selection_without_retrying() {
     let activity = Activity::default();
     let (mut group, folder) = confirmed(&json!({"paused":false}), &activity);
@@ -635,6 +708,15 @@ fn a_memory_probe_keeps_the_original_wait_visible() {
     assert!(group.waiting_for_memory());
     let game = group.active().unwrap();
     assert_eq!(read(game)["state"]["status"], "waiting_for_memory");
+    for (phase, status) in [
+        (Waiting::Verifying, "verifying"),
+        (Waiting::Loading, "loading"),
+        (Waiting::Resource, "waiting"),
+    ] {
+        group.poll(&activity, phase, true, Game::wait).unwrap();
+        assert_eq!(read(group.active().unwrap())["state"]["status"], status);
+        assert!(!group.waiting_for_memory());
+    }
 }
 
 #[test]
