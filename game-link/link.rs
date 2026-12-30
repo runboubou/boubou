@@ -89,6 +89,7 @@ pub(crate) trait Host {
     fn play(&mut self, item: &str, pcm: Vec<i16>, rate: u32) -> Result<()>;
     fn finish(&mut self, item: &str) -> Result<()>;
     fn playing(&self) -> bool;
+    fn blocks_capture(&self, press: Instant) -> bool;
     fn full(&self) -> bool;
 }
 

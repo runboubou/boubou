@@ -4,7 +4,7 @@
 pub(crate) mod gaps;
 
 use crate::link::{DeliveryStatus, Playback};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 
 /// Both native players consume mono PCM at this rate.
 pub(crate) const RATE: u32 = 24_000;
@@ -15,6 +15,7 @@ pub(crate) const AHEAD: usize = RATE as usize * if cfg!(target_os = "macos") { 2
 pub(crate) struct Items {
     queue: VecDeque<Playback>,
     open: bool,
+    last_sound: Option<Instant>,
     // Losing the output mid-utterance must never resume it on a new device.
     dropped: Option<Playback>,
     reports: Vec<Playback>,
@@ -24,6 +25,12 @@ impl Items {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn open(&self) -> bool {
         self.open
+    }
+
+    /// A gap between chunks still owns the speaker. A failed item can no
+    /// longer play, even while its final sample report waits for synthesis.
+    pub fn blocks_capture(&self, press: Instant) -> bool {
+        !self.queue.is_empty() || self.last_sound.is_some_and(|end| press <= end)
     }
 
     /// False means mute the rest of this item.
@@ -59,6 +66,9 @@ impl Items {
     pub fn drain(&mut self, pending: usize) -> u64 {
         let total: u64 = self.queue.iter().map(|item| item.samples).sum();
         let mut heard = total.saturating_sub(pending as u64);
+        if heard > 0 {
+            self.last_sound = Some(Instant::now());
+        }
         while self.queue.len() > usize::from(self.open) && heard >= self.queue[0].samples {
             let item = self.queue.pop_front().unwrap();
             heard -= item.samples;
@@ -121,6 +131,25 @@ mod tests {
         items.finish();
         assert_eq!(items.take(), [report("b", 500, Failed)]);
         assert!(items.take().is_empty());
+    }
+
+    #[test]
+    fn a_lost_output_releases_later_presses_without_resuming_the_item() {
+        let mut items = Items::default();
+        items.push("a", 2400);
+        items.drain(0);
+        let during = Instant::now();
+        assert!(items.blocks_capture(during));
+        items.push("a", 200);
+        items.discard(200, Failed);
+        assert!(items.blocks_capture(during));
+        let later = Instant::now() + std::time::Duration::from_millis(1);
+        assert!(!items.blocks_capture(later));
+        assert!(!items.push("a", 100));
+        assert!(items.take().is_empty());
+        items.finish();
+        assert_eq!(items.take(), [report("a", 2400, Failed)]);
+        assert!(!items.blocks_capture(later));
     }
 
     #[test]

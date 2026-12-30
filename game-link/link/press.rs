@@ -13,7 +13,6 @@ pub(super) struct Voice {
     mic: Option<bool>,
     pub source: Option<(u64, Instant)>,
     pub last_user: u64,
-    pub last_sound: Option<Instant>,
 }
 
 impl Default for Voice {
@@ -28,7 +27,6 @@ impl Default for Voice {
             mic: None,
             source: None,
             last_user: 0,
-            last_sound: None,
         }
     }
 }
@@ -340,9 +338,7 @@ impl Game {
         }
         // A warm recorder can include audio from the physical edge, even if
         // the speaker drained while the game report was in flight.
-        if !b.setup.as_ref().unwrap().interrupt_response
-            && (b.has_device_audio() || b.voice.last_sound.is_some_and(|end| press <= end))
-        {
+        if !b.setup.as_ref().unwrap().interrupt_response && host.blocks_capture(press) {
             b.queue(seq, refusal("busy", "playback"), now);
             return Ok(false);
         }

@@ -39,8 +39,7 @@ fn a_microphone_that_does_not_open_says_why() {
     assert_eq!(rig.runner.log, ["press", "end"]);
 }
 
-#[test]
-fn the_limit_counts_from_the_press_that_opened_the_microphone() {
+fn held_to_limit() -> Rig {
     let mut rig = plain();
     rig.press(100);
     rig.tick(100);
@@ -51,8 +50,32 @@ fn the_limit_counts_from_the_press_that_opened_the_microphone() {
         assert!(rig.voice.busy());
         rig.record(at, at + 1_000);
     }
+    rig
+}
+
+#[test]
+fn a_late_poll_at_the_limit_still_needs_continuous_key_evidence() {
+    for lost in [false, true] {
+        let mut rig = held_to_limit();
+        if lost {
+            rig.through(30_110);
+            rig.send(Key::Edge(Edge::Lost));
+        } else {
+            rig.through(30_090);
+        }
+        rig.tick(30_200);
+        rig.through(30_300);
+        rig.tick(30_300);
+        assert!(rig.runner.recordings.is_empty());
+    }
+}
+
+#[test]
+fn the_limit_counts_from_the_press_that_opened_the_microphone() {
+    let mut rig = held_to_limit();
+    // Input and audio already cover the limit when the game thread wakes late.
     rig.through(30_110);
-    rig.tick(30_110);
+    rig.tick(30_200);
     // From the first packet to 30 seconds after the press, less the inset.
     assert!(rig.runner.recordings == [audio(8_320..481_583)]);
     assert!(!rig.voice.busy());

@@ -151,6 +151,10 @@ impl Audio {
     pub(crate) fn full(&self) -> bool {
         self.queue.full()
     }
+    pub(crate) fn blocks_capture(&self, press: Instant) -> bool {
+        self.queue.blocks_capture(press)
+    }
+
     pub(crate) fn playing(&self) -> bool {
         !self.queue.idle(&self.sink).unwrap_or(false) || self.sink.check().is_err()
     }

@@ -37,6 +37,10 @@ impl Audio {
         })
     }
 
+    pub(crate) fn blocks_capture(&self, press: std::time::Instant) -> bool {
+        self.items.blocks_capture(press)
+    }
+
     pub(crate) fn playing(&self) -> bool {
         self.pending() > 0
     }

@@ -48,6 +48,10 @@ impl Queue {
         self.chunks.iter().flatten().map(Vec::len).sum::<usize>() - self.offset
     }
 
+    pub(in crate::windows) fn blocks_capture(&self, press: Instant) -> bool {
+        self.items.blocks_capture(press)
+    }
+
     pub(in crate::windows) fn full(&self) -> bool {
         self.scheduled + self.waiting() >= AHEAD
     }
@@ -105,7 +109,6 @@ impl Queue {
         sink: &mut impl Sink,
         now: Instant,
     ) -> Result<bool> {
-        report(sink, now);
         if sink.check().is_err() {
             self.lose(sink);
         }
@@ -119,6 +122,9 @@ impl Queue {
             return Ok(waiting != 0);
         }
         let pending = sink.pending_samples().map_err(playback)?;
+        // A device callback can drain the last samples at any time. Collect
+        // their first-sound report before retiring the corresponding item.
+        report(sink, now);
         let played = pending < self.scheduled;
         self.scheduled = pending;
         self.items.drain(pending + self.waiting());

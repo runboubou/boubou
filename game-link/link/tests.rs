@@ -117,6 +117,7 @@ struct Player {
     reports: Vec<Playback>,
     full: bool,
     heard: u64,
+    last_sound: Option<Instant>,
     cuts: usize,
 }
 
@@ -130,6 +131,7 @@ impl Player {
             reports: Vec::new(),
             full: false,
             heard: 0,
+            last_sound: None,
             cuts: 0,
         }
     }
@@ -144,6 +146,9 @@ impl Host for Player {
         &self.session
     }
     fn check(&mut self) -> Result<Vec<Playback>> {
+        if self.reports.iter().any(|report| report.samples > 0) {
+            self.last_sound = Some(Instant::now());
+        }
         Ok(std::mem::take(&mut self.reports))
     }
     fn silence(&mut self) -> Result<Vec<Playback>> {
@@ -177,7 +182,10 @@ impl Host for Player {
         Ok(())
     }
     fn playing(&self) -> bool {
-        !self.items.is_empty()
+        self.items.iter().map(|item| item.samples).sum::<u64>() > self.heard
+    }
+    fn blocks_capture(&self, press: Instant) -> bool {
+        !self.items.is_empty() || self.last_sound.is_some_and(|end| press <= end)
     }
     fn full(&self) -> bool {
         self.full

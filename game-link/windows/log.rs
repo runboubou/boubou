@@ -33,7 +33,7 @@ const THREADS: [&str; 8] = [
     "microphone check",
     "sound output",
     "voice program",
-    "reports message",
+    "message",
 ];
 
 /// Everything that the log can say. It is `Copy`, so no field can own text. Add only numbers and
@@ -218,22 +218,49 @@ fn flush() {
     }
 }
 
+// The game thread handles both the recording and playback. Only an explicit
+// transcript source identifies the answer whose first sound we can time.
+#[derive(Clone, Copy)]
+struct Release {
+    at: Instant,
+    answer: Option<u64>,
+    playing: bool,
+}
+
 thread_local! {
-    /// When the talk key of the last recording went up, until something plays. One thread sends the
-    /// recordings and plays the replies.
-    static RELEASED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static RELEASED: Cell<Option<Release>> = const { Cell::new(None) };
 }
 
-/// A recording was sent, and its key went up at `released`. `None` if the next reply does not answer
-/// it, because a new press begins or something else is asked.
-pub(crate) fn released(released: Option<Instant>) {
-    RELEASED.set(released);
+pub(crate) fn released(at: Option<Instant>) {
+    RELEASED.set(at.map(|at| Release {
+        at,
+        answer: None,
+        playing: false,
+    }));
 }
 
-/// The first sound of a reply plays.
+pub(crate) fn answering(request: u64) {
+    if let Some(mut release) = RELEASED.get() {
+        release.answer = Some(request);
+        RELEASED.set(Some(release));
+    }
+}
+
+pub(crate) fn audio(request: u64, alone: bool) {
+    // The device reports first sound without an item ID. Skip ambiguous
+    // overlaps instead of attributing queued speech to the wrong question.
+    if let Some(mut release) = RELEASED.get() {
+        release.playing = alone && release.answer == Some(request);
+        RELEASED.set(Some(release));
+    }
+}
+
 pub(super) fn first_audio(now: Instant) {
-    if let Some(released) = RELEASED.take() {
-        note(Event::FirstAudio(now.saturating_duration_since(released)));
+    if let Some(release) = RELEASED.get()
+        && release.playing
+    {
+        RELEASED.set(None);
+        note(Event::FirstAudio(now.saturating_duration_since(release.at)));
     }
 }
 

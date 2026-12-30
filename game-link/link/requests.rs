@@ -617,6 +617,10 @@ impl Binding {
                     return Ok(());
                 }
                 self.submitted(seq, user, source);
+                #[cfg(any(windows, all(test, target_os = "linux")))]
+                if source.is_some() {
+                    crate::windows::log::answering(seq);
+                }
                 if response.starts_turn() {
                     self.new_input(host, seq, Interrupt::Cancel, Instant::now())?;
                     self.foreground = seq;
