@@ -41,23 +41,26 @@ function dataRoot() {
   return join(home, ".boubou");
 }
 
+async function listenerId(path) {
+  const invalid = "Invalid BouBou connection record.";
+  const record = parse(await readFile(path, "utf8"), invalid);
+  const listener = record?.listener;
+  if (typeof listener !== "string" || !/^[\da-f]{32}$/i.test(listener) ||
+      typeof record.default_serve !== "boolean" ||
+      !isDeepStrictEqual(record, { ...LOCAL, listener, default_serve: record.default_serve })) {
+    throw new Error(invalid);
+  }
+  return listener;
+}
+
 async function localCredentials(url) {
   const dir = join(dataRoot(), "serve");
-  let listener;
-  if (url.origin === LOCAL.url) {
-    const contents = await readFile(join(dir, "connection.json"), "utf8");
-    const invalid = "Invalid BouBou connection record.";
-    const record = parse(contents, invalid);
-    listener = record?.listener;
-    if (typeof listener !== "string" || !/^[\da-f]{32}$/i.test(listener) ||
-        typeof record.default_serve !== "boolean" || !isDeepStrictEqual(record, { ...LOCAL, listener, default_serve: record.default_serve })) {
-      throw new Error(invalid);
-    }
-  }
+  const record = url.origin === LOCAL.url ? join(dir, "connection.json") : undefined;
+  const listener = record && await listenerId(record);
   const ca = new X509Certificate(await readFile(join(dir, LOCAL.certificate))).toString();
   const key = (await readFile(join(dir, LOCAL.key), "utf8")).replace(/\r?\n$/, "");
   if (!/^(?:[\da-f]{32}){1,2}$/i.test(key)) throw new Error("Invalid BouBou API key.");
-  return { ca, key, listener };
+  return { ca, key, record, listener };
 }
 
 // API v3 limits apply to the encoded request, before asking for a model download.
@@ -104,7 +107,7 @@ export function createClient(address = LOCAL.url, { key, signal, onState } = {})
   let current;
 
   // Unlike fetch, node:https never repeats a POST after 421 and never follows a redirect.
-  async function send({ ca, key }, path, signal, body, type = "application/json") {
+  async function send({ ca, key, record, listener }, path, signal, body, type = "application/json") {
     const headers = {
       Authorization: `Bearer ${key}`,
       ...(body && { "Content-Type": type }),
@@ -112,7 +115,21 @@ export function createClient(address = LOCAL.url, { key, signal, onState } = {})
     };
     const options = { method: body ? "POST" : "GET", headers, signal, agent: false, ca, rejectUnauthorized: true };
     const response = await new Promise((resolve, reject) => {
-      https.request(new URL(path, url), options, resolve).on("error", reject).end(body);
+      const request = https.request(new URL(path, url), options, resolve).on("error", reject);
+      if (!record || !body) {
+        request.end(body);
+        return;
+      }
+      // A different owner can bind between discovery and this fresh TLS connection.
+      request.once("socket", (socket) => socket.once("secureConnect", async () => {
+        try {
+          if (await listenerId(record) !== listener) throw failure("BouBou restarted.", "host_changed");
+          signal.throwIfAborted();
+          request.end(body);
+        } catch (error) {
+          request.destroy(error);
+        }
+      }));
     });
     if (response.statusCode === 200) return response;
     const reply = await text(response);

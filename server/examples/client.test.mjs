@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { tmpdir } from "node:os";
@@ -77,11 +78,20 @@ async function host(t, routes) {
 
 test("default discovery pins trust, rejects foreign records and prepares again on rotation", async (t) => {
   const { dir, server, seen, paths, replies } = await host(t);
-  const local = { version: 1, url: "https://127.0.0.1:2682", certificate: "127.0.0.1/certificate.pem", key: "key", default_serve: true, listener: "0".repeat(32) };
+  const local = {
+    version: 1, url: "https://127.0.0.1:2682", certificate: "127.0.0.1/certificate.pem",
+    key: "key", default_serve: true, listener: "0".repeat(32),
+  };
   // Exercise the installed record without binding or reaching the user's default port.
   const request = https.request;
+  let handoff = false;
   t.mock.method(https, "request", (url, ...args) => {
     assert.equal(url.origin, local.url);
+    if (handoff && url.pathname === GENERATE) {
+      handoff = false;
+      local.listener = "3".repeat(32);
+      writeFileSync(connection, JSON.stringify(local));
+    }
     url.port = server.address().port;
     return request(url, ...args);
   });
@@ -89,7 +99,8 @@ test("default discovery pins trust, rejects foreign records and prepares again o
   const connection = join(dir, "connection.json");
   await writeFile(connection, "{");
   await assert.rejects(client.generate(record, "Hi"), /Invalid BouBou connection record/);
-  for (const bad of [{ version: 2 }, { listener: "" }, { listener: undefined }, { default_serve: "false" }, { url: "https://example.com" }, { url: "https://127.0.0.1:2683" },
+  for (const bad of [{ version: 2 }, { listener: "" }, { listener: undefined },
+    { default_serve: "false" }, { url: "https://example.com" }, { url: "https://127.0.0.1:2683" },
     { key: "../secret" }, { certificate: "/other.pem" }, { private_key: "unused" }]) {
     await writeFile(connection, JSON.stringify({ ...local, ...bad }));
     await assert.rejects(client.generate(record, "Hi"), /Invalid BouBou connection record/);
@@ -115,6 +126,12 @@ test("default discovery pins trust, rejects foreign records and prepares again o
   await writeFile(connection, JSON.stringify(local));
   replies[CAPABILITIES] = [200, desktop];
   await client.generate(record, "Back to Desktop");
+  assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);
+
+  handoff = true;
+  await assert.rejects(client.generate(record, "Do not replay"), { code: "host_changed" });
+  assert.deepEqual(paths(), []);
+  await client.generate(record, "New call");
   assert.deepEqual(paths(), [CAPABILITIES, PREPARE, GENERATE]);
 
   const nextKey = "b".repeat(64);

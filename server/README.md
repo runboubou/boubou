@@ -45,7 +45,7 @@ Read `serve/connection.json` under the [account data directory](../cli/README.md
 
 Validate the version, loopback address and relative names. Only the CLI uses `default_serve` to check launch options before probing the live API. Read both files beside the record. Trust only this certificate for this address. Send the trimmed key as `Authorization: Bearer <key>` over HTTPS or WSS. Windows requires `Host: 127.0.0.1:PORT` and a matching HTTPS Origin if supplied. On a custom port use the address printed by `boubou serve` and the same two files. It leaves the default record alone.
 
-Read the record before each new call. The `listener` value changes on each start, even when the same certificate and key remain valid. After a change, discard cached readiness, fetch capabilities again and prepare or check the selection before sending content. The listener identifier grants no access.
+Read the record before each new call. The `listener` value changes on each start, even when the same certificate and key remain valid. After a change, discard cached readiness, fetch capabilities again and prepare or check the selection before sending content. Check the identifier again after the TLS handshake and before writing a request body. If it changed, stop and let the app decide whether to try again. The identifier grants no access.
 
 Disable proxies, redirects and automatic retries. Reload the files on a new connection after rotation. A record can outlive the service. A failed connection never authorizes sending content over plain HTTP or to a different host. Keep the key out of URLs and logs. No system trust changes are needed.
 

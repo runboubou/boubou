@@ -50,7 +50,7 @@ impl Verified {
 
 type Probe<'a> = &'a dyn Fn(&Model, &fs::File) -> Result<()>;
 
-/// All local entry points use the same account directory, regardless of login environment.
+/// Desktop, CLI and service discovery share one default, independent of XDG settings.
 pub fn account_root() -> Result<PathBuf> {
     #[cfg(windows)]
     return std::env::var_os("LOCALAPPDATA")
@@ -713,14 +713,20 @@ impl Access<'_> {
 }
 
 #[cfg(any(windows, test, feature = "test-support"))]
-fn installed_files(cache: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    let root = root(cache);
+fn managed(root: &Path) -> Result<bool> {
+    // Every writer takes this lock before publishing. A matching filename alone is not ownership.
+    integrity::safe_destination(root, Path::new("install.lock"))?;
+    Ok(root.join("install.lock").try_exists()?)
+}
+
+#[cfg(any(windows, test, feature = "test-support"))]
+fn installed_files(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let mut paths = Model::catalogued()
         .flat_map(|model| model.catalog_assets())
         .flat_map(|a| [a.path.to_owned(), format!("{}.part", a.path)])
         .collect::<std::collections::BTreeSet<_>>();
     for name in ["blobs", "records"] {
-        if integrity::safe_destination(&root, &Path::new(name).join("entry")).is_err() {
+        if integrity::safe_destination(root, &Path::new(name).join("entry")).is_err() {
             continue;
         }
         for entry in fs::read_dir(root.join(name))
@@ -740,7 +746,7 @@ fn installed_files(cache: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         }
     }
     paths.into_iter().filter_map(move |path| {
-        integrity::safe_destination(&root, Path::new(&path)).ok()?;
+        integrity::safe_destination(root, Path::new(&path)).ok()?;
         let file = root.join(path);
         file.is_file().then_some(file)
     })
@@ -748,7 +754,11 @@ fn installed_files(cache: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 
 #[cfg(any(windows, test, feature = "test-support"))]
 pub fn installed_bytes(cache: &Path) -> u64 {
-    installed_files(cache)
+    let root = root(cache);
+    if !managed(&root).unwrap_or(false) {
+        return 0;
+    }
+    installed_files(&root)
         .filter_map(|p| p.metadata().ok())
         .map(|m| m.len())
         .sum()
@@ -758,14 +768,9 @@ pub fn installed_bytes(cache: &Path) -> u64 {
 #[cfg(any(windows, test, feature = "test-support"))]
 pub fn remove_models(cache: &Path) -> Result<()> {
     let root = root(cache);
-    if root.exists() {
-        integrity::safe_destination(&root, Path::new("install.lock"))?;
-        // Do not create an installation lock for an unrelated directory.
-        if !root.join("install.lock").try_exists()? && installed_files(cache).next().is_none() {
-            return Ok(());
-        }
+    if managed(&root)? {
         let _lock = download::preparation_lock(&root)?;
-        for path in installed_files(cache) {
+        for path in installed_files(&root) {
             fs::remove_file(&path)?;
             for parent in path.ancestors().skip(1) {
                 if parent == root || fs::remove_dir(parent).is_err() {

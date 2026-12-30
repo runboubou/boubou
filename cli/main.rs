@@ -74,6 +74,14 @@ fn main() {
         Ok(()) => 0,
         Err(error) if error.is::<Cancelled>() => 130,
         Err(error) => {
+            let error = if matches!(
+                error.downcast_ref::<cache::NoSpace>(),
+                Some(cache::NoSpace::Records)
+            ) {
+                error.context("Use the same BOUBOU_HOME or --cache-dir for both commands")
+            } else {
+                error
+            };
             // The terminal may already be gone; printing must not panic on the way out.
             if run::stderr(format!("\nboubou: {error:#}\n")).is_err_and(|e| e.is::<Cancelled>()) {
                 130
@@ -124,12 +132,6 @@ fn run() -> Result<()> {
         writeln!(io::stdout())?;
         return Ok(());
     };
-    if let Action::Forget { id } = &command {
-        anyhow::ensure!(
-            boubou_runtime::models::pin::valid_id(id),
-            run::Usage::new("Use a stored model ID from `boubou list --pins`.")
-        );
-    }
     let cache = match cli.cache_dir {
         Some(dir) => dir,
         None => cache::account_root()?,
@@ -165,6 +167,10 @@ fn run() -> Result<()> {
         Action::Run(model) => model.execute(&cache),
         Action::Pin(pin) => pin.execute(&cache),
         Action::Forget { id } => {
+            anyhow::ensure!(
+                boubou_runtime::models::pin::valid_id(&id),
+                run::Usage::new("Use a stored model ID from `boubou list --pins`.")
+            );
             let check = run::interruptible()?;
             boubou_runtime::Runtime::new(&cache, true).forget(&id, &check)?;
             run::stderr(format!("Forgot {id}. Kept shared files.\n"))

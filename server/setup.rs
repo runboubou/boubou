@@ -149,13 +149,14 @@ impl Request<'_, '_> {
                 let mut voice = "";
                 if let Model::Speech(binding) = model {
                     if pin::valid_id(model.id()) {
-                        voice = " with --voice and the requested label as one argument";
+                        voice =
+                            ". If you selected a voice, add --voice=\"LABEL\" with its exact label";
                     } else {
                         command += &format!(" --voice \"{}\"", binding.voice());
                     }
                 }
                 cause["message"] = format!(
-                    "Use the service account and its BOUBOU_HOME or --cache-dir. Run `{command}`{voice}, then check again."
+                    "Use the service account and its BOUBOU_HOME or --cache-dir. Run `{command}`{voice}. Check again."
                 ).into();
             }
             return self.send(client, status, json!({"error": cause}));

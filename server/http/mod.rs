@@ -29,7 +29,7 @@ use std::{fs, sync::mpsc};
 
 mod access;
 mod credentials;
-pub(crate) use credentials::local_credentials;
+pub(crate) use credentials::{local_credentials, local_listener};
 pub(crate) mod form;
 #[cfg(unix)]
 mod names;
@@ -64,8 +64,6 @@ impl<T: Stream> Stream for &mut T {
         (**self).finish()
     }
 }
-#[cfg(test)]
-impl Stream for StreamOwned<rustls::ClientConnection, TcpStream> {}
 
 /// An empty slice means no data yet. EOF ends the request.
 fn receive<'a>(from: &mut impl Read, buffer: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {

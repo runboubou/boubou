@@ -75,7 +75,10 @@ fn taken(error: &anyhow::Error) -> bool {
 
 /// The service must prove its identity before receiving even a local API key.
 fn running(cache: &Path, port: u16) -> bool {
-    let Ok((certificate, key)) = crate::http::local_credentials(cache, port) else {
+    let Ok(owner) = crate::http::local_listener(cache, port) else {
+        return false;
+    };
+    let Ok((certificate, key)) = crate::http::local_credentials(cache) else {
         return false;
     };
     let Ok(client) = reqwest::blocking::Client::builder()
@@ -101,6 +104,8 @@ fn running(cache: &Path, port: u16) -> bool {
     use std::io::Read;
     serde_json::from_reader::<_, serde_json::Value>(reply.take(65536))
         .is_ok_and(|v| offers_all(&v, supports_generation()))
+        // An offline service can take over with the same credentials and capabilities.
+        && crate::http::local_listener(cache, port).is_ok_and(|now| now == owner)
 }
 
 fn supports_generation() -> bool {

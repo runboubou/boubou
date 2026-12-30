@@ -192,7 +192,9 @@ fn read_key(stored: &Path) -> Result<String> {
     ensure!(
         mode & 0o077 == 0,
         "Other users can read the key. Run `chmod 600 '{}'` and retry.",
-        stored.to_string_lossy().replace('\'', "'\\''")
+        std::path::absolute(stored)?
+            .to_string_lossy()
+            .replace('\'', "'\\''")
     );
     // Something that is no file or not text is as damaged as the wrong length.
     let mut key = Vec::new();
@@ -356,20 +358,26 @@ pub(super) fn publish_connection(folder: &Path, default_serve: bool) -> Result<(
     publish(&path, &bytes)
 }
 
-/// Read only. Never create credentials on behalf of a listener we do not own.
-pub(crate) fn local_credentials(cache: &Path, port: u16) -> Result<(reqwest::Certificate, String)> {
-    let folder = cache.join("serve");
-    if port == crate::DEFAULT_PORT {
-        let bytes = read_secret(&folder.join("connection.json"))?;
-        let record: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let listener = record["listener"].as_str().unwrap_or_default();
-        ensure!(
-            listener.len() == 32
-                && listener.bytes().all(|b| b.is_ascii_hexdigit())
-                && record == connection(true, listener),
-            "Unexpected local service record."
-        );
+/// Only the default port publishes a record. A restricted listener cannot satisfy a plain serve.
+pub(crate) fn local_listener(cache: &Path, port: u16) -> Result<Option<String>> {
+    if port != crate::DEFAULT_PORT {
+        return Ok(None);
     }
+    let bytes = read_secret(&cache.join("serve/connection.json"))?;
+    let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let listener = record["listener"].as_str().unwrap_or_default();
+    ensure!(
+        listener.len() == 32
+            && listener.bytes().all(|b| b.is_ascii_hexdigit())
+            && record == connection(true, listener),
+        "Unexpected local service record."
+    );
+    Ok(Some(listener.to_owned()))
+}
+
+/// Read only. Never create credentials on behalf of a listener we do not own.
+pub(crate) fn local_credentials(cache: &Path) -> Result<(reqwest::Certificate, String)> {
+    let folder = cache.join("serve");
     let pem = read_secret(&folder.join(PEM))?;
     Ok((
         reqwest::Certificate::from_pem(&pem)?,

@@ -83,12 +83,11 @@ fn only_a_default_service_can_be_reused() -> Result<()> {
     let mut options = Options::loopback(port);
     assert!(options.default_serve());
     credentials::publish_connection(&folder, options.default_serve())?;
-    let (_, key) = local_credentials(&cache, port)?;
-    let record = || fs::read(folder.join("connection.json"));
-    let first = record()?;
+    let (_, key) = local_credentials(&cache)?;
+    let first = local_listener(&cache, port)?.unwrap();
     credentials::publish_connection(&folder, true)?;
-    assert_ne!(first, record()?);
-    assert!(local_credentials(&cache, port)?.1 == key);
+    assert_ne!(first, local_listener(&cache, port)?.unwrap());
+    assert!(local_credentials(&cache)?.1 == key);
     options.offline = true;
     assert!(!options.default_serve());
     // An existing client may still be reading the old record during handover.
@@ -103,7 +102,7 @@ fn only_a_default_service_can_be_reused() -> Result<()> {
     credentials::publish_connection(&folder, options.default_serve())?;
     #[cfg(windows)]
     reader.join().unwrap();
-    assert!(local_credentials(&cache, port).is_err());
+    assert!(local_listener(&cache, port).is_err());
     options.offline = false;
     options.apis = Some(Apis::default());
     assert!(!options.default_serve());

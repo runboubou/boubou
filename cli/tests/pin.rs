@@ -325,6 +325,32 @@ fn cli_with_onnx(home: &Path) -> Command {
 
 #[cfg(unix)]
 #[test]
+fn a_full_custom_store_keeps_recovery_in_the_same_store() -> anyhow::Result<()> {
+    if !boubou_runtime::models::pin::supported() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let records = home.join("other library/models/records");
+    fs::create_dir_all(&records)?;
+    fs::File::create(records.join("filler"))?.set_len(16 << 20)?;
+    fs::write(home.join("record.json"), serde_json::to_vec(&vad())?)?;
+    let output = cli_with_onnx(&home)
+        .args(["--cache-dir", "other library"])
+        .args(["pull", "--offline", "@record.json"])
+        .output()?;
+    let error = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success());
+    assert!(
+        error.contains("--cache-dir") && error.contains("boubou forget ID"),
+        "{error}"
+    );
+    assert!(!home.join(".boubou/models").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn an_explicit_default_cache_can_override_boubou_home() {
     if passed_alone() {
         return;

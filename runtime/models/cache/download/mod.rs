@@ -87,7 +87,7 @@ pub(super) fn preparation(
     Ok((guard, writer))
 }
 
-pub(super) fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<File> {
+fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<File> {
     let mut reported = false;
     fs::create_dir_all(path.parent().context("Missing cache parent")?)?;
     // An existing shared installation lock only needs read access. Keep

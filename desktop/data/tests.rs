@@ -144,10 +144,10 @@ fn sorted(files: &[&[&str]]) -> Vec<String> {
 #[test]
 fn everything_of_boubou_goes_and_the_models_only_if_the_person_does_not_keep_them() {
     for others in [&[][..], &OTHERS] {
-        let data = Data::new(&[&OURS, &MODELS, others]);
+        let data = Data::new(&[&OURS, &MODEL_LOCK, &MODELS, others]);
         assert_eq!(models(&data.folder), 5 * MODELS.len() as u64);
         assert!(data.remove(true).is_empty());
-        assert_eq!(data.files(), sorted(&[&MODELS, others]));
+        assert_eq!(data.files(), sorted(&[&MODEL_LOCK, &MODELS, others]));
         assert_eq!(models(&data.folder), 5 * MODELS.len() as u64);
 
         assert!(data.remove(false).is_empty());
@@ -173,10 +173,13 @@ fn an_unmanaged_models_folder_stays_unchanged() {
         "models/proof.gguf",
         "models/records/notes",
         "models/hub/custom.gguf",
+        "models/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "models/records/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     ];
     let data = Data::new(&[&files]);
     let proof = data.folder.join(files[0]);
     let original = fs::read(&proof).unwrap();
+    assert_eq!(models(&data.folder), 0);
     assert!(data.remove(false).is_empty());
     assert_eq!(data.files(), sorted(&[&files]));
     assert_eq!(fs::read(proof).unwrap(), original);
@@ -306,7 +309,7 @@ fn the_claim_ends_before_its_lock_goes() {
 
 #[test]
 fn a_redirected_model_cache_is_never_followed() {
-    let data = Data::new(&[&MODELS]);
+    let data = Data::new(&[&MODEL_LOCK, &MODELS]);
     let target = data.outside.join("other");
     let cache = data.folder.join("models");
     fs::rename(&cache, &target).unwrap();

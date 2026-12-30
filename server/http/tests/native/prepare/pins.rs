@@ -46,7 +46,12 @@ fn content_and_checks_accept_only_ids_and_report_a_missing_record_before_use() {
         let validate = |reply: String, field| {
             if model == id {
                 missing(&reply, field);
-                assert!(reply.contains("boubou pull @file"));
+                assert!(
+                    body(&reply)["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("boubou pull \"@file\"")
+                );
             } else {
                 refused(&reply, field, "invalid_request");
             }
@@ -321,7 +326,7 @@ fn preparation_persists_the_pin_and_a_fresh_host_verifies_the_exact_speaker() ->
     fs::write(&saved, b"broken")?;
     let broken = check(link, &ready);
     missing(&broken, "model");
-    assert!(broken.contains("boubou pull @file") && broken.contains("--voice"));
+    assert!(broken.contains("@file") && broken.contains("--voice"));
     assert_eq!(fs::read(saved)?, b"broken");
     drop(door);
     let door = desktop(&cache);

@@ -264,7 +264,10 @@ mod tests {
         directory(&folder)?;
         let key = folder.join("key");
         drop(create(&key)?);
-        verify(&File::open(key)?)
+        verify(&File::open(key)?)?;
+        let output = folder.canonicalize()?.join("voice.wav");
+        drop(create(&output)?);
+        verify(&File::open(output)?)
     }
 
     #[test]

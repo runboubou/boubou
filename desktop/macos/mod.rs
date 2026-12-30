@@ -148,7 +148,7 @@ mod menu {
                 return;
             }
             let Ok(root) = boubou_runtime::models::cache::account_root() else {
-                publish(Err("Cannot locate BouBou data."));
+                publish(Err("Cannot locate the model cache."));
                 return;
             };
             if unsafe { bou_paused() } {

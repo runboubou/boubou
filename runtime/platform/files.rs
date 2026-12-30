@@ -81,8 +81,13 @@ pub fn local(path: &Path) -> Result<()> {
 #[cfg(windows)]
 fn extended_name(path: &Path) -> Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    // Win32 needs an extended absolute drive path even when Rust's file APIs work.
-    let mut name: Vec<_> = r"\\?\"
+    // Extend absolute drive paths. A private WAV output can already have a verbatim prefix.
+    let prefix = if path.as_os_str().as_encoded_bytes().starts_with(br"\\") {
+        ""
+    } else {
+        r"\\?\"
+    };
+    let mut name: Vec<_> = prefix
         .encode_utf16()
         .chain(path.as_os_str().encode_wide())
         .collect();
