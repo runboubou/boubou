@@ -38,14 +38,14 @@ fn main() -> std::process::ExitCode {
                     !cuda && layout.context == maximum && layout == gguf::Layout::parse(&variant)?,
                     "Unexpected GGUF layout"
                 );
-                if kind == "probe" {
+                let probe = kind == "probe";
+                if probe {
                     limit::memory(protocol::PROBE_MEMORY)?;
-                    Reader::Probe {
-                        hybrid: layout.recurrent != 0,
-                        layers: layout.layers,
-                    }
-                } else {
-                    Reader::Text
+                }
+                Reader::Text {
+                    probe,
+                    hybrid: layout.recurrent != 0,
+                    layers: layout.layers,
                 }
             } else {
                 let stored = gguf::inspect(&mut file, &kind)?;
@@ -59,7 +59,7 @@ fn main() -> std::process::ExitCode {
             Reader::Catalog(billions)
         };
         let model = model::Model::load(&path, maximum, initial, cuda, reader);
-        if matches!(reader, Reader::Probe { .. }) {
+        if matches!(reader, Reader::Text { probe: true, .. }) {
             let status = if model.is_ok() {
                 protocol::PROBE_READY
             } else {

@@ -25,7 +25,15 @@ use std::{
 #[cfg(unix)]
 use std::{fs, os::fd::AsRawFd, path::Path};
 
+const UNPREPARED: &str = "Prepare this selection before opening it";
+
 impl Model {
+    // A Hub preview has a size estimate, but cannot claim a worker.
+    pub(super) fn require_binding(&self) -> Result<()> {
+        ensure!(!self.preview_only(), UNPREPARED);
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     fn needs_scratch(&self) -> bool {
         match self {
@@ -166,7 +174,7 @@ impl Bound<LanguageModel> {
                 crate::models::pin::quant(&pin.files[0].path)?,
             ),
             (Generator::Gguf, Some(pin)) => GenerationReader::Text(&pin.variant),
-            (Generator::Gguf, None) => bail!("Prepare this selection before opening it"),
+            (Generator::Gguf, None) => bail!(UNPREPARED),
         };
         Ok(GenerationStart {
             billions: self.billions,
@@ -424,6 +432,7 @@ impl Executor {
         if matches!(model, Model::Detector(d) if d.embedded()) {
             return check();
         }
+        model.require_binding()?;
         let _launch = Launch::verify(model, false, check)?;
         #[cfg(windows)]
         if let Some(guard) = &_launch.guard {

@@ -26,8 +26,11 @@ use std::{num::NonZeroU32, path::Path};
 pub(super) enum Reader {
     Catalog(u32),
     Qwen,
-    Text,
-    Probe { hybrid: bool, layers: u32 },
+    Text {
+        probe: bool,
+        hybrid: bool,
+        layers: u32,
+    },
 }
 
 enum Template {
@@ -60,7 +63,7 @@ impl Model {
         cuda: bool,
         reader: Reader,
     ) -> Result<Self> {
-        let probe = matches!(reader, Reader::Probe { .. });
+        let probe = matches!(reader, Reader::Text { probe: true, .. });
         let mut backend = LlamaBackend::init()?;
         backend.void_logs();
         // CUDA can reclaim the GGUF mapping after upload. CPU repacks
@@ -102,10 +105,8 @@ impl Model {
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         let source = weights.chat_template(None)?.to_string()?;
         let template = match reader {
-            Reader::Probe { .. } | Reader::Text => {
-                if let Reader::Probe { hybrid, layers } = reader {
-                    check_decoder(&mut weights, hybrid, layers)?;
-                }
+            Reader::Text { hybrid, layers, .. } => {
+                check_decoder(&mut weights, hybrid, layers, probe)?;
                 Template::Text(crate::alloc::bounded(|| {
                     text::Template::new(env, source, &weights.vocab(), initial)
                 })?)
@@ -179,7 +180,7 @@ fn instructions(history: &[Value]) -> Result<(Option<String>, &[Value])> {
 // The effective attention mode is a context property. A single token is
 // sufficient to ask the backend. no_alloc skips weights, KV and the
 // compute graph, but recurrent state still consumes probe memory.
-fn check_decoder(weights: &mut LlamaModel, hybrid: bool, layers: u32) -> Result<()> {
+fn check_decoder(weights: &mut LlamaModel, hybrid: bool, layers: u32, probe: bool) -> Result<()> {
     use llama_cpp_sys_2 as sys;
     ensure!(
         !weights.is_recurrent() && weights.is_hybrid() == hybrid,
@@ -202,6 +203,11 @@ fn check_decoder(weights: &mut LlamaModel, hybrid: bool, layers: u32) -> Result<
                 <= layers as i32,
             "Decoder exceeds its GGUF layer budget"
         );
+        // Repeat model checks on every load, including warm pins. Only the
+        // no-allocation probe needs a separate one-token context.
+        if !probe {
+            return Ok(());
+        }
         let mut params = sys::llama_context_default_params();
         params.n_ctx = 1;
         params.n_batch = 1;

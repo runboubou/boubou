@@ -35,6 +35,10 @@ struct Message<'a> {
     content: String,
 }
 
+fn is_control(controls: &AhoCorasick, piece: &[u8]) -> bool {
+    controls.find(piece).is_some_and(|m| m.len() == piece.len())
+}
+
 fn controls<'a>(
     rendered: &str,
     tokens: impl Iterator<Item = (LlamaTokenAttrs, bool, &'a [u8])>,
@@ -53,9 +57,13 @@ fn controls<'a>(
                 && !marker.trim().is_empty()
                 && (rendered.contains(marker)
                     || matches!(marker, "<tool_response>" | "</tool_response>")
-                    || CHANNELS
-                        .iter()
-                        .any(|&(open, close)| marker == open || marker == close))
+                    || CHANNELS.iter().any(|&(open, close)| {
+                        marker == open
+                            || marker == close
+                            || (marker.starts_with("<|")
+                                && marker.ends_with('>')
+                                && open.contains(marker))
+                    }))
             {
                 markers.push(marker);
             }
@@ -162,11 +170,16 @@ impl Template {
         }
         let controls = controls(&sample, tokens)?;
         // An end-of-turn token can close many channels. It cannot declare one.
+        let token = |s: &str| is_control(&controls, s.as_bytes());
         let channels = CHANNELS
             .iter()
             .copied()
-            .filter(|(open, _)| {
-                sample.contains(open) || controls.find(open).is_some_and(|m| m.len() == open.len())
+            .filter(|(open, close)| {
+                // A channel header can span a control, a name and another control.
+                let head = open.split_inclusive('>').next().unwrap();
+                sample.contains(open)
+                    || token(open)
+                    || (head != *open && token(head) && token(close))
             })
             .collect();
         Ok((
@@ -321,7 +334,7 @@ impl Format {
         if messages.len() > 1
             || messages
                 .last()
-                .is_some_and(|m| rest.contains(m.content.trim()))
+                .is_some_and(|m| m.role != "user" || rest.contains(m.content.trim()))
         {
             // Short turns can match boilerplate. Render the same roles once more
             // with distinct contents to prove that the template uses every turn.
@@ -651,6 +664,11 @@ mod tests {
             .messages
             .insert(0, json!({"role":"system","content":"A"}));
         assert_eq!(chat.prepare(&request)?.0, "Q&A user: A\nNext?\nassistant:");
+        let user_only = template(
+            "assistant {% for m in messages %}{% if m.role == 'user' %}{{ m.content }}{% endif %}{% endfor %}",
+        )?;
+        let opening = prompt(vec![json!({"role":"assistant","content":"assistant"})]);
+        assert!(user_only.prepare(&opening).is_err());
         Ok(())
     }
 

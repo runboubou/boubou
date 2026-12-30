@@ -26,8 +26,25 @@ fn a_new_text_record_needs_an_explicit_isolated_probe_result() -> Result<()> {
     let choice = pin::hub::Candidate::new(pending, None, Some("llama.cpp"))?;
     assert!(choice.manifest().record().is_err());
     assert!(!host.can_reuse(choice.preview()));
-    assert!(host.prepare(choice.preview(), &|| Ok(())).is_err());
-    assert!(host.verify(choice.preview(), &|| Ok(())).is_err());
+    // A preview is useful for sizing, but must fail before looking for a
+    // worker or claiming space. No executable is installed at this point.
+    let Model::Generation(preview) = choice.preview() else {
+        unreachable!()
+    };
+    let selection = crate::models::catalog::Selection::from(preview.clone());
+    for error in [
+        host.prepare(choice.preview(), &|| Ok(())).unwrap_err(),
+        host.verify(choice.preview(), &|| Ok(())).unwrap_err(),
+        host.check_session_capacity(&selection, &|| Ok(()))
+            .unwrap_err(),
+        host.generate_text(preview, "hello", |_| panic!(), &|| Ok(()))
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            error.root_cause().to_string(),
+            "Prepare this selection before opening it"
+        );
+    }
     assert!(
         online
             .prepare_hub(&choice, &|| Err(Cancelled.into()))

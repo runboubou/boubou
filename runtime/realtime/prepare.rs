@@ -397,14 +397,14 @@ impl State {
             return Ok(());
         }
         let ResultPart::Count(tokens) = part else {
-            let field = if matches!(part, ResultPart::InvalidInput) {
-                "llm"
+            let (code, field) = if matches!(part, ResultPart::InvalidInput) {
+                ("invalid_value", "llm")
             } else if matches!(&plan.change, Change::Update(edit) if edit.changes_budget()) {
-                "session.context_budget.total_tokens"
+                (part.failure(), "session.context_budget.total_tokens")
             } else {
-                "llm"
+                (part.failure(), "llm")
             };
-            self.refuse(plan.request, part.failure(), field);
+            self.refuse(plan.request, code, field);
             return Ok(());
         };
         if stale {

@@ -610,11 +610,14 @@ Read the confirmed budget from `session.context_budget`.
 
 ### Choose a context budget
 
-Qwen defaults to 8,192 tokens for the rendered prompt and reply together,
-with 1,024 reserved for the reply. Check `operations.generation.backends`
-in `GET /v1/models` for the selected binding's defaults, `context_tokens`
-ceiling and `max_prompt_bytes` limit on the serialized worker request.
-For a different budget, send both limits in a single update.
+Built-in Qwen models default to 8,192 tokens for the prompt and reply,
+including 1,024 reserved for the reply. For built-ins, check
+`operations.generation.backends` in `GET /v1/models` for the defaults,
+`context_tokens` ceiling and `max_prompt_bytes` request limit.
+
+Stored IDs are unlisted. Check `session.context_budget` for the current
+budget. A GGUF text model can have a smaller trained context. To change
+the budget, send both limits in a single update.
 
 ```json
 {"type":"session.update","session":{"context_budget":{"total_tokens":33002},"max_output_tokens":512}}

@@ -8,6 +8,9 @@ use anyhow::{Context, Result, ensure};
 
 const MAX_LAYERS: u32 = 512;
 const MAX_WIDTH: u32 = 1 << 20;
+// Within the graph workspace, allow at most 64 MiB per F32 projection.
+// The vocabulary-sized logits are charged separately.
+const MAX_PROJECTION: u32 = (64 << 20) / (4 * super::BATCH_TOKENS);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -98,12 +101,13 @@ impl Layout {
                 ]
                 .into_iter()
                 .all(|n| (1..=MAX_WIDTH).contains(&n))
+                && self.width <= MAX_PROJECTION
                 && self.kv_heads <= self.heads
                 && (self.layers > 1 || self.heads.is_multiple_of(self.kv_heads))
                 && self
                     .heads
                     .checked_mul(self.key.max(self.value))
-                    .is_some_and(|n| n <= i32::MAX as u32),
+                    .is_some_and(|n| n <= MAX_PROJECTION),
             "Unsupported GGUF transformer dimensions"
         );
         // Unlike KV, llama.cpp materializes recurrent state even in no_alloc
@@ -212,7 +216,6 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
                     || k.starts_with("hyper_connection.")
                     || k.starts_with("attention.indexer.")
                     || k.starts_with("attention.kv_lora_rank")
-                    || k.starts_with("attention.recurrent_layers")
                     || k.contains("_mla")
                     || k.starts_with("time_mix_")
                     || k.starts_with("classifier.")
@@ -257,6 +260,18 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
         key.strip_prefix(&prefix)
             .is_some_and(|k| k.starts_with("ssm."))
     });
+    // An explicit mask can replace a regular interval. Only accept it
+    // with a known state layout. Charge every layer regardless of the mask.
+    if let Some(mask) = values.get(&format!("{prefix}attention.recurrent_layers")) {
+        let mut raw = mask.as_slice();
+        ensure!(
+            has_ssm
+                && read_u32(&mut raw)? == ARRAY
+                && matches!(read_u32(&mut raw)?, BOOL | INT32 | UINT32)
+                && read_u64(&mut raw)? == u64::from(layers),
+            "Unsupported GGUF recurrent layers"
+        );
+    }
     let recurrent = if let Some(cache) = field("shortconv.l_cache")? {
         ensure!(
             !has_ssm && (2..=MAX_WIDTH).contains(&cache),
@@ -276,19 +291,27 @@ pub(super) fn layout(values: &Metadata, weights: &Tensors) -> Result<Layout> {
         let state = state_dim("ssm.state_size")?;
         state_dim("ssm.time_step_rank")?;
         let span = inner + 2 * u64::from(groups) * state;
-        ensure!(span <= u64::from(u32::MAX), "Invalid GGUF state width");
+        ensure!(
+            span <= u64::from(MAX_PROJECTION),
+            "Invalid GGUF state width"
+        );
         (conv - 1) * span + state * inner
     } else {
         0
     };
-    if let Some(ff) = dimensions("feed_forward_length")? {
-        // Allow at most 64 MiB for each F32 feed-forward intermediate.
-        const MAX_FF: u32 = (64 << 20) / (4 * super::BATCH_TOKENS);
-        ensure!(
-            ff.iter().all(|&n| n <= MAX_FF),
-            "Invalid GGUF feed-forward width"
-        );
-    }
+    // Fused attention, gate or state projections can be wider than the
+    // separate dimensions in metadata. Check the actual block outputs too.
+    ensure!(
+        dimensions("feed_forward_length")?.is_none_or(|ff| ff.iter().all(|&n| n <= MAX_PROJECTION))
+            && weights.iter().all(|(name, tensor)| {
+                !name.starts_with("blk.")
+                    || tensor
+                        .shape
+                        .get(1)
+                        .is_none_or(|&n| n <= u64::from(MAX_PROJECTION))
+            }),
+        "Oversized GGUF block projection"
+    );
     let heads = dimensions("attention.head_count")?.context("Missing GGUF attention heads")?;
     let kv = dimensions("attention.head_count_kv")?;
     let kv = kv.as_ref().unwrap_or(&heads);
@@ -544,6 +567,18 @@ mod tests {
         })?;
         assert_eq!(parallel.state_bytes(), 2 * 3_188_736);
         assert_eq!(Layout::parse(&parallel.variant())?, parallel);
+        // Specifying recurrent layers explicitly never discounts the upper bound.
+        let mask = |m: &mut Metadata| {
+            let mut value = [ARRAY, BOOL, 2, 0].map(u32::to_le_bytes).concat();
+            value.extend([1, 0]);
+            m.insert("new-model.attention.recurrent_layers".into(), value);
+        };
+        assert!(scan(mask).is_err());
+        let masked = scan(|m| {
+            ssm(m);
+            mask(m);
+        })?;
+        assert_eq!(masked.state_bytes(), parallel.state_bytes());
         for groups in [None, Some(0)] {
             let ungrouped = |m: &mut Metadata| {
                 ssm(m);
@@ -583,6 +618,32 @@ mod tests {
             })
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_limits_apply_to_projections_as_well_as_cache_widths() -> Result<()> {
+        let limit = (64 << 20) / (4 * super::super::BATCH_TOKENS);
+        let mut g = scan(|_| {})?;
+        g.kv_heads = 1;
+        g.key = limit / g.heads;
+        Layout::parse(&g.variant())?;
+        g.value = g.key + 1;
+        assert!(Layout::parse(&g.variant()).is_err());
+        g.value = 64;
+        g.key += 1;
+        assert!(Layout::parse(&g.variant()).is_err());
+        // A fused block projection can be wider than its individual heads.
+        let projection = |n| {
+            scan_with(
+                |_| {},
+                |weights| {
+                    weights.get_mut("blk.0.attn_q.weight").unwrap().shape[1] = n;
+                },
+            )
+        };
+        projection(u64::from(limit))?;
+        assert!(projection(u64::from(limit) + 1).is_err());
         Ok(())
     }
 

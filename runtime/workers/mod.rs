@@ -70,6 +70,7 @@ impl Executor {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         check()?;
+        choices.models().try_for_each(|m| m.require_binding())?;
         choices.check_capacity()?;
         budget::check(
             choices.peak(),
@@ -168,6 +169,7 @@ impl Executor {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Lease<'_>> {
         check()?;
+        model.require_binding()?;
         let slot = self.pool.speech_slot(model);
         let needed = Peak::new(
             model,

@@ -243,7 +243,12 @@ fn a_failed_synthesis_drains_its_partial_sentence_unless_the_player_cuts_it() {
         let (voice, item) = d.read(&g, "Alpha beta gamma delta.");
         d.finish(&voice, ResultPart::Pcm(vec![1; 12000]));
         d.send(report(&item, Heard::Queued));
-        let events = d.finish(&voice, ResultPart::Failed);
+        let failure = if cut {
+            ResultPart::InvalidInput
+        } else {
+            ResultPart::Failed
+        };
+        let events = d.finish(&voice, failure);
         assert_eq!(
             done(&events, Status::SpeechFailed("inference_failed")),
             "Alpha"

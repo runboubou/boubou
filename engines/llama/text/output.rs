@@ -1,5 +1,5 @@
 //! Convert a token stream into one visible assistant turn.
-use super::{Channel, TOOL_CALL};
+use super::{CHANNELS, Channel, TOOL_CALL, is_control};
 use crate::protocol::Decoded as Finish;
 use aho_corasick::AhoCorasick;
 use anyhow::Result;
@@ -23,7 +23,16 @@ pub(in crate::model) struct Output {
 
 impl Output {
     pub(super) fn new(prefix: &str, controls: &AhoCorasick, channels: &[Channel]) -> Self {
-        // A template may prefill a thought despite enable_thinking=false.
+        // A conditional generation prefix can open a channel that the
+        // ordinary startup examples never enter.
+        let mut channels = channels.to_vec();
+        if let Some(&channel) = CHANNELS
+            .iter()
+            .find(|(open, _)| prefix.trim_end().ends_with(open))
+            && !channels.contains(&channel)
+        {
+            channels.push(channel);
+        }
         let hidden = channels.iter().find_map(|&(open, close)| {
             let (_, rest) = prefix.rsplit_once(open)?;
             (!rest.contains(close)).then_some(close)
@@ -39,7 +48,7 @@ impl Output {
         });
         Self {
             controls: controls.clone(),
-            channels: channels.to_vec(),
+            channels,
             pending: Vec::new(),
             control: false,
             hidden,
@@ -92,11 +101,7 @@ impl Output {
         // punctuation. Only the bytes before the control may be prose.
         let control_start = if self.control { 0 } else { start };
         let piece = &self.pending[start..];
-        if self
-            .controls
-            .find(piece)
-            .is_some_and(|m| m.len() == piece.len())
-        {
+        if is_control(&self.controls, piece) {
             if !marker(&self.pending) && !marker(piece) {
                 return Ok(false);
             }
@@ -183,7 +188,7 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        CHANNELS, Template, controls,
+        Template, controls,
         tests::{prompt, template, with_tokens},
     };
     use super::*;
@@ -283,6 +288,58 @@ mod tests {
         for (prefix, hidden) in [("", None), ("<think>\n", Some("</think>"))] {
             let source = format!("{turns}assistant:{prefix}{{# </think> #}}");
             assert_eq!(template(&source)?.prepare(&request)?.1.hidden, hidden);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_turn_can_prefill_a_channel_absent_from_startup_samples() -> Result<()> {
+        let chat = template(concat!(
+            "{% for m in messages %}{{ m.role }}: {{ m.content }}{% endfor %}",
+            "{% if add_generation_prompt %}assistant:{% if messages[0].content == '/think' %}<think>\n{% endif %}{% endif %}",
+        ))?;
+        let request = prompt(vec![
+            json!({"role":"system","content":"/think"}),
+            json!({"role":"user","content":"Answer."}),
+        ]);
+        let (_, mut reply) = chat.prepare(&request)?;
+        assert!(reply.feed(b"private", |_| panic!("hidden output escaped"))?);
+        assert!(matches!(
+            reply.finish(Finish::Stop, |_| panic!())?,
+            Finish::Invalid
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_channel_header_can_span_several_registered_tokens() -> Result<()> {
+        for attr in [Control, UserDefined] {
+            let chat = with_tokens(
+                "{{ messages[0].content }} assistant:",
+                &[
+                    (Control, "</s>"),
+                    (attr, "<|channel|>"),
+                    (attr, "<|message|>"),
+                    (attr, "<|end|>"),
+                ],
+            )?;
+            let request = prompt(vec![json!({"role":"user","content":"Go."})]);
+            let (_, mut reply) = chat.prepare(&request)?;
+            for piece in [
+                "<|channel|>",
+                "analysis",
+                "<|message|>",
+                "private",
+                "<|end|>",
+            ] {
+                assert!(reply.feed(piece.as_bytes(), |_| panic!("unexpected visible token"))?);
+            }
+            let mut visible = String::new();
+            assert!(reply.feed(b"Blue", |s| {
+                visible.push_str(s);
+                Ok(())
+            })?);
+            assert_eq!(visible, "Blue");
         }
         Ok(())
     }
