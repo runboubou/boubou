@@ -42,6 +42,7 @@ fn main() -> std::process::ExitCode {
                     limit::memory(protocol::PROBE_MEMORY)?;
                     Reader::Probe {
                         hybrid: layout.recurrent != 0,
+                        layers: layout.layers,
                     }
                 } else {
                     Reader::Text

@@ -458,15 +458,23 @@ impl Manifest {
     }
 }
 
+/// Choose what to do after checking a Hub selection. Open carries the
+/// caller's pending input back to it without sending it to the probe.
+pub enum GgufAction<T> {
+    Cancel,
+    Pin,
+    Open(T),
+}
+
 impl crate::Runtime {
-    /// Validate CLI input before the transfer, then pin the reader and file
-    /// together. A terminal EOF can decline before downloading any weights.
-    pub fn prepare_gguf(
+    /// Check local input before transferring any weights. Only an immediate
+    /// open returns a session and reuses the verified handle from this call.
+    pub fn prepare_gguf<T>(
         &self,
         manifest: &mut Manifest,
         check: &dyn Fn() -> Result<()>,
-        confirm: impl FnOnce(&catalog::Selection) -> Result<bool>,
-    ) -> Result<bool> {
+        confirm: impl FnOnce(&catalog::Selection) -> Result<GgufAction<T>>,
+    ) -> Result<Option<(catalog::Selection, crate::realtime::Session, T)>> {
         use crate::workers::{Executor, Mode};
         ensure!(
             self.executor.mode == Mode::Online && manifest.reader == "gguf",
@@ -480,13 +488,14 @@ impl crate::Runtime {
         })?;
         require_isolation(preflight.cuda)?;
         let selection = catalog::Selection::from(preflight.clone());
-        if !confirm(&selection)? {
-            return Ok(false);
+        let action = confirm(&selection)?;
+        if matches!(action, GgufAction::Cancel) {
+            return Ok(None);
         }
         selection.check_capacity()?;
         Executor::check_runner(&Model::Generation(preflight), check)?;
         let asset = manifest.asset(&part);
-        self.executor.files.author(
+        let (model, verified) = self.executor.files.author(
             asset.borrowed(),
             |file| {
                 let layout = inspect::gguf::layout(file).context(Incompatible)?;
@@ -511,7 +520,15 @@ impl crate::Runtime {
             &|model, file| self.executor.probe(model, file, check),
             check,
         )?;
-        Ok(true)
+        let GgufAction::Open(input) = action else {
+            return Ok(None);
+        };
+        let Model::Generation(llm) = model else {
+            unreachable!()
+        };
+        let selection = catalog::Selection::from(llm);
+        let session = self.open_with(selection.clone(), &verified, check)?;
+        Ok(Some((selection, session, input)))
     }
 }
 

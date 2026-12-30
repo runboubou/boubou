@@ -24,7 +24,7 @@ pub(super) enum Reader {
     Catalog(u32),
     Qwen,
     Text,
-    Probe { hybrid: bool },
+    Probe { hybrid: bool, layers: u32 },
 }
 
 enum Template {
@@ -94,8 +94,8 @@ impl Model {
         let source = weights.chat_template(None)?.to_string()?;
         let template = match reader {
             Reader::Probe { .. } | Reader::Text => {
-                if let Reader::Probe { hybrid } = reader {
-                    check_decoder(&mut weights, hybrid)?;
+                if let Reader::Probe { hybrid, layers } = reader {
+                    check_decoder(&mut weights, hybrid, layers)?;
                 }
                 Template::Text(crate::alloc::bounded(|| {
                     text::Template::new(env, source, &weights.vocab(), maximum)
@@ -170,7 +170,7 @@ fn instructions(history: &[Value]) -> Result<(Option<String>, &[Value])> {
 // The effective attention mode is a context property. A single token is
 // sufficient to ask the backend. no_alloc skips weights, KV and the
 // compute graph, but recurrent state still consumes probe memory.
-fn check_decoder(weights: &mut LlamaModel, hybrid: bool) -> Result<()> {
+fn check_decoder(weights: &mut LlamaModel, hybrid: bool, layers: u32) -> Result<()> {
     use llama_cpp_sys_2 as sys;
     ensure!(
         !weights.is_recurrent() && weights.is_hybrid() == hybrid,
@@ -186,6 +186,12 @@ fn check_decoder(weights: &mut LlamaModel, hybrid: bool) -> Result<()> {
                 && !sys::llama_model_has_encoder(model)
                 && !sys::llama_model_is_diffusion(model),
             "Expected a text decoder"
+        );
+        // The public layer count excludes auxiliary prediction layers.
+        ensure!(
+            sys::llama_model_n_layer(model) + sys::llama_model_n_layer_nextn(model)
+                <= layers as i32,
+            "Decoder exceeds its GGUF layer budget"
         );
         let mut params = sys::llama_context_default_params();
         params.n_ctx = 1;
@@ -309,8 +315,9 @@ impl Model {
             }
             match &mut output {
                 Output::Text(output) => {
-                    if !output.token(&vocab, token, &mut emit)? {
-                        return Ok(Finish::Invalid);
+                    if let Some(end) = output.token(&vocab, token, &mut emit)? {
+                        reason = end;
+                        break;
                     }
                 }
                 Output::Qwen(pending) => {

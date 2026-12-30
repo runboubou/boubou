@@ -107,12 +107,14 @@ pub(in crate::models) fn gguf(
     let cuda = generators().map_err(Unsupported::Hardware)?[0].cuda;
     let context_tokens = layout.map_or(8192, |g| g.context);
     let total = context_tokens.min(8192);
-    let mut peak = bytes;
+    // All eligible placements need at least this much workspace beyond
+    // the weights, even before the header gives us the exact layout.
+    let mut peak = bytes + (1 << 30);
     let mut kv_bytes = 0;
     if let Some(g) = layout {
         // One staging buffer, a possibly duplicated output embedding, and
         // headroom for the tokenizer, render, allocator and graph workspace.
-        peak += g.stage + g.tied + g.state_bytes() + (1 << 30) + 128 * 4 * u64::from(g.vocab);
+        peak += g.stage + g.tied + g.state_bytes() + 128 * 4 * u64::from(g.vocab);
         // Charge every layer for full FP16 K and V, even with a sliding
         // window. Also allow for two attention scores and masks per batch.
         let kv = 2

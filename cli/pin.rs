@@ -66,7 +66,7 @@ impl Pin {
             if manifest.reader == "gguf" {
                 runtime.prepare_gguf(&mut manifest, &check, |_| {
                     stderr(selected)?;
-                    Ok(true)
+                    Ok(pin::GgufAction::<()>::Pin)
                 })?;
                 manifest.record()?
             } else {

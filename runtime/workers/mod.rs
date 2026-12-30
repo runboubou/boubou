@@ -14,7 +14,7 @@ use crate::{
     AfterVerification,
     activity::Preparing,
     models::{
-        cache::Inventory,
+        cache::{Inventory, Verified},
         catalog::{Model, Selection},
     },
 };
@@ -84,6 +84,7 @@ impl Executor {
     pub(crate) fn session(
         &self,
         choices: &Selection,
+        verified: &Verified<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let peak = choices.required_memory();
@@ -105,7 +106,7 @@ impl Executor {
         commands.sort_by_key(|(model, _)| model.pin().is_none());
         let needed = choices.peak();
         for (model, launch) in &mut commands {
-            self.attach_files(model, launch, needed, check)
+            self.attach_files(model, launch, needed, verified, check)
                 .with_context(|| model.clone())?;
         }
         check()?;
@@ -191,7 +192,7 @@ impl Executor {
                     }
                 }
                 let mut launch = Launch::verify(model, false, check)?;
-                self.attach_files(model, &mut launch, needed, check)?;
+                self.attach_files(model, &mut launch, needed, &Verified::default(), check)?;
                 if matches!(model, Model::Speech(_)) {
                     budget::check(
                         needed,

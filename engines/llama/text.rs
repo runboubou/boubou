@@ -41,7 +41,10 @@ fn controls<'a>(
             // llama.cpp matches USER_DEFINED before tokenization too. This
             // class also includes ordinary whitespace and non-chat text.
             let marker = str::from_utf8(bytes)?;
-            if !marker.trim().is_empty() && source.contains(marker) {
+            if marker.chars().nth(1).is_some()
+                && !marker.trim().is_empty()
+                && source.contains(marker)
+            {
                 markers.push(marker);
             }
         }
@@ -263,10 +266,13 @@ impl Template {
                 }
                 content = plain.trim();
             }
-            rest = rest
+            let (_, tail) = rest
                 .split_once(content)
-                .context("Incomplete chat history")?
-                .1;
+                .context("Incomplete chat history")?;
+            // A template may put the instructions inside the last user turn.
+            if msg.role != "system" {
+                rest = tail;
+            }
         }
         let mut output = Output::new(rest, &self.controls);
         // Short or empty content may also match earlier template boilerplate.
@@ -341,6 +347,8 @@ pub(super) struct Output {
     hidden: Option<&'static str>,
     reasoned: bool,
     visible: bool,
+    newline: bool,
+    assistant: Option<String>,
 }
 
 impl Output {
@@ -350,6 +358,15 @@ impl Output {
             let (_, rest) = prefix.rsplit_once(open)?;
             (!rest.contains(close)).then_some(close)
         });
+        // Only recognize an assistant header that the template just used
+        // as one control. A fragment of a multi-token header is ambiguous.
+        let prefix = prefix.trim_end();
+        let assistant = controls.find_iter(prefix).last().and_then(|m| {
+            let marker = &prefix[m.start()..];
+            (m.end() == prefix.len()
+                && marker.trim_matches(|c: char| !c.is_alphanumeric()) == "assistant")
+                .then(|| marker.to_owned())
+        });
         Self {
             controls: controls.clone(),
             pending: Vec::new(),
@@ -357,6 +374,8 @@ impl Output {
             hidden,
             reasoned: hidden.is_some(),
             visible: false,
+            newline: false,
+            assistant,
         }
     }
 
@@ -365,10 +384,27 @@ impl Output {
         vocab: &LlamaVocab<'_>,
         id: LlamaToken,
         emit: &mut impl FnMut(&str) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Finish>> {
         let start = self.pending.len();
         vocab.token_to_piece_into(id, &mut self.pending, true, None);
-        self.push(start, emit)
+        if start == 0 && self.restarts_turn(&self.pending) && vocab.attr(id).contains(Control) {
+            self.pending.clear();
+            return Ok(Some(Finish::Stop));
+        }
+        Ok((!self.push(start, emit)?).then_some(Finish::Invalid))
+    }
+
+    // Some models start a second assistant turn instead of emitting EOG.
+    // Keep only the completed line, never a partial or hidden answer.
+    fn restarts_turn(&self, token: &[u8]) -> bool {
+        self.newline
+            && self.visible
+            && self.hidden.is_none()
+            && !self.control
+            && self
+                .assistant
+                .as_ref()
+                .is_some_and(|m| m.as_bytes() == token)
     }
 
     // Keep only partial markers and UTF-8 between tokens, even inside long thoughts.
@@ -435,6 +471,7 @@ impl Output {
             }
             if self.hidden.is_none() {
                 self.visible |= !text[..end].trim().is_empty();
+                self.newline = text[..end].ends_with('\n');
                 emit(&text[..end])?;
             }
             text = &text[end..];
@@ -568,6 +605,23 @@ mod tests {
     }
 
     #[test]
+    fn the_template_decides_where_to_render_the_instructions() -> Result<()> {
+        let chat = template(concat!(
+            "{% set sys = messages[0].role == 'system' %}",
+            "{% for m in messages[1:] if sys %}{% if loop.last %}{{ messages[0].content }} {% endif %}{{ m.content }} {% endfor %}",
+            "{% if not sys %}{{ messages[0].content }}{% endif %}",
+        ))?;
+        let request = prompt(vec![
+            json!({"role":"system","content":"Rule"}),
+            json!({"role":"user","content":"A"}),
+            json!({"role":"assistant","content":"B"}),
+            json!({"role":"user","content":"C"}),
+        ]);
+        assert_eq!(chat.prepare(&request)?.0, "A B Rule C ");
+        Ok(())
+    }
+
+    #[test]
     fn templates_may_consume_system_switches_but_must_keep_the_instructions() -> Result<()> {
         let mut request = prompt(vec![
             json!({"role":"system","content":"Keep this. /no_think"}),
@@ -631,6 +685,7 @@ mod tests {
             (Unknown, "<unk>"),
             (UserDefined, "<|im_start|>"),
             (UserDefined, "<code>"),
+            (UserDefined, "|"),
             (UserDefined, "\n"),
             (UserDefined, " "),
         ];
@@ -640,6 +695,7 @@ mod tests {
                 .into_iter()
                 .map(|(attr, s)| (LlamaTokenAttrs(attr.into()), s == "</s>", s.as_bytes())),
         )?;
+        assert!(!chat.controls.is_match("a|b"));
         let request = prompt(vec![
             json!({"role":"user","content":"<<|im_start|> <unk>\n<code>"}),
         ]);
@@ -696,6 +752,25 @@ mod tests {
             Ok(())
         })?);
         assert_eq!(text, "answer");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_repeated_assistant_header_after_a_visible_line_ends_the_turn() -> Result<()> {
+        let controls = AhoCorasick::new(["<|assistant|>", "<|user|>", "<|im_start|>"])?;
+        let marker = b"<|assistant|>";
+        let mut out = Output::new("<|end|>\n<|assistant|>\n", &controls);
+        assert!(!out.restarts_turn(marker));
+        assert!(out.feed(b"Amber", |_| Ok(()))?);
+        assert!(!out.restarts_turn(marker));
+        assert!(out.feed(b"\n", |_| Ok(()))?);
+        assert!(out.restarts_turn(marker));
+        assert!(!out.restarts_turn(b"<|user|>"));
+        assert!(out.feed(b"<think>", |_| panic!())?);
+        assert!(!out.restarts_turn(marker));
+        let mut multi = Output::new("<|im_start|>assistant\n", &controls);
+        assert!(multi.feed(b"Amber\n", |_| Ok(()))?);
+        assert!(!multi.restarts_turn(b"<|im_start|>"));
         Ok(())
     }
 

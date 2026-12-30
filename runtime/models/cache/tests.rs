@@ -19,6 +19,19 @@ fn a_new_text_record_needs_an_explicit_isolated_probe_result() -> Result<()> {
     let host = crate::Runtime::new(&dir, true);
     let inventory = &host.executor.files;
     let manifest = crate::test_support::gguf();
+    let mut pending = manifest.clone();
+    pending.variant.clear();
+    let online = crate::Runtime::new(&dir, false);
+    assert!(
+        online
+            .prepare_gguf(
+                &mut pending,
+                &|| panic!("cancelled before checking the worker or transferring weights"),
+                |_| Ok(pin::GgufAction::<()>::Cancel),
+            )?
+            .is_none()
+    );
+    assert!(pending.variant.is_empty());
     let digest = &manifest.files[0].sha256;
     let variant = &manifest.variant;
     let path = inventory.root.join("blobs").join(digest);
@@ -80,7 +93,31 @@ read -r line <&4
     prepare("gguf/1 ready\n", &|| Ok(()))?;
     assert_eq!(records::load(&inventory.root, &record.id)?, record);
     // A verified local selection does not need another probe.
-    prepare("gguf/1 invalid\n", &|| Ok(()))
+    let check = || Ok(());
+    let (selected, verified) = inventory.author(
+        model.assets()[0],
+        |_| Ok(model.clone()),
+        &|_, _| panic!("unexpected probe"),
+        &check,
+    )?;
+    // Only this launch keeps the verified file. Removing the path must not
+    // bypass inspection of the deliberately invalid GGUF fixture.
+    fs::remove_file(path)?;
+    let Model::Generation(llm) = selected else {
+        unreachable!()
+    };
+    let selection = crate::models::catalog::Selection::from(llm);
+    let error = host
+        .open_with(selection.clone(), &verified, &check)
+        .err()
+        .unwrap();
+    assert!(error.is::<Incompatible>());
+    let error = host.open(selection, &check).err().unwrap();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(InferenceError::MissingFiles)
+    ));
+    Ok(())
 }
 
 #[test]
@@ -155,7 +192,7 @@ fn missing_bytes_follow_verified_files_and_count_each_digest_once() -> Result<()
     let missing = || {
         inventory.missing_assets(
             [first, second].into_iter(),
-            &mut Verified::new(),
+            &mut Verified::default(),
             &|| Ok(()),
         )
     };
@@ -201,7 +238,7 @@ fn preparation_rechecks_a_larger_download_and_stays_cancellable() -> Result<()> 
     let transfer = |grant: &Missing, check: &dyn Fn() -> Result<()>| {
         inventory.files(
             &model.assets(),
-            &Verified::new(),
+            &Verified::default(),
             Duration::MAX,
             check,
             &|asset| Ok(Some(grant.limit(asset.sha256))),

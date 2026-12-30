@@ -120,6 +120,15 @@ fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
     bad.id = speech.id.clone();
     for (name, record) in [
         ("bad", bad),
+        (
+            "text",
+            record(
+                "gguf",
+                "new:4096:2048:16:16:4:128:128:32000:15:256:0:0",
+                &[("weights", "model-Q4_K_M.gguf")],
+                &[],
+            ),
+        ),
         ("vad", vad()),
         ("speech", speech),
         (
@@ -140,6 +149,7 @@ fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
         &["pull", "--offline", "@bad"],
         &["run", "@bad", "private-user-input"],
         &["run", "@llm", "  "],
+        &["run", "@text", "  "],
         &["run", "@llm", "--backend", "wrong", "private-user-input"],
         &["run", "@speech", "--voice", "unknown", "private-user-input"],
         &[
@@ -216,6 +226,9 @@ fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
     let report = String::from_utf8(alias.stdout).unwrap();
     assert!(report.contains("Qwen3.5-2B-Q4_K_M"));
     assert!(report.contains("Chat: text and function calls"));
+    let text = run(home, &["doctor", "@text"], 1);
+    let report = String::from_utf8(text.stdout).unwrap();
+    assert!(report.contains("gguf/new") && report.contains("Chat: text only"));
     assert!(!home.join("cache").exists());
 }
 

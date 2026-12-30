@@ -9,7 +9,7 @@ use boubou_runtime::{
     models::{
         MAX_INPUT_CHARS,
         catalog::{Model, Selection, Unsupported},
-        pin::alias,
+        pin::{GgufAction, alias},
     },
     vad::Detection,
 };
@@ -117,7 +117,7 @@ impl Run {
     }
 
     fn infer(
-        mut self,
+        self,
         runtime: &Runtime,
         cache: &Path,
         out: &mut Emit<'_>,
@@ -132,7 +132,6 @@ impl Run {
                 "Give the speaker a name with --voice NAME=hf.co/owner/repo/voices/ID.safetensors."
             ));
         }
-        let mut first = None;
         let trial = if pin::is_hub_source(source) || external {
             ensure!(
                 !self.offline,
@@ -148,16 +147,18 @@ impl Run {
                     Usage::new("Unsupported backend for this model.")
                 );
                 let summary = pin::summary(&manifest);
-                let proceed = runtime.prepare_gguf(&mut manifest, check, |selection| {
-                    first = chat::first(selection, self.input.take(), check)?;
-                    if first.is_some() {
-                        stderr(summary)?;
-                    }
-                    Ok(first.is_some())
+                let ready = runtime.prepare_gguf(&mut manifest, check, |selection| {
+                    let Some(first) = chat::first(selection, self.input, check)? else {
+                        return Ok(GgufAction::Cancel);
+                    };
+                    stderr(summary)?;
+                    Ok(GgufAction::Open(first))
                 })?;
-                if !proceed {
+                let Some((selection, session, first)) = ready else {
                     return Ok(());
-                }
+                };
+                chat::chat(&selection, session, first, out, check)?;
+                return stderr(pin::reproduction(&manifest, &manifest.record()?.id, cache));
             }
             // Hub resolution binds the requested voice as the default. A label
             // or source expression is not the worker's speaker identifier.
@@ -259,18 +260,12 @@ impl Run {
             }
             Model::Generation(llm) => {
                 let selection = Selection::from(llm.clone());
-                let first = if let Some(ready) = first {
-                    ready
-                } else {
-                    let Some(input) = chat::first(&selection, self.input, check)? else {
-                        return Ok(());
-                    };
-                    prepare()?;
-                    input
+                let Some(first) = chat::first(&selection, self.input, check)? else {
+                    return Ok(());
                 };
-                chat::chat(selection, first, out, check, |selection| {
-                    runtime.open(selection, check)
-                })?;
+                prepare()?;
+                let session = runtime.open(selection.clone(), check)?;
+                chat::chat(&selection, session, first, out, check)?;
             }
         }
         if let Some(manifest) = trial {

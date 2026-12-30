@@ -37,7 +37,8 @@ fn waiting(limit: Duration, check: &dyn Fn() -> Result<()>) -> impl Fn() -> Resu
 }
 
 // Only verified local handles from this attempt. Never retain them across a prompt or pause.
-type Verified<'a> = HashMap<(&'a str, u64), fs::File>;
+#[derive(Default)]
+pub(crate) struct Verified<'a>(HashMap<(&'a str, u64), fs::File>);
 
 type Probe<'a> = &'a dyn Fn(&Model, &fs::File) -> Result<()>;
 
@@ -336,7 +337,7 @@ impl Inventory {
     ) -> Result<Option<Missing>> {
         self.missing_assets(
             models.iter().flat_map(Model::assets),
-            &mut Verified::new(),
+            &mut Verified::default(),
             check,
         )
     }
@@ -385,7 +386,7 @@ impl Inventory {
             // Read the partial before the final path, so a rename in between is not missed.
             let kept = kept();
             if let Some(file) = self.reusable(root, asset, &spec, check)? {
-                ready.insert((asset.sha256, asset.size), file);
+                ready.0.insert((asset.sha256, asset.size), file);
                 continue;
             }
             let needed = missing.get_or_insert_default();
@@ -442,7 +443,7 @@ impl Inventory {
     ) -> Result<Option<Missing>> {
         let records = records::Pending::begin(&self.root, models, Duration::MAX, check)?;
         let assets: Vec<_> = models.iter().flat_map(Model::assets).collect();
-        let mut ready = Verified::new();
+        let mut ready = Verified::default();
         if let Some(mut needed) = self.missing_assets(assets.iter().copied(), &mut ready, check)? {
             if let Some(reason) = retry {
                 needed.expand(reason);
@@ -470,16 +471,16 @@ impl Inventory {
 
     /// The reader cannot be selected until the CLI has the verified file.
     /// Keep that handle for inspection, just as in Desktop preparation.
-    pub(in crate::models) fn author(
+    pub(in crate::models) fn author<'a>(
         &self,
-        asset: Asset<&str>,
+        asset: Asset<&'a str>,
         identify: impl FnOnce(&mut fs::File) -> Result<Model>,
         probe: Probe<'_>,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<(Model, Verified<'a>)> {
         let wait = Duration::from_secs(300);
         let _keep = download::retain(&self.root, &waiting(wait, check))?;
-        let mut files = self.files(&[asset], &Verified::new(), wait, check, &|_| {
+        let mut files = self.files(&[asset], &Verified::default(), wait, check, &|_| {
             Access::Download.allowance()
         })?;
         let model = identify(&mut files[0].1)?;
@@ -487,7 +488,10 @@ impl Inventory {
             records::Pending::begin(&self.root, std::slice::from_ref(&model), wait, check)?;
         self.probe_new(&model, &files, probe)?;
         check()?;
-        records.publish(check)
+        records.publish(check)?;
+        let (asset, file) = files.remove(0);
+        let ready = Verified(HashMap::from([((asset.sha256, asset.size), file)]));
+        Ok((model, ready))
     }
 
     pub(crate) fn open<'a>(
@@ -497,7 +501,18 @@ impl Inventory {
         lock_wait: Duration,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<(Asset<&'a str>, fs::File)>> {
-        let mut files = self.files(&model.assets(), &Verified::new(), lock_wait, check, &|_| {
+        self.open_with(model, access, lock_wait, &Verified::default(), check)
+    }
+
+    pub(crate) fn open_with<'a>(
+        &self,
+        model: &'a Model,
+        access: Access,
+        lock_wait: Duration,
+        ready: &Verified<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<(Asset<&'a str>, fs::File)>> {
+        let mut files = self.files(&model.assets(), ready, lock_wait, check, &|_| {
             access.allowance()
         })?;
         if let Some(pin) = model.pin() {
@@ -534,7 +549,7 @@ impl Inventory {
             {
                 let binding = Model::Speech(speaker);
                 let asset = binding.assets().pop().context("Missing speaker file")?;
-                let mut files = self.files(&[asset], &Verified::new(), wait, check, &|_| {
+                let mut files = self.files(&[asset], &Verified::default(), wait, check, &|_| {
                     access.allowance()
                 })?;
                 let mut data = vec![0; usize::try_from(asset.size)?];
@@ -585,7 +600,7 @@ impl Inventory {
             let destination = location(asset);
             let relative = destination.as_path();
             integrity::safe_destination(root, relative)?;
-            if let Some(file) = ready.get(&(asset.sha256, asset.size)) {
+            if let Some(file) = ready.0.get(&(asset.sha256, asset.size)) {
                 files.push((asset, file.try_clone()?));
                 continue;
             }

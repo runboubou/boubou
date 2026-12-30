@@ -469,11 +469,10 @@ impl Lease<'_> {
     }
 
     pub(super) fn release_rejected(self) {
-        // A template refusal, like a context refusal, completes a decoder job.
-        if matches!(self.model, Model::Generation(_)) {
+        // After dispatch, renew a warm lease. A decoder also stays warm
+        // after a first template refusal, just like a context refusal.
+        if self.idle_since.is_some() || matches!(self.model, Model::Generation(_)) {
             self.release();
-        } else {
-            self.release_unused();
         }
     }
 
@@ -595,9 +594,12 @@ mod tests {
         assert!(!pool.loaded(&first));
         pool.acquire(&first, 1, test_support::loaded_reader)?
             .release();
-        let warm = pool.acquire(&alias, 1, || panic!("lost the warm worker"))?;
+        let mut warm = pool.acquire(&alias, 1, || panic!("lost the warm worker"))?;
         assert!(warm.idle_since.is_some());
-        warm.release();
+        let previous = Instant::now() - Duration::from_secs(1);
+        warm.idle_since = Some(previous);
+        warm.release_rejected();
+        pool.expire(previous + KEEP_ALIVE);
         assert!(pool.loaded(&first));
         let changed = pool.acquire(&other, 1, test_support::loaded_reader)?;
         assert!(changed.idle_since.is_none());

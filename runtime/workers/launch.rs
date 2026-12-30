@@ -6,7 +6,7 @@ use crate::{
     InferenceError, Unavailable,
     activity::{Phase, phase},
     models::{
-        cache::Access,
+        cache::{Access, Verified},
         catalog::{Asset, Bound, Decoder, Model, Reader, Speech, Synth},
         pin::Incompatible,
     },
@@ -459,6 +459,7 @@ impl Executor {
         model: &Model,
         launch: &mut Launch,
         needed: Peak,
+        ready: &Verified<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         // A content request must not wait for another consumer's download.
@@ -468,7 +469,7 @@ impl Executor {
             Mode::Online if model.pin().is_some() => (Access::Inspect, Duration::ZERO),
             Mode::Online => (Access::Download, Duration::from_secs(300)),
         };
-        let files = match self.files.open(model, access, wait, check) {
+        let files = match self.files.open_with(model, access, wait, ready, check) {
             Err(e)
                 if self.mode == Mode::Desktop
                     && matches!(e.downcast_ref(), Some(Unavailable::Busy)) =>

@@ -378,7 +378,14 @@ fn only_the_negotiated_schema_allows_an_approval_wait() {
         assert!(events.is_valid(&json!({"state":"waiting"})));
         assert!(events.is_valid(&json!({"state":"cancelled", "code":"cancelled"})));
         assert!(events.is_valid(&json!({"state":"failed", "code":"shutting_down"})));
-        assert!(events.is_valid(&json!({"state":"failed", "code":"unsupported_model"})));
+        for code in [
+            "unsupported_model",
+            "insufficient_capacity",
+            "busy",
+            "runner_unavailable",
+        ] {
+            assert!(events.is_valid(&json!({"state":"failed", "code":code})));
+        }
         assert!(!events.is_valid(&json!({"state":"failed"})));
         assert!(!events.is_valid(&json!({"state":"failed", "code":"cancelled"})));
         assert!(!events.is_valid(&json!({"state":"cancelled", "code":"download_failed"})));

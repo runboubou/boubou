@@ -28,16 +28,15 @@ pub(super) fn first(
 }
 
 pub(super) fn chat(
-    selection: Selection,
+    selection: &Selection,
+    session: Session,
     First {
         interactive,
         mut reply,
     }: First,
     out: &mut Emit<'_>,
     check: &dyn Fn() -> Result<()>,
-    open: impl FnOnce(Selection) -> Result<Session>,
 ) -> Result<()> {
-    let session = open(selection.clone())?;
     loop {
         let notice = answer(&session, reply, interactive, out, check).inspect_err(|error| {
             if error.is::<boubou_runtime::Cancelled>() {
@@ -50,7 +49,7 @@ pub(super) fn chat(
         if !interactive {
             return Ok(());
         }
-        let Some(next) = prompt(&selection, check)? else {
+        let Some(next) = prompt(selection, check)? else {
             return Ok(());
         };
         reply = next;
@@ -151,7 +150,7 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn pinned_chat_opens_the_selected_export_with_its_default_budget() -> Result<()> {
+    fn pinned_chat_keeps_the_export_and_budget_through_the_first_turn() -> Result<()> {
         use boubou_runtime::models::pin::{Manifest, Origin, Part};
         let record = Manifest {
             reader: "qwen35".into(),
@@ -176,17 +175,12 @@ mod tests {
         let budget = llm.defaults;
         let selection = Selection::from(llm);
         let input = first(&selection, Some("hello".into()), &|| Ok(()))?.unwrap();
-        let result = chat(
-            selection,
-            input,
-            &mut |_| panic!(),
-            &|| Ok(()),
-            |selected| {
-                assert_eq!(selected.fields()["llm"], record.id);
-                assert_eq!(selected.context_tokens(), budget.total);
-                Err(boubou_runtime::Cancelled.into())
-            },
-        );
+        assert_eq!(selection.fields()["llm"], record.id);
+        assert_eq!(selection.context_tokens(), budget.total);
+        let (session, _worker) = controlled(selection.clone());
+        let result = chat(&selection, session, input, &mut |_| panic!(), &|| {
+            Err(boubou_runtime::Cancelled.into())
+        });
         assert!(result.unwrap_err().is::<boubou_runtime::Cancelled>());
         Ok(())
     }

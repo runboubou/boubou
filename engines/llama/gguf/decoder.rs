@@ -197,16 +197,20 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     let required =
         |name: &str| field(name)?.with_context(|| format!("Missing GGUF {prefix}{name}"));
     ensure!(
+        field("expert_count")?.unwrap_or(0) == 0,
+        "Mixture-of-experts GGUFs need a different memory estimate"
+    );
+    ensure!(
         values
             .get(&format!("{prefix}attention.causal"))
             .is_none_or(|v| v == &[BOOL as u8, 0, 0, 0, 1])
             && field("pooling_type")?.unwrap_or(0) == 0
-            && field("expert_count")?.unwrap_or(0) == 0
             && field("attention.sliding_window")?.is_none_or(|n| n <= i32::MAX as u32)
             && !values
                 .keys()
                 .filter_map(|k| k.strip_prefix(&prefix))
-                .any(|k| k.starts_with("kda.")
+                .any(|k| k.starts_with("adapters.")
+                    || k.starts_with("kda.")
                     || k.starts_with("ple.")
                     || k.starts_with("wkv.")
                     || k.starts_with("hyper_connection.")
@@ -266,18 +270,27 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
     } else if has_ssm {
         let conv = state_dim("ssm.conv_kernel")?;
         let inner = state_dim("ssm.inner_size")?;
-        let groups = state_dim("ssm.group_count")?;
+        // Ungrouped SSMs have a separate projection instead of grouped B/C.
+        let groups = field("ssm.group_count")?.unwrap_or(0);
+        ensure!(
+            groups <= MAX_WIDTH
+                && (groups != 0 || weights.keys().any(|s| s.ends_with(".ssm_x.weight"))),
+            "Invalid GGUF ssm.group_count"
+        );
         let state = state_dim("ssm.state_size")?;
         state_dim("ssm.time_step_rank")?;
-        let span = inner + 2 * groups * state;
+        let span = inner + 2 * u64::from(groups) * state;
         ensure!(span <= u64::from(u32::MAX), "Invalid GGUF state width");
         (conv - 1) * span + state * inner
     } else {
         0
     };
-    if let Some(ff) = dimensions("feed_forward_length")? {
+    let feed_forward = dimensions("feed_forward_length")?;
+    if let Some(ff) = &feed_forward {
+        // Two 128-token F32 intermediate buffers can each require 64 MiB.
         ensure!(
-            ff.iter().all(|&n| (1..=131_072).contains(&n)),
+            ff.iter()
+                .all(|&n| n <= 131_072 && (n != 0 || recurrent != 0)),
             "Invalid GGUF feed-forward width"
         );
     }
@@ -294,7 +307,12 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
             let tensor = |name| weights.contains_key(&format!("blk.{i}.{name}.weight"));
             let attention = k != 0 && (tensor("attn_q") || tensor("attn_qkv"));
             let state = recurrent > 0 && (tensor("shortconv.conv") || tensor("ssm_conv1d"));
-            (k == 0 || h.is_multiple_of(k)) && (attention || state)
+            // Hybrids can have standalone feed-forward layers.
+            let dense = k == 0
+                && recurrent > 0
+                && feed_forward.as_ref().is_some_and(|ff| ff[i] > 0)
+                && tensor("ffn_up");
+            (k == 0 || h.is_multiple_of(k)) && (attention || state || dense)
         }),
         "Invalid GGUF grouped attention"
     );
@@ -314,7 +332,10 @@ fn decoder(values: &Metadata, weights: &Tensors) -> Result<Layout> {
         architecture: arch,
         context: required("context_length")?,
         width,
-        layers,
+        // Loops share weights but each pass has its own KV cache.
+        layers: layers
+            .checked_mul(field("num_loops")?.unwrap_or(1))
+            .context("Invalid GGUF layer count")?,
         heads: *heads.iter().max().unwrap(),
         kv_heads: *kv.iter().max().unwrap(),
         key: head_size("attention.key_length")?,
@@ -385,6 +406,13 @@ mod tests {
     // Metadata and three tensors suffice for preflight. Only the isolated native
     // reader can establish that a complete model implements this architecture.
     fn scan(change: impl FnOnce(&mut Metadata)) -> Result<Layout> {
+        scan_with(change, |_| {})
+    }
+
+    fn scan_with(
+        change: impl FnOnce(&mut Metadata),
+        add: impl FnOnce(&mut Tensors),
+    ) -> Result<Layout> {
         let mut tokens = [ARRAY, STRING, 2, 0].map(u32::to_le_bytes).concat();
         tokens.extend(&text("A")[4..]);
         tokens.extend(&text("B")[4..]);
@@ -420,8 +448,19 @@ mod tests {
             bytes.extend(offset.to_le_bytes());
         }
         let size = (bytes.len() as u64).next_multiple_of(32) + 544 + 2 * 36864;
-        let (values, weights) = header(bytes.as_slice(), size)?;
+        let (values, mut weights) = header(bytes.as_slice(), size)?;
+        add(&mut weights);
         decoder(&values, &weights)
+    }
+
+    #[test]
+    fn repeated_layers_share_weights_but_count_each_cache() -> Result<()> {
+        let model = scan(|m| {
+            m.insert("new-model.num_loops".into(), number(4));
+        })?;
+        assert_eq!(model.layers, 8);
+        assert_eq!(Layout::parse(&model.variant())?, model);
+        Ok(())
     }
 
     #[test]
@@ -500,9 +539,33 @@ mod tests {
                 m.insert(format!("new-model.ssm.{key}"), number(n));
             }
         };
-        let parallel = scan(ssm)?;
+        let parallel = scan(|m| {
+            ssm(m);
+            m.insert("new-model.feed_forward_length".into(), number(0));
+        })?;
         assert_eq!(parallel.state_bytes(), 2 * 3_188_736);
         assert_eq!(Layout::parse(&parallel.variant())?, parallel);
+        for groups in [None, Some(0)] {
+            let ungrouped = |m: &mut Metadata| {
+                ssm(m);
+                m.remove("new-model.ssm.group_count");
+                if let Some(n) = groups {
+                    m.insert("new-model.ssm.group_count".into(), number(n));
+                }
+            };
+            assert!(scan(ungrouped).is_err());
+            let layout = scan_with(ungrouped, |weights| {
+                weights.insert(
+                    "blk.0.ssm_x.weight".into(),
+                    super::super::Tensor {
+                        shape: vec![256, 256],
+                        kind: Q4_K,
+                        bytes: 36864,
+                    },
+                );
+            })?;
+            assert_eq!(layout.recurrent, 795648);
+        }
         let conv = scan(|m| {
             m.insert("new-model.shortconv.l_cache".into(), number(3));
         })?;
@@ -555,6 +618,11 @@ mod tests {
             ("tokenizer.ggml.model", text("test")),
             ("new-model.attention.causal", vec![BOOL as u8, 0, 0, 0, 0]),
             ("new-model.ssm.inner_size", number(32)),
+            ("new-model.expert_count", number(64)),
+            ("new-model.adapters.count", number(1)),
+            ("new-model.num_loops", number(0)),
+            ("new-model.num_loops", number(257)),
+            ("new-model.num_loops", number(u32::MAX)),
             ("new-model.block_count", number(513)),
             ("new-model.feed_forward_length", number(u32::MAX)),
             ("new-model.attention.head_count", number(0)),
