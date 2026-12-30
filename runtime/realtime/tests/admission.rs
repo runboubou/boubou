@@ -412,6 +412,14 @@ fn a_late_failure_keeps_its_cause() {
     use crate::{InferenceError, Unavailable, models::pin::Incompatible};
     for (cause, code) in [
         (Unavailable::Capacity.into(), "insufficient_capacity"),
+        (
+            Unavailable::Limit("limit".into()).into(),
+            "insufficient_capacity",
+        ),
+        (
+            Unavailable::Measurement("reading").into(),
+            "inference_failed",
+        ),
         (Unavailable::Busy.into(), "busy"),
         (InferenceError::MissingFiles.into(), "missing_files"),
         (Incompatible.into(), "unsupported_model"),

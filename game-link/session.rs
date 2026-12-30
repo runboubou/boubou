@@ -276,6 +276,8 @@ pub fn run(
                 // The selection cannot move to another binding while this one opens.
                 if let Some(game) = &mut selected {
                     match result {
+                        // A pause cannot erase a refusal that already completed.
+                        Err(error) if game.admission_refused(&error) => {}
                         _ if stop.load(Ordering::Acquire) || !game.eligible() => {}
                         Ok(None) => game.request_files(),
                         Ok(Some(session)) => {
@@ -299,26 +301,22 @@ pub fn run(
                             });
                             ready = true;
                         }
-                        Err(error) => match error.downcast_ref::<Unavailable>() {
-                            Some(Unavailable::Capacity) => game.defer(Waiting::Memory),
-                            Some(Unavailable::Busy) => game.defer(Waiting::Busy),
-                            None => {
-                                let reason = preparation_failure(&error);
-                                game.halt(
-                                    if reason == Waiting::Failed
-                                        && matches!(
-                                            error.downcast_ref(),
-                                            Some(InferenceError::MissingFiles)
-                                        )
-                                    {
-                                        Waiting::MissingFiles
-                                    } else {
-                                        reason
-                                    },
-                                );
-                                selected = None;
-                            }
-                        },
+                        Err(error) => {
+                            let reason = preparation_failure(&error);
+                            game.halt(
+                                if reason == Waiting::Failed
+                                    && matches!(
+                                        error.downcast_ref(),
+                                        Some(InferenceError::MissingFiles)
+                                    )
+                                {
+                                    Waiting::MissingFiles
+                                } else {
+                                    reason
+                                },
+                            );
+                            selected = None;
+                        }
                     }
                 }
             }

@@ -1,6 +1,9 @@
 //! What the desktop learns about a game, and what keeps maintenance away from it.
 use super::*;
-use boubou_runtime::activity::{Busy, Entry, Phase};
+use boubou_runtime::{
+    AfterVerification,
+    activity::{Busy, Entry, Phase},
+};
 use desktop::DesktopGroup;
 
 fn poll(group: &mut DesktopGroup, activity: &Activity) {
@@ -377,7 +380,10 @@ fn a_memory_wait_allows_another_game_to_prepare_and_play() {
     for host in &hosts {
         let game = group.active().unwrap();
         assert_eq!(game.reserved(), Some(host.as_str()));
-        game.defer(Waiting::Memory);
+        game.admission_refused(
+            &anyhow::Error::new(Unavailable::Capacity).context(AfterVerification),
+        );
+        assert!(game.reserved().is_some(), "each game has its own retry");
         game.binding.as_mut().unwrap().deferred.as_mut().unwrap().0 -= HEARTBEAT;
         poll(&mut group, &activity);
         poll(&mut group, &activity);
@@ -396,6 +402,143 @@ fn a_memory_wait_allows_another_game_to_prepare_and_play() {
     assert!(done.files_ready());
     poll(&mut group, &activity);
     assert_eq!(group.active().unwrap().reserved(), Some(hosts[1].as_str()));
+}
+
+#[test]
+fn late_refusals_share_one_automatic_retry_per_load() {
+    let activity = Activity::default();
+    let (mut group, folder) = confirmed(&json!({"paused":false}), &activity);
+    let input = folder.0.join("to_boubou.txt");
+    let late = |cause: Unavailable| anyhow::Error::new(cause).context(AfterVerification);
+    poll(&mut group, &activity);
+    let game = group.active().unwrap();
+    let host = game.reserved().unwrap().to_owned();
+    for _ in 0..2 {
+        game.admission_refused(&Unavailable::Capacity.into());
+        game.admission_refused(&Unavailable::Busy.into());
+    }
+    assert!(!game.admission_refused(&boubou_runtime::Cancelled.into()));
+    assert!(game.reserved().is_some(), "preflight can wait indefinitely");
+
+    // The session is refused just as its game pauses.
+    let send = |n, paused| {
+        let line = frame("L", n, &host, 0, 0, &json!({"paused":paused}), &[]);
+        fs::write(&input, line).unwrap();
+    };
+    send(3, true);
+    group
+        .poll(&activity, Waiting::Loading, true, Game::wait)
+        .unwrap();
+    let game = group.active().unwrap();
+    assert!(!game.eligible());
+    game.admission_refused(&late(Unavailable::Busy));
+    game.binding.as_mut().unwrap().deferred.as_mut().unwrap().0 -= HEARTBEAT;
+    assert!(group.failure().is_none());
+    send(4, false);
+    poll(&mut group, &activity);
+    poll(&mut group, &activity);
+
+    // A file wait neither spends nor renews the allowance.
+    group.active().unwrap().request_files();
+    for result in [Waiting::Busy, Waiting::FilesReady] {
+        let (pending, _, _) = group.prepare(false).unwrap();
+        group.finish_files(&pending, result).unwrap();
+    }
+    poll(&mut group, &activity);
+    let game = group.active().unwrap();
+    assert!(game.eligible());
+    game.admission_refused(&late(Unavailable::Capacity));
+    assert!(group.failure() == Some(Waiting::Failed));
+    poll(&mut group, &activity);
+    answer(&folder, "L", "failed");
+
+    group.retry(group.retries()[0].0);
+    poll(&mut group, &activity);
+    let game = group.active().unwrap();
+    assert_eq!(game.reserved(), Some(host.as_str()));
+    game.admission_refused(&late(Unavailable::Capacity));
+    assert!(game.reserved().is_some(), "a retry renews the allowance");
+
+    // A replaced load leaves no target for its result and starts afresh.
+    fs::write(&input, hello("M", "reader")).unwrap();
+    group
+        .poll(&activity, Waiting::Loading, true, Game::wait)
+        .unwrap();
+    assert!(group.active().is_none());
+    let host = answer(&folder, "M", "setup");
+    let state = json!({"paused":false});
+    fs::write(&input, frame("M", 2, &host, 0, 0, &state, &[])).unwrap();
+    poll(&mut group, &activity);
+    let game = group.active().unwrap();
+    game.admission_refused(&late(Unavailable::Busy));
+    assert!(game.reserved().is_some());
+    game.admission_refused(&late(Unavailable::Busy));
+    assert!(group.failure() == Some(Waiting::Failed));
+}
+
+#[test]
+fn a_file_setup_can_retry_a_measurement_but_not_a_known_limit() {
+    // The Linux case lowers this process's memory limit.
+    #[cfg(target_os = "linux")]
+    if crate::test_support::passed_alone() {
+        return;
+    }
+    let activity = Activity::default();
+    let folder = Folder::new();
+    let input = folder.0.join("to_boubou.txt");
+    let setup = hello("S", "reader")
+        .replace(LLM, &pin("llm", "").pin)
+        .replace("\"game\":", "\"prepare_only\":true,\"game\":");
+    fs::write(&input, &setup).unwrap();
+    let mut group = DesktopGroup::new(vec![folder.0.clone()], |_| true);
+    poll(&mut group, &activity);
+    let host = answer(&folder, "S", "setup");
+    let echo = frame("S", 2, &host, 0, 0, &json!({"paused":true}), &[]);
+    fs::write(&input, echo).unwrap();
+    poll(&mut group, &activity);
+    group.prepare(false).unwrap();
+    let game = group.finish_files(&host, Waiting::Busy).unwrap();
+    game.admission_refused(&Unavailable::Measurement("memory").into());
+    poll(&mut group, &activity);
+    answer(&folder, "S", "failed");
+    assert!(group.prepare(false).is_none());
+    group.retry(group.retries()[0].0);
+    poll(&mut group, &activity);
+
+    let (_, _models, _) = group.prepare(false).unwrap();
+    let game = group.finish_files(&host, Waiting::Busy).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    game.admission_refused(&Unavailable::Limit("too large".into()).into());
+    // Prove that a retry measures again, even when it only prepares files.
+    #[cfg(target_os = "linux")]
+    {
+        game.admission_refused(&Unavailable::Measurement("memory").into());
+        poll(&mut group, &activity);
+        let bytes = _models.required_memory() - 1;
+        let limit = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: bytes,
+        };
+        // SAFETY: limit is initialized and applies only to this isolated process.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+        group.retry(group.retries()[0].0);
+    }
+    poll(&mut group, &activity);
+    assert!(group.failure().is_none() && group.retries().is_empty());
+    assert!(group.prepare(false).is_none());
+    let deadline = Instant::now() + WAIT;
+    while !fs::read_to_string(folder.0.join("to_game.json"))
+        .is_ok_and(|mail| mail.contains("\"insufficient_capacity\""))
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fs::write(&input, setup.replace("\"S\"", "\"T\"")).unwrap();
+        poll(&mut group, &activity);
+        answer(&folder, "T", "failed");
+    }
 }
 
 #[test]

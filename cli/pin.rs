@@ -65,7 +65,7 @@ impl Pin {
             let record = manifest.record()?;
             let model = record.model(None, None)?;
             stderr(summary(&manifest))?;
-            model.check_capacity().map_err(anyhow::Error::msg)?;
+            model.check_capacity()?;
             runtime.prepare_bundle(&model, &check)?;
             record
         };

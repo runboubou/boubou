@@ -22,16 +22,30 @@ pub fn check_cancel(stopped: &AtomicBool) -> Result<()> {
 pub enum Unavailable {
     Busy,
     Capacity,
+    Limit(String),
+    Measurement(&'static str),
 }
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Busy => "The selected worker is busy.",
             Self::Capacity => "The selected models exceed available memory.",
+            Self::Limit(reason) => reason,
+            Self::Measurement(reason) => reason,
         })
     }
 }
 impl std::error::Error for Unavailable {}
+
+/// A session admission failure after checking the startup files can repeat expensive work.
+#[derive(Debug)]
+pub struct AfterVerification;
+
+impl std::fmt::Display for AfterVerification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Session admission failed after file verification")
+    }
+}
 
 #[derive(Debug)]
 pub enum InferenceError {

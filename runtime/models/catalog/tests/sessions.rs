@@ -1,5 +1,37 @@
 use super::*;
 
+fn whisper_host() -> Result<Option<(Runtime, Selection)>> {
+    let Some(dir) = isolated_host()? else {
+        return Ok(None);
+    };
+    let file = dir.join("qwen").join(STT.files[0].path);
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(file, b"a")?;
+    let ready = std::str::from_utf8(crate::protocol::whisper::READY)?;
+    test_support::write_program(
+        &dir.join("boubou-whisper"),
+        &format!("#!/bin/sh\nprintf '%s' '{ready}' >&4\nread -r line <&4\n"),
+    );
+    let models = Selection {
+        budget: TokenBudget::default(),
+        stt: Some(Bound::builtin(&STT)),
+        llm: None,
+        tts: None,
+        vad: None,
+        turn: None,
+    };
+    Ok(Some((Runtime::new(&dir, true), models)))
+}
+
+/// Another host's live claim, too large to admit anything beside it.
+fn full_peer(path: &Path) -> Result<fs::File> {
+    use std::io::Write;
+    let mut record = fs::File::create_new(path)?;
+    fs2::FileExt::lock_exclusive(&record)?;
+    write!(record, "{:021}", u64::MAX)?;
+    Ok(record)
+}
+
 #[test]
 fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
     let Some(dir) = isolated_host()? else {
@@ -47,7 +79,6 @@ fn all_workers_must_still_be_alive_when_the_last_one_is_ready() -> Result<()> {
 
 #[test]
 fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<()> {
-    use std::io::Write;
     let Some(dir) = isolated_host()? else {
         return Ok(());
     };
@@ -123,71 +154,95 @@ fn a_failed_voice_change_keeps_the_session_reservation_for_recovery() -> Result<
     fs2::FileExt::try_lock_exclusive(&record)?;
     drop(record);
 
-    // Another host can make even a replacement impossible. Checking online
-    // capacity must not evict the current reader before preparation.
-    let online = Runtime::new(&dir, false);
-    online.executor.lease(&first, &|| Ok(()))?.release();
-    let mut held = fs::File::create_new(folder.join("1"))?;
-    fs2::FileExt::lock_exclusive(&held)?;
-    write!(held, "{:021}", u64::MAX)?;
-    let rejected = online.executor.lease(&second, &|| Ok(())).err().unwrap();
-    assert!(matches!(
-        rejected.downcast_ref(),
-        Some(crate::Unavailable::Capacity)
-    ));
-    assert!(online.executor.pool.loaded(&first));
+    // Another host can make even a replacement impossible. Checking capacity
+    // before retiring the current reader must preserve it across all modes.
+    let session = runtime.session_workers(&models, &|| Ok(()))?;
+    let [desktop, online] = [Runtime::desktop(&dir), Runtime::new(&dir, false)];
+    for executor in [
+        &*session,
+        &runtime.executor,
+        &desktop.executor,
+        &online.executor,
+    ] {
+        executor.lease(&first, &|| Ok(()))?.release();
+        let peer = full_peer(&folder.join("9"))?;
+        let rejected = executor.lease(&second, &|| Ok(())).err().unwrap();
+        assert!(matches!(
+            rejected.downcast_ref(),
+            Some(crate::Unavailable::Capacity)
+        ));
+        assert!(executor.pool.loaded(&first));
+        drop(peer);
+        fs::remove_file(folder.join("9"))?;
+    }
     Ok(())
 }
 
 #[test]
-fn a_session_can_reclaim_only_idle_file_workers_on_capacity_failure() -> Result<()> {
+fn a_session_preserves_its_reader_and_file_workers_when_reclaim_cannot_help() -> Result<()> {
     use crate::Unavailable;
-    let Some(dir) = isolated_host()? else {
+    let Some((runtime, models)) = whisper_host()? else {
         return Ok(());
-    };
-    let file = dir.join("qwen").join(STT.files[0].path);
-    fs::create_dir_all(file.parent().unwrap())?;
-    fs::write(file, b"a")?;
-    let ready = std::str::from_utf8(crate::protocol::whisper::READY)?;
-    test_support::write_program(
-        &dir.join("boubou-whisper"),
-        &format!("#!/bin/sh\nprintf '%s' '{ready}' >&4\nread -r line <&4\n"),
-    );
-    let runtime = Runtime::new(&dir, true);
-    let models = Selection {
-        budget: TokenBudget::default(),
-        stt: Some(Bound::builtin(&STT)),
-        llm: None,
-        tts: None,
-        vad: None,
-        turn: None,
     };
     let session = runtime.session_workers(&models, &|| Ok(()))?;
     let model = Model::Recognition(Bound::builtin(&STT));
     let file = runtime.executor.lease(&model, &|| Ok(()))?;
-    let admit = || {
-        session.with_capacity(|| {
-            anyhow::ensure!(!runtime.executor.pool.loaded(&model), Unavailable::Capacity);
-            Ok(())
-        })
-    };
-    assert!(admit().is_err());
-    file.release();
-    let busy = session.with_capacity::<()>(|| Err(Unavailable::Busy.into()));
+    let folder = dirs::data_local_dir().unwrap().join("boubou/workers");
+    let peer = full_peer(&folder.join("2"))?;
+    let refused = || session.lease(&model, &|| Ok(())).err().unwrap();
     assert!(matches!(
-        busy.unwrap_err().downcast_ref(),
-        Some(Unavailable::Busy)
+        refused().downcast_ref(),
+        Some(Unavailable::Capacity)
     ));
-    let pressure = session.with_capacity::<()>(|| {
-        Err(anyhow::Error::new(Unavailable::Capacity).context(crate::workers::DeviceMemory))
-    });
+    file.release();
     assert!(matches!(
-        pressure.unwrap_err().downcast_ref(),
+        refused().downcast_ref(),
         Some(Unavailable::Capacity)
     ));
     assert!(runtime.executor.pool.loaded(&model));
-    admit()?;
-    assert!(!runtime.executor.pool.loaded(&model));
     assert!(session.pool.loaded(&model));
+    drop(peer);
+    session.lease(&model, &|| Ok(()))?.release();
+    Ok(())
+}
+
+#[test]
+fn only_capacity_lost_after_preflight_is_reported_as_late() -> Result<()> {
+    use crate::{
+        AfterVerification, Unavailable,
+        activity::{Phase, Source},
+    };
+    let Some((runtime, models)) = whisper_host()? else {
+        return Ok(());
+    };
+    let folder = dirs::data_local_dir().unwrap().join("boubou/workers");
+    fs::create_dir_all(&folder)?;
+    // Admission ignores the locked record until its name becomes a number.
+    let [hidden, live] = ["peer", "9"].map(|name| folder.join(name));
+    let _peer = full_peer(&hidden)?;
+    let op = runtime.activity.admit(Source::Game, None).unwrap();
+    // The peer appears before preflight, before reservation, then while loading.
+    for (phase, late) in [
+        (Phase::Waiting, false),
+        (Phase::Verifying, true),
+        (Phase::Loading, true),
+    ] {
+        let check = || -> Result<()> {
+            if op.phase() == phase && hidden.exists() {
+                fs::rename(&hidden, &live)?;
+            }
+            Ok(())
+        };
+        let error = op
+            .run(|| runtime.open(models.clone(), &check))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error.downcast_ref(), Some(Unavailable::Capacity)),
+            "{phase:?}: {error:#}"
+        );
+        assert_eq!(error.is::<AfterVerification>(), late, "{phase:?}");
+        fs::rename(&live, &hidden)?;
+    }
     Ok(())
 }

@@ -16,7 +16,7 @@ pub mod trace;
 mod workers;
 
 pub use digest::hex;
-pub use error::{Cancelled, InferenceError, Unavailable, check_cancel};
+pub use error::{AfterVerification, Cancelled, InferenceError, Unavailable, check_cancel};
 pub use host::Runtime;
 pub use inference::{generation, tts, vad};
 pub use json::parse_json;

@@ -59,8 +59,8 @@ impl Request<'_, '_> {
         let Some(_working) = self.begin() else {
             return Refusal::ShuttingDown.send(&mut client, self.cors, self.parsed);
         };
-        if selection.check_capacity().is_err() {
-            return self.stopped(&mut client, Unavailable::Capacity.into());
+        if let Err(error) = selection.check_capacity() {
+            return self.stopped(&mut client, error.into());
         }
         // A robot that loses power sends no close frame or FIN. Reclaim
         // the session even when there are no audio frames to write.

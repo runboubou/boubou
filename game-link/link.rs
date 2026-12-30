@@ -17,6 +17,7 @@ use app::{App, Button};
 #[cfg(windows)]
 use boubou_runtime::platform::random_hex as token;
 use boubou_runtime::{
+    Unavailable,
     activity::{Activity, Operation, Source},
     models::catalog::Selection,
     realtime::{
@@ -142,6 +143,8 @@ struct Binding {
     /// A terminal preparation outcome belongs to this binding until an explicit retry.
     halted: Option<Waiting>,
     retry: Option<u64>,
+    /// This load has used its one automatic retry after verification.
+    retried: bool,
     files: Files,
     deferred: Option<(Instant, Waiting)>,
     /// A record awaits its first write. Heartbeats alone never set this.
@@ -218,7 +221,7 @@ impl Game {
             .and_then(|_| self.label());
         let Some(b) = &mut self.binding else { return };
         if !reserved {
-            if b.halted.is_some() && b.retry.is_none() && b.heard.elapsed() < STALE {
+            if b.confirmed && b.halted.is_some() && b.retry.is_none() && b.heard.elapsed() < STALE {
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static RETRY: AtomicU64 = AtomicU64::new(1);
                 b.retry = Some(RETRY.fetch_add(1, Ordering::Relaxed));
@@ -409,7 +412,7 @@ impl Binding {
         } else {
             Files::Unchecked
         };
-        Ok(Some(Self {
+        let mut binding = Self {
             load: frame.load,
             host,
             setup,
@@ -439,10 +442,31 @@ impl Binding {
             operation: None,
             halted: None,
             retry: None,
+            retried: false,
             files,
             deferred: None,
             delivering: false,
-        }))
+        };
+        binding.check_capacity();
+        Ok(Some(binding))
+    }
+
+    fn check_capacity(&mut self) {
+        if let Ok(setup) = &self.setup
+            && let Err(error) = setup.models.check_capacity()
+        {
+            self.refuse_capacity(&error);
+        }
+    }
+
+    /// A known limit is a setup error. A failed measurement offers a retry.
+    fn refuse_capacity(&mut self, error: &Unavailable) {
+        if matches!(error, Unavailable::Limit(_)) {
+            self.setup = Err(json!({"code":"insufficient_capacity","field":"selection"}));
+        } else {
+            self.halted = Some(Waiting::Failed);
+        }
+        self.release();
     }
 
     /// Hides this binding at once. A worker that is still stopping keeps its own copy.

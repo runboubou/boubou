@@ -22,18 +22,25 @@ impl Scratch {
             .collect();
         let peak = claims.iter().map(|(_, p)| *p).sum();
         // The fixture specifies the worker budget after foreground headroom.
-        Ok(
-            claim(&self.0, &mut claims, peak, None, &|| Ok(()), |reserve| {
-                Some((10 + reserve, free + reserve))
-            })?
-            .1,
-        )
+        Ok(claim(
+            &self.0,
+            &mut claims,
+            peak,
+            None,
+            None,
+            &|| Ok(()),
+            |reserve| Some((10 + reserve, free + reserve)),
+        )?
+        .1)
     }
 
     fn refused(&self, bytes: u64, free: u64) {
         let error = self.hold(&[bytes], free).unwrap_err();
         assert!(
-            matches!(error.downcast_ref(), Some(Unavailable::Capacity)),
+            matches!(
+                error.downcast_ref(),
+                Some(Unavailable::Capacity | Unavailable::Limit(_))
+            ),
             "{error:#}"
         );
     }
@@ -51,9 +58,15 @@ fn a_suspended_peer_cannot_hold_admission_after_cancellation_or_timeout() -> Res
     let lock = fs::File::create(budget.0.join("lock"))?;
     lock.lock_exclusive()?;
     let wait = |active: &dyn Fn() -> Result<()>| {
-        claim(&budget.0, &mut [], Peak::default(), None, active, |_| {
-            unreachable!("still locked")
-        })
+        claim(
+            &budget.0,
+            &mut [],
+            Peak::default(),
+            None,
+            None,
+            active,
+            |_| unreachable!("still locked"),
+        )
         .unwrap_err()
     };
     assert!(wait(&|| Err(crate::Cancelled.into())).is::<crate::Cancelled>());
@@ -115,8 +128,13 @@ fn session_eligibility_includes_only_the_cold_launch_allowance() {
         Selection::resolve([("stt", "whisper-large-v3-turbo"), ("tts", "omnivoice:0.6b")]).unwrap();
     assert_eq!(models.required_memory(), 14 << 30);
     let minimum = if cfg!(windows) { 16 } else { 14 } << 30;
-    assert!(models.peak().check_host_memory(Some(minimum - 1)).is_err());
-    assert!(models.peak().check_host_memory(Some(minimum)).is_ok());
+    assert!(
+        models
+            .peak()
+            .check_host_memory(Some(minimum - 1), None)
+            .is_err()
+    );
+    assert!(models.peak().check_host_memory(Some(minimum), None).is_ok());
 }
 
 #[test]
@@ -124,15 +142,15 @@ fn windows_leaves_room_for_the_foreground_without_recharging_a_warm_session() {
     assert_eq!(windows_reserve(1, 0, None), 2 << 30);
     assert_eq!(windows_reserve(1, 1, None), 4 << 30);
     let old = Peak::new(&SPEECH, 1);
-    assert_eq!(windows_reserve(2, 1, Some(Credit::Resize(old))), 2 << 30);
-    assert_eq!(windows_reserve(1, 1, Some(Credit::Resize(old))), 0);
-    assert_eq!(windows_reserve(4, 1, Some(Credit::Idle(old))), 2 << 30);
-    assert_eq!(windows_reserve(4, 2, Some(Credit::Idle(old))), 4 << 30);
+    assert_eq!(windows_reserve(2, 1, Some(old.ram)), 2 << 30);
+    assert_eq!(windows_reserve(1, 1, Some(old.ram)), 0);
+    assert_eq!(windows_reserve(4, 0, None), 2 << 30);
+    assert_eq!(windows_reserve(4, 1, None), 4 << 30);
     assert_eq!(windows_reserve(0, 1, None), 0);
     let idle = Peak::new(&SPEECH, 8 << 30);
     let mut ram = Reserved::default();
     ram.add(idle.ram, idle.ram);
-    let reserve = windows_reserve(idle.ram, ram.used, Some(Credit::Idle(idle)));
+    let reserve = windows_reserve(idle.ram, ram.used - idle.ram, None);
     let replace = |available| ram.check(idle.ram, idle.ram, reserve, (16 << 30, available));
     assert!(replace(1 << 30).is_err());
     assert!(replace(2 << 30).is_ok());
@@ -157,21 +175,116 @@ fn check_every_record_and_current_headroom_even_when_starting_alone() -> Result<
 }
 
 #[test]
-fn replacing_an_idle_worker_can_release_more_than_the_new_job_needs() -> Result<()> {
-    let budget = Scratch::new("replace");
-    let _held = budget.hold(&[8], 10)?;
-    let idle = Peak::new(&SPEECH, 8);
-    let replacement = Peak::new(&SPEECH, 4);
-    claim(
-        &budget.0,
-        &mut [],
-        replacement,
-        Some(Credit::Idle(idle)),
-        &|| Ok(()),
-        |reserve| Some((10 + reserve, 4 + reserve)),
-    )?;
-    // The estimate must leave the original claim intact.
-    budget.refused(4, 10);
+#[cfg(unix)]
+fn recovery_counts_only_held_idle_workers_and_stops_when_the_request_fits() -> Result<()> {
+    use crate::test_support::Server;
+    use std::io::Read;
+    fn reader(record: File) -> Result<Server> {
+        let mut command = Server::command("/bin/sh");
+        command.args(["-c", "printf R >&4; read -r line <&4"]);
+        let worker = Server::native(command, record)?;
+        worker
+            .stream()
+            .set_read_timeout(Some(Duration::from_secs(2)))?;
+        worker.stream().read_exact(&mut [0])?;
+        Ok(worker)
+    }
+    if passed_alone() {
+        return Ok(());
+    }
+    let scratch = Scratch::new("recover");
+    let other = Model::select("transcription", "whisper-tiny").unwrap();
+    let pair = || -> Result<Pool> {
+        let [small, large] = scratch.hold(&[3, 6], 10)?.try_into().unwrap();
+        Ok(Pool::with_workers(vec![
+            (SPEECH, reader(small)?),
+            (other.clone(), reader(large)?),
+        ]))
+    };
+    let pool = pair()?;
+    let admit = |mode: Recovery<'_>, free: Option<u64>, bytes, active: &dyn Fn() -> Result<()>| {
+        claim(
+            &scratch.0,
+            &mut [],
+            Peak::new(&SPEECH, bytes),
+            None,
+            Some(mode),
+            active,
+            |_| free.map(|n| (10, n)),
+        )
+        .map(drop)
+    };
+    let recover = Recovery::Reclaim(&pool);
+    assert!(matches!(
+        admit(recover, None, 4, &|| Ok(()))
+            .unwrap_err()
+            .downcast_ref(),
+        Some(Unavailable::Measurement(_))
+    ));
+    assert!(admit(recover, Some(2), 4, &|| Ok(())).is_err());
+    admit(Recovery::Preview(&pool), Some(10), 4, &|| Ok(()))?;
+    assert!(pool.loaded(&SPEECH) && pool.loaded(&other));
+    scratch.refused(4, 10);
+
+    // The worker's file still exists but a different host now owns its old name.
+    let old = scratch.0.join("1");
+    let hidden = scratch.0.join("stale");
+    fs::rename(&old, &hidden)?;
+    let peer = scratch.hold(&[7], 10)?;
+    assert!(admit(recover, Some(10), 4, &|| Ok(())).is_err());
+    assert!(pool.loaded(&SPEECH) && pool.loaded(&other));
+    drop(peer);
+    fs::rename(hidden, old)?;
+
+    admit(recover, Some(10), 4, &|| Ok(()))?;
+    assert!(!pool.loaded(&SPEECH) && pool.loaded(&other));
+    drop(pool);
+
+    let pool = pair()?;
+    let recover = Recovery::Reclaim(&pool);
+    // The 6-unit reader is leased after projection. Recompute before stopping
+    // the 3-unit reader: it suffices for 4 but cannot make room for 7.
+    for bytes in [7, 4] {
+        let taken = std::cell::RefCell::new(None);
+        let first = std::cell::Cell::new(true);
+        let result = admit(recover, Some(10), bytes, &|| {
+            if !first.replace(false) && taken.borrow().is_none() {
+                taken.replace(Some(pool.acquire(&other, 6, || panic!("warm"))?));
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), bytes == 4);
+        assert_eq!(pool.loaded(&SPEECH), bytes == 7);
+        taken.take().unwrap().release();
+    }
+    assert!(pool.loaded(&other));
+
+    drop(pool);
+    let pool = pair()?;
+    // A request for 8 would require both.
+    let cancelled = admit(Recovery::Reclaim(&pool), Some(10), 8, &|| {
+        ensure!(pool.loaded(&SPEECH), crate::Cancelled);
+        Ok(())
+    });
+    assert!(cancelled.unwrap_err().is::<crate::Cancelled>());
+    assert!(!pool.loaded(&SPEECH) && pool.loaded(&other));
+    drop(pool);
+
+    // A newer idle reader crashed. Reaping it alone suffices.
+    let pool = pair()?;
+    let dying = pool.acquire(&other, 6, || panic!("warm"))?;
+    dying
+        .worker()
+        .stream()
+        .shutdown(std::net::Shutdown::Write)?;
+    dying.release();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pool.loaded(&other) {
+        ensure!(Instant::now() < deadline, "reader still alive");
+        thread::yield_now();
+    }
+    admit(Recovery::Reclaim(&pool), Some(10), 4, &|| Ok(()))?;
+    assert!(pool.loaded(&SPEECH));
     Ok(())
 }
 
@@ -182,12 +295,14 @@ fn a_replaced_voice_returns_only_the_extra_charge() -> Result<()> {
     }
     assert!(folder()?.starts_with(std::env::var_os("HOME").unwrap()));
     let mut worker = Command::new("worker");
-    let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], &|| Ok(()))?
-        .pop()
-        .unwrap();
+    let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], None, &|| {
+        Ok(())
+    })?
+    .pop()
+    .unwrap();
     for (next, expected) in [(80, 80), (60, 60), (20, 40), (40, 40)] {
         let change = Resize::AfterVoiceExit { slot: 40, next };
-        resize(&record, &SPEECH, change, &|| Ok(()))?;
+        resize(&record, &SPEECH, change, None, &|| Ok(()))?;
         assert_eq!(read_peak(&record)?, expected);
     }
     Ok(())
@@ -199,18 +314,26 @@ fn an_expansion_is_charged_before_use_and_shrink_waits_for_idle() -> Result<()> 
         return Ok(());
     }
     let mut worker = Command::new("worker");
-    let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], &|| Ok(()))?
-        .pop()
-        .unwrap();
-    assert_eq!(resize(&record, &SPEECH, Resize::Live(80), &|| Ok(()))?, 40);
+    let record = reserve_all(&mut [(&mut worker, Peak::new(&SPEECH, 40))], None, &|| {
+        Ok(())
+    })?
+    .pop()
+    .unwrap();
+    assert_eq!(
+        resize(&record, &SPEECH, Resize::Live(80), None, &|| Ok(()))?,
+        40
+    );
     assert_eq!(read_peak(&record)?, 80);
     assert!(matches!(
-        resize(&record, &SPEECH, Resize::Live(u64::MAX), &|| Ok(()))
+        resize(&record, &SPEECH, Resize::Live(u64::MAX), None, &|| Ok(()))
             .unwrap_err()
             .downcast_ref(),
-        Some(Unavailable::Capacity)
+        Some(Unavailable::Limit(_))
     ));
-    assert_eq!(resize(&record, &SPEECH, Resize::Live(40), &|| Ok(()))?, 80);
+    assert_eq!(
+        resize(&record, &SPEECH, Resize::Live(40), None, &|| Ok(()))?,
+        80
+    );
     assert_eq!(read_peak(&record)?, 80);
     let admission = lock(&folder()?, &|| Ok(()))?;
     shrink(&record, 40)?;
@@ -238,6 +361,7 @@ fn warm_residency_is_not_counted_twice_and_the_last_exit_frees_the_claim() -> Re
         &budget.0,
         &mut [(&mut command, peak)],
         peak,
+        None,
         None,
         &|| Ok(()),
         |_| Some((10, 10)),
@@ -288,6 +412,7 @@ fn a_cpu_host_accounts_for_a_gpu_peers_system_memory() -> Result<()> {
             &mut [],
             Peak::default(),
             None,
+            None,
             &|| Ok(()),
             |_| Some((16 << 30, free)),
         )
@@ -318,6 +443,7 @@ fn a_cold_cuda_claim_pins_the_visible_gpu_before_loading() -> Result<()> {
             &budget.0,
             &mut [(command, peak)],
             peak,
+            None,
             None,
             &|| Ok(()),
             |_| Some((u64::MAX, u64::MAX)),

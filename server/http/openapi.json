@@ -239,7 +239,7 @@
             "$ref": "#/components/responses/ExcessBody"
           },
           "503": {
-            "description": "The service is stopping or the selection cannot run on this host. A selection that exceeds physical capacity returns runner_unavailable with the reason before streaming.",
+            "description": "The service is stopping or the selection cannot run on this host. An over-budget selection or a failed memory reading returns runner_unavailable with the reason before streaming.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -364,7 +364,7 @@
             "$ref": "#/components/responses/ExcessBody"
           },
           "503": {
-            "description": "The service is stopping, required assets or records are missing or invalid, the worker is unavailable or the selection exceeds physical capacity.",
+            "description": "The service is stopping, required assets or records are missing or invalid, the worker is unavailable, the selection exceeds capacity or a memory reading failed.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -1234,7 +1234,7 @@
             "$ref": "#/components/responses/WrongMethod"
           },
           "503": {
-            "description": "The service is stopping, a model record is missing or corrupt, the hardware cannot run a selected model or the stages exceed physical capacity.",
+            "description": "The service is stopping, a model record is missing or corrupt, the hardware cannot run a selected model, the stages exceed capacity or a memory reading failed.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControlNoStore"
@@ -3385,7 +3385,7 @@
         }
       },
       "Unavailable": {
-        "description": "The server is stopping, files are missing or damaged, the worker did not start or the selection exceeds local capacity. Do not retry an uncertain request automatically.",
+        "description": "The server is stopping, files are missing or damaged, the worker did not start, the selection exceeds local capacity or a memory reading failed. Do not retry an uncertain request automatically.",
         "headers": {
           "Cache-Control": {
             "$ref": "#/components/headers/CacheControlNoStore"

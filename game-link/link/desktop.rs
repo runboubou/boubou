@@ -1,7 +1,7 @@
 //! Discovery chooses one folder and one confirmed host challenge. Stage selection
 //! belongs to Runtime. No load, even with identical models, reuses an old session.
 use super::*;
-use boubou_runtime::{activity::Phase, models::cache::NoSpace};
+use boubou_runtime::{AfterVerification, activity::Phase, models::cache::NoSpace};
 
 pub(super) mod key;
 
@@ -106,9 +106,6 @@ impl Setup {
         if Outbox::room(load, host, ready).is_none() {
             return Err(invalid("config"));
         }
-        models
-            .check_capacity()
-            .map_err(|_| json!({"code":"insufficient_capacity","field":"selection"}))?;
         Ok(Self {
             game,
             models,
@@ -261,6 +258,28 @@ impl Game {
         self.binding.as_mut().unwrap().deferred = Some((Instant::now() + HEARTBEAT, reason));
     }
 
+    /// Only completed refusals after verification spend this load's retry.
+    pub(crate) fn admission_refused(&mut self, error: &anyhow::Error) -> bool {
+        let Some(cause) = error.downcast_ref::<Unavailable>() else {
+            return false;
+        };
+        let binding = self.binding.as_mut().unwrap();
+        let wait = match cause {
+            Unavailable::Capacity => Waiting::Memory,
+            Unavailable::Busy => Waiting::Busy,
+            _ => {
+                binding.refuse_capacity(cause);
+                return true;
+            }
+        };
+        if error.is::<AfterVerification>() && std::mem::replace(&mut binding.retried, true) {
+            self.halt(Waiting::Failed);
+        } else {
+            self.defer(wait);
+        }
+        true
+    }
+
     pub(crate) fn waiting_for_memory(&self) -> bool {
         self.binding.as_ref().is_some_and(|b| {
             !b.activated
@@ -411,7 +430,7 @@ impl DesktopGroup {
     pub(crate) fn failure(&self) -> Option<Waiting> {
         self.games
             .iter()
-            .filter_map(|g| g.binding.as_ref()?.halted)
+            .filter_map(|g| g.binding.as_ref().filter(|b| b.confirmed)?.halted)
             .max_by_key(|reason| match reason {
                 Waiting::DiskSpace(_) => 2,
                 Waiting::Failed => 1,
@@ -439,12 +458,14 @@ impl DesktopGroup {
         {
             binding.halted = None;
             binding.retry = None;
+            binding.retried = false;
             binding.deferred = None;
             binding.files = if binding.prepare_only() {
                 Files::Needed
             } else {
                 Files::Unchecked
             };
+            binding.check_capacity();
         }
     }
 

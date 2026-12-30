@@ -118,7 +118,7 @@ impl Request<'_, '_> {
                 Err(error) => return self.unselected(&mut client, error),
             };
             if let Err(reason) = selection.check_capacity() {
-                return self.hardware(&mut client, None, &reason);
+                return self.hardware(&mut client, None, &reason.to_string());
             }
             selection.models().collect()
         } else {
@@ -158,7 +158,7 @@ impl Request<'_, '_> {
                 Err(error) => return self.unsupported(&mut client, error),
             };
             if let Err(reason) = model.check_capacity() {
-                return self.hardware(&mut client, Some("model"), &reason);
+                return self.hardware(&mut client, Some("model"), &reason.to_string());
             }
             vec![model]
         };

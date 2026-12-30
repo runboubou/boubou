@@ -1,9 +1,6 @@
 //! A worker belongs to one request until it confirms idle. Launching or stopping a
 //! worker never holds the pool lock.
-use super::{
-    Server,
-    budget::{self, Peak},
-};
+use super::{Server, budget};
 use crate::{
     Unavailable,
     models::{
@@ -21,8 +18,10 @@ use std::{
 
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
 
+#[derive(Default)]
 pub struct Pool {
-    capacity: u64,
+    // A private session has a fixed allocation. Standalone requests use the current host limit.
+    capacity: Option<u64>,
     entries: Mutex<HashMap<Model, Entry>>,
     // A session owns the speech slot even between voice-specific workers.
     pub(super) voice: Option<(Model, File)>,
@@ -33,16 +32,33 @@ type ExitCheck = Box<dyn FnMut() -> bool + Send>;
 #[derive(Default)]
 struct Entry {
     bytes: u64,
+    record: Option<u64>,
     idle: Option<(Server, Instant)>,
     loaded: bool,
     pending: Option<ExitCheck>,
+}
+
+// A refused lease can restore the same worker under another alias.
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(super) struct Candidate {
+    pub since: Instant,
+    pub record: u64,
+}
+
+impl Entry {
+    fn candidate(&self) -> Option<Candidate> {
+        Some(Candidate {
+            since: self.idle.as_ref()?.1,
+            record: self.record?,
+        })
+    }
 }
 
 pub struct Lease<'a> {
     pool: &'a Pool,
     model: Model,
     worker: Option<Server>,
-    pub(super) fresh: bool,
+    pub(super) idle_since: Option<Instant>,
 }
 
 // The reader fixes the role of each file in launch order. Only settings
@@ -106,11 +122,13 @@ impl Pool {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_workers(workers: Vec<(Model, Server)>) -> Self {
         let mut pool = Pool::new(u64::MAX);
-        for (model, worker) in workers {
+        let now = Instant::now();
+        for (i, (model, worker)) in workers.into_iter().rev().enumerate() {
             pool.entries.get_mut().unwrap().insert(
                 model,
                 Entry {
-                    idle: Some((worker, Instant::now())),
+                    record: budget::record_id(worker.reservation()).ok(),
+                    idle: Some((worker, now - Duration::from_millis(i as u64))),
                     loaded: true,
                     ..Entry::default()
                 },
@@ -121,9 +139,8 @@ impl Pool {
 
     pub fn new(capacity: u64) -> Self {
         Self {
-            capacity,
-            entries: Mutex::default(),
-            voice: None,
+            capacity: Some(capacity),
+            ..Self::default()
         }
     }
 
@@ -156,7 +173,7 @@ impl Pool {
     }
 
     /// Keep the reservation while the process and its descendants are shutting down.
-    fn retire(&self, model: &Model, worker: Server) {
+    pub(super) fn retire(&self, model: &Model, worker: Server) {
         if self.stop(model, worker).is_ok() {
             self.forget(model);
         }
@@ -179,7 +196,7 @@ impl Pool {
 
     // Only the thread that took the check can free the slot. Never repeat the
     // stop signal: the original process group number may have been reused.
-    fn reap(&self) -> bool {
+    fn reap(&self) {
         let pending: Vec<_> = self
             .entries
             .lock()
@@ -187,16 +204,14 @@ impl Pool {
             .iter_mut()
             .filter_map(|(model, entry)| entry.pending.take().map(|check| (model.clone(), check)))
             .collect();
-        let mut freed = false;
         for (model, mut check) in pending {
             if check() {
-                freed = true;
+                drop(check);
                 self.forget(&model);
             } else {
                 self.defer(&model, check);
             }
         }
-        freed
     }
 
     fn forget(&self, model: &Model) {
@@ -220,42 +235,45 @@ impl Pool {
 
     pub fn expire(&self, now: Instant) {
         self.reap();
-        self.retire_idle(|_, at| now.saturating_duration_since(at) >= KEEP_ALIVE);
+        self.retire_idle(|at| now.saturating_duration_since(at) >= KEEP_ALIVE);
     }
 
     /// A live session keeps healthy workers between turns. A crashed
     /// worker's watcher still holds its claim until we retire it.
-    pub(crate) fn reap_session(&self) {
+    pub(crate) fn reap_finished(&self) {
         self.reap();
-        self.retire_idle(|_, _| false);
+        self.retire_idle(|_| false);
     }
 
-    pub(crate) fn evict_idle(&self, device_only: bool) -> bool {
-        let reaped = self.reap();
-        self.retire_idle(|model, _| !device_only || model.uses_vram()) || reaped
-    }
-
-    // Estimate only. A launch must reserve the full peak after eviction.
-    pub(super) fn reclaimable(&self) -> Result<Peak> {
-        self.reap();
-        // An idle decoder can retain a larger context than its default.
-        // Read the reservation outside the pool lock.
-        let records: Vec<_> = self
-            .entries
+    pub(super) fn candidates(&self) -> Vec<Candidate> {
+        self.entries
             .lock()
             .unwrap()
-            .iter()
-            .filter_map(|(model, e)| {
-                Some((model.clone(), e.idle.as_ref()?.0.reservation().try_clone()))
-            })
-            .collect();
-        records
-            .into_iter()
-            .map(|(model, file)| Ok(Peak::new(&model, budget::read_peak(&file?)?)))
-            .sum()
+            .values()
+            .filter_map(Entry::candidate)
+            .collect()
     }
 
-    fn retire_idle(&self, eligible: impl Fn(&Model, Instant) -> bool) -> bool {
+    /// If any projected release disappeared, recheck the smaller set first.
+    pub(super) fn take_idle(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        index: usize,
+    ) -> Option<(Model, Server)> {
+        let mut entries = self.entries.lock().unwrap();
+        let count = candidates.len();
+        candidates.retain(|item| entries.values().any(|e| e.candidate() == Some(*item)));
+        if candidates.len() != count {
+            return None;
+        }
+        let victim = candidates.swap_remove(index);
+        let (id, entry) = entries
+            .iter_mut()
+            .find(|(_, e)| e.candidate() == Some(victim))?;
+        Some((id.clone(), entry.idle.take()?.0))
+    }
+
+    fn retire_idle(&self, eligible: impl Fn(Instant) -> bool) {
         let retired: Vec<_> = self
             .entries
             .lock()
@@ -263,15 +281,13 @@ impl Pool {
             .iter_mut()
             .filter_map(|(id, entry)| {
                 let idle = entry.idle.as_mut()?;
-                let retire = eligible(id, idle.1) || idle.0.finished();
+                let retire = eligible(idle.1) || idle.0.finished();
                 retire.then(|| (id.clone(), entry.idle.take().unwrap().0))
             })
             .collect();
-        let any = !retired.is_empty();
         for (id, worker) in retired {
             self.retire(&id, worker);
         }
-        any
     }
 
     #[cfg(test)]
@@ -301,10 +317,13 @@ impl Pool {
 
     // Claim before slow preparation. Idle workers remain usable until the
     // replacement is pinned, but new requests must fit alongside this claim.
-    fn claim(&self, model: &Model, bytes: u64) -> Result<Option<Server>> {
+    fn claim(&self, model: &Model, bytes: u64) -> Result<Option<(Server, Instant)>> {
         self.reap();
+        let capacity = self
+            .capacity
+            .or_else(crate::platform::memory)
+            .ok_or(Unavailable::Measurement("Cannot measure total memory."))?;
         let mut entries = self.entries.lock().unwrap();
-        let used = self.charged(entries.iter());
         let existing = entries
             .get_key_value(model)
             // Per-job voices may run concurrently. Only a free process
@@ -314,16 +333,22 @@ impl Pool {
                     .iter()
                     .find(|(id, e)| e.idle.is_some() && self.matches(id, model))
             });
-        let exclusive = self.speech_slot(model).is_some()
-            || existing.is_none() && self.capacity.saturating_sub(used) < bytes;
-        let busy = entries.iter().filter(|(_, e)| e.idle.is_none());
-        if existing.is_some_and(|(_, e)| e.idle.is_none())
-            || exclusive && busy.clone().any(|(id, _)| same_binding(id, model))
-        {
-            bail!(Unavailable::Busy)
-        }
-        if self.capacity.saturating_sub(self.charged(busy)) < bytes {
-            bail!(Unavailable::Capacity)
+        let mut busy = entries.iter().filter(|(_, e)| e.idle.is_none());
+        let full = capacity.saturating_sub(self.charged(busy.clone())) < bytes;
+        let occupied = existing.is_some_and(|(_, e)| e.idle.is_none())
+            || (self.speech_slot(model).is_some() || full)
+                && busy.any(|(id, _)| same_binding(id, model));
+        if occupied || full {
+            drop(entries);
+            if self.capacity.is_none() {
+                // A known constraint takes precedence over a transient local refusal.
+                model.check_capacity()?;
+            }
+            bail!(if occupied {
+                Unavailable::Busy
+            } else {
+                Unavailable::Capacity
+            })
         }
         // Move only an admitted idle worker. Retention and slot accounting
         // follow the current binding, even after a change of alias.
@@ -335,42 +360,33 @@ impl Pool {
             .entry(model.clone())
             .or_insert_with(|| prior.unwrap_or_default());
         entry.bytes = bytes;
-        Ok(entry.idle.take().map(|(worker, _)| worker))
+        Ok(entry.idle.take())
     }
 
-    fn make_room(&self, model: &Model) -> Result<()> {
-        loop {
-            self.reap();
-            let mut entries = self.entries.lock().unwrap();
-            let used = self.charged(entries.iter());
-            // A voice may still be exiting after a failed stop or a concurrent
-            // reap. A session cannot lend that slot to another process.
-            if (self.speech_slot(model).is_some() || used > self.capacity)
-                && entries
-                    .iter()
-                    .any(|(id, e)| id != model && same_binding(id, model) && e.idle.is_none())
-            {
-                bail!(Unavailable::Busy)
-            }
-            // Prefer the old voice to the oldest idle worker of another stage.
-            let victim = entries
-                .iter()
-                .filter_map(|(id, entry)| {
-                    let other = !same_binding(id, model);
-                    (!other || used > self.capacity).then_some((id, other, entry.idle.as_ref()?.1))
-                })
-                .min_by_key(|&(_, other, at)| (other, at));
-            let Some((id, _, _)) = victim else {
-                if used > self.capacity {
-                    bail!(Unavailable::Busy)
-                }
-                return Ok(());
-            };
-            let id = id.clone();
-            let old = entries.get_mut(&id).unwrap().idle.take().unwrap().0;
-            drop(entries);
-            self.retire(&id, old);
+    // Replacement is about binding ownership. Only the ledger can choose
+    // unrelated workers to retire for memory.
+    fn replace_voice(&self, model: &Model) -> Result<()> {
+        if !matches!(model, Model::Speech(_)) {
+            return Ok(());
         }
+        self.reap();
+        let other = |id: &Model| id != model && same_binding(id, model);
+        let old = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|(id, _)| other(id))
+            .find_map(|(id, entry)| Some((id.clone(), entry.idle.take()?.0)));
+        if let Some((id, worker)) = old {
+            self.retire(&id, worker);
+        }
+        // A standalone launch can pay for a second process. A session must
+        // see the previous voice leave its one shared slot first.
+        if self.speech_slot(model).is_some() && self.entries.lock().unwrap().keys().any(other) {
+            bail!(Unavailable::Busy)
+        }
+        Ok(())
     }
 
     pub(crate) fn acquire_ready<T>(
@@ -381,16 +397,16 @@ impl Pool {
         launch: impl FnOnce(T) -> Result<Server>,
         ready: impl FnOnce(&Server) -> Result<()>,
     ) -> Result<Lease<'_>> {
-        let mut worker = self.claim(model, bytes)?;
-        let fresh = worker.as_mut().is_none_or(|w| w.check().is_err());
-        if fresh {
+        let (mut worker, mut idle_since) = self.claim(model, bytes)?.unzip();
+        if worker.as_mut().is_none_or(|w| w.check().is_err()) {
+            idle_since = None;
             if let Some(stale) = worker.take() {
                 self.stop(model, stale)?;
             }
             let _preparing = crate::activity::Preparing;
             let started = prepare()
                 .and_then(|prepared| {
-                    self.make_room(model)?;
+                    self.replace_voice(model)?;
                     launch(prepared)
                 })
                 .inspect_err(|_| self.forget(model))?;
@@ -398,14 +414,19 @@ impl Pool {
                 self.retire(model, started);
                 return Err(error);
             }
-            self.entries.lock().unwrap().get_mut(model).unwrap().loaded = true;
+            // A worker without a matching record can never supply an idle credit.
+            let record = budget::record_id(started.reservation()).ok();
+            let mut entries = self.entries.lock().unwrap();
+            let entry = entries.get_mut(model).unwrap();
+            entry.record = record;
+            entry.loaded = true;
             worker = Some(started);
         }
         Ok(Lease {
             pool: self,
             model: model.clone(),
             worker,
-            fresh,
+            idle_since,
         })
     }
 }
@@ -417,8 +438,8 @@ impl Lease<'_> {
 
     /// A refusal before dispatch must not leave a new reservation behind.
     pub(super) fn release_unused(self) {
-        if !self.fresh {
-            self.release();
+        if let Some(since) = self.idle_since {
+            self.release_at(since);
         }
     }
 
@@ -427,7 +448,11 @@ impl Lease<'_> {
     }
 
     /// Only a worker that has confirmed idle may return to the pool.
-    pub fn release(mut self) {
+    pub fn release(self) {
+        self.release_at(Instant::now());
+    }
+
+    fn release_at(mut self, since: Instant) {
         if !self.reusable() {
             return;
         }
@@ -440,8 +465,7 @@ impl Lease<'_> {
         {
             return;
         }
-        entries.get_mut(&self.model).unwrap().idle =
-            self.worker.take().map(|w| (w, Instant::now()));
+        entries.get_mut(&self.model).unwrap().idle = self.worker.take().map(|w| (w, since));
     }
 }
 
@@ -526,19 +550,30 @@ mod tests {
             refused(2).downcast_ref(),
             Some(Unavailable::Capacity)
         ));
+        // This fixture does not use a real reservation.
+        pool.entries.lock().unwrap().get_mut(&first).unwrap().record = Some(7);
+        let candidates = pool.candidates();
+        let expiry = Instant::now() + KEEP_ALIVE;
+        pool.acquire(&alias, 1, || panic!("lost the warm worker"))?
+            .release_unused();
+        assert!(pool.candidates() == candidates && candidates.len() == 1);
+        pool.expire(expiry);
+        assert!(!pool.loaded(&first));
+        pool.acquire(&first, 1, test_support::loaded_reader)?
+            .release();
         let warm = pool.acquire(&alias, 1, || panic!("lost the warm worker"))?;
-        assert!(!warm.fresh);
+        assert!(warm.idle_since.is_some());
         warm.release();
         assert!(pool.loaded(&first));
         let changed = pool.acquire(&other, 1, test_support::loaded_reader)?;
-        assert!(changed.fresh);
+        assert!(changed.idle_since.is_none());
         assert!(!pool.loaded(&first));
 
         // A second standalone request can also pay for its own slot.
         let concurrent = Pool::new(2);
         let one = concurrent.acquire(&first, 1, test_support::loaded_reader)?;
         let two = concurrent.acquire(&alias, 1, test_support::loaded_reader)?;
-        assert!(one.fresh && two.fresh);
+        assert!(one.idle_since.is_none() && two.idle_since.is_none());
         drop((one, two));
 
         let mut session = Pool::new(2);
@@ -550,7 +585,8 @@ mod tests {
         assert!(
             session
                 .acquire(&alias, 1, test_support::loaded_reader)?
-                .fresh
+                .idle_since
+                .is_none()
         );
         Ok(())
     }
@@ -573,10 +609,10 @@ mod tests {
     fn a_larger_speaker_keeps_the_session_slot_but_has_a_larger_live_charge() -> Result<()> {
         let (first, second) = speaker_sizes();
         let mut pool = Pool::new(first.host_peak(0));
-        assert!(pool.slot_bytes(&second) > pool.capacity);
+        assert!(pool.slot_bytes(&second) > pool.capacity.unwrap());
         pool.voice = Some((first, File::open(std::env::current_exe()?)?));
-        assert_eq!(pool.slot_bytes(&second), pool.capacity);
-        assert_eq!(second.host_peak(0), pool.capacity + 2048);
+        assert_eq!(pool.slot_bytes(&second), pool.capacity.unwrap());
+        assert_eq!(second.host_peak(0), pool.capacity.unwrap() + 2048);
         Ok(())
     }
 
@@ -622,10 +658,10 @@ mod tests {
         pool.claim(&large, 1)?;
         budget::shrink(&record, large.peak())?;
         pool.defer(&large, Box::new(|| false));
-        assert!(!pool.reap());
+        pool.reap();
         assert_eq!(budget::read_peak(&record)?, large.peak());
         pool.defer(&large, Box::new(|| true));
-        assert!(pool.reap());
+        pool.reap();
         assert_eq!(budget::read_peak(&record)?, initial.peak());
         Ok(())
     }
@@ -718,13 +754,13 @@ mod tests {
         assert_eq!(failed.err().unwrap().to_string(), "missing voice");
         assert!(pool.loaded(&SPEECH));
         let voice = pool.acquire(&alternate, 1, test_support::loaded_reader)?;
-        assert!(voice.fresh);
+        assert!(voice.idle_since.is_none());
         assert!(pool.loaded(&SPEECH));
         assert!(pool.loaded(&recognizer));
         assert!(!pool.entries.lock().unwrap().contains_key(&SPEECH));
         voice.release();
         let reused = pool.acquire(&alternate, 1, || panic!("must reuse"))?;
-        assert!(!reused.fresh);
+        assert!(reused.idle_since.is_some());
         Ok(())
     }
 
@@ -837,71 +873,27 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_rechecks_delayed_exits_even_when_no_worker_is_idle() {
-        let pool = Pool::new(1);
-        pool.entries.lock().unwrap().insert(
-            SPEECH,
-            Entry {
-                bytes: 1,
-                pending: Some(Box::new(|| true)),
-                ..Entry::default()
-            },
-        );
-        assert!(pool.evict_idle(false));
-        assert!(!pool.evict_idle(false));
-    }
-
-    #[test]
-    fn an_exit_during_preparation_frees_the_slot_before_launch() -> Result<()> {
-        use crate::test_support;
-        if test_support::responding_to_speech()? {
+    fn recheck_a_delayed_exit_before_reporting_pressure() -> Result<()> {
+        use std::process::Command;
+        if crate::test_support::passed_alone() {
             return Ok(());
         }
-        let pool = Pool::new(1);
-        pool.acquire(&SPEECH, 1, test_support::loaded_reader)?
-            .release();
-        let lease = pool.acquire_ready(
-            &OTHER,
-            1,
-            || {
-                let mut entries = pool.entries.lock().unwrap();
-                let (mut worker, _) = entries.get_mut(&SPEECH).unwrap().idle.take().unwrap();
-                drop(entries);
-                worker.stop()?;
-                pool.defer(&SPEECH, Box::new(move || worker.exited()));
-                Ok(())
-            },
-            |()| test_support::loaded_reader(),
-            |_| Ok(()),
-        )?;
-        assert!(lease.fresh);
-        Ok(())
-    }
-
-    #[test]
-    fn device_recovery_can_reveal_a_separate_host_limit() -> Result<()> {
-        use crate::{Runtime, test_support};
-        if test_support::responding_to_speech()? {
-            return Ok(());
-        }
-        let runtime = Runtime::new(&std::env::temp_dir(), true);
-        let pool = &runtime.executor.pool;
-        pool.acquire(&SPEECH, 1, test_support::loaded_reader)?
-            .release();
-        pool.entries.lock().unwrap().insert(
-            OTHER,
-            Entry {
-                pending: Some(Box::new(|| true)),
-                ..Entry::default()
-            },
-        );
-        runtime.executor.with_capacity(|| {
-            if pool.entries.lock().unwrap().contains_key(&OTHER) {
-                return Err(anyhow::Error::new(Unavailable::Capacity).context(budget::DeviceMemory));
-            }
-            anyhow::ensure!(!pool.loaded(&SPEECH), Unavailable::Capacity);
+        let pool = Pool::default();
+        let mut command = Command::new("pending");
+        let claim = budget::Peak::new(&SPEECH, 1);
+        let record = budget::reserve_all(&mut [(&mut command, claim)], None, &|| Ok(()))?
+            .pop()
+            .unwrap();
+        drop(command);
+        budget::shrink(&record, u64::MAX)?;
+        pool.claim(&SPEECH, 1)?;
+        let mut held = Some(record);
+        pool.defer(&SPEECH, Box::new(move || held.take().is_some()));
+        budget::check(claim, None, Some(budget::Recovery::Preview(&pool)), &|| {
             Ok(())
-        })
+        })?;
+        assert!(pool.entries.lock().unwrap().is_empty());
+        Ok(())
     }
 
     #[test]

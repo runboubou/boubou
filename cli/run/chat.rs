@@ -10,7 +10,7 @@ pub(super) fn chat(
 ) -> Result<()> {
     let interactive = input.is_none() && io::stdin().is_terminal();
     let mut reply = if interactive {
-        selection.check_capacity().map_err(anyhow::Error::msg)?;
+        selection.check_capacity()?;
         let Some(reply) = prompt(&selection, check)? else {
             return Ok(());
         };

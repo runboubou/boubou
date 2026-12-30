@@ -43,7 +43,7 @@ impl From<anyhow::Error> for ResultPart {
     fn from(error: anyhow::Error) -> Self {
         use crate::{InferenceError, Unavailable, models::pin::Incompatible};
         match (error.downcast_ref(), error.downcast_ref()) {
-            (Some(Unavailable::Capacity), _) => Self::Capacity,
+            (Some(Unavailable::Capacity | Unavailable::Limit(_)), _) => Self::Capacity,
             (Some(Unavailable::Busy), _) => Self::Busy,
             (_, Some(InferenceError::MissingFiles)) => Self::MissingFiles,
             _ if error.is::<Incompatible>() => Self::Incompatible,

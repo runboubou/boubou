@@ -63,7 +63,7 @@ impl Runtime {
         // Never wait for process exit with the session list locked.
         let sessions = self.sessions.lock().unwrap().clone();
         for session in sessions.iter().filter_map(Weak::upgrade) {
-            session.pool.reap_session();
+            session.pool.reap_finished();
         }
     }
 

@@ -127,7 +127,7 @@ Both setup routes report pre-stream HTTP errors with `error.code` and
 | `409` | `busy` | All 8 concurrent setup slots are occupied |
 | `413` | `body_too_large` | JSON body exceeds 64 KiB |
 | `503` | `missing_files` | Unstaged assets or missing/corrupt record on `check` (`error.param` names `model` or the Realtime stage and `error.message` gives the operator `boubou pull` command) |
-| `503` | `runner_unavailable` | Missing worker or selection exceeding physical capacity |
+| `503` | `runner_unavailable` | Missing worker, over-budget selection or failed memory check |
 | `503` | `shutting_down` | Service is stopping |
 
 See the [Node client example](examples/README.md) for a runnable client that
@@ -404,9 +404,10 @@ Omit unused stages. For text alone, send only `llm`. To require
 a backend, add `stt_backend`, `llm_backend` or `tts_backend` alongside its
 model. For pinned stages, prepare full `bb1.` pins first and pass their short
 `bd1.` IDs in the query string. BouBou checks credentials, stored records,
-model selection and physical memory before upgrading (returning
-`503 missing_files` for a missing record and `503 insufficient_capacity` when
-capacity is exceeded). Downloads and loading happen after the upgrade.
+model selection and memory limits before upgrading (returning
+`503 missing_files` for a missing record, `503 insufficient_capacity` when
+capacity is exceeded or `503 runner_unavailable` when a memory check fails).
+Downloads and loading happen after the upgrade.
 Wait for `session.created` and check the models and backends in its
 `session` object. Reconnect to change them.
 
@@ -418,7 +419,7 @@ Use `session.update` to select another voice on the same backend.
 
 During startup the service answers pings and queues at most 64 data messages
 totaling up to 64 KiB. Overflow closes the connection with code 1009.
-If a model fails to load, the service sends an `error` event and closes
+If startup fails, the service sends an `error` event and closes
 with code 1011. For example, missing offline weights give `missing_files`
 and the affected stage in `error.param`. No session starts in that case.
 A connection becomes usable only after `session.created` flushes and stays
@@ -631,9 +632,18 @@ release memory. Internal cache alignment gives the app no extra tokens.
 
 Runtime reserves the whole selection before launching its workers. File
 jobs can run alongside live sessions when memory permits. They share
-verified files and keep separate workers. A busy file worker returns 409.
-Insufficient capacity or missing offline assets return 503. Worker reads
-have a 30-second deadline. Decoder progress counts during long prompt
+verified files and keep separate workers. Standalone requests read the
+current memory limit, so raising it needs no restart.
+
+Before output starts, a busy worker or lock returns `409 busy`. Missing
+offline assets return `503 missing_files`. Insufficient memory returns
+`503 insufficient_capacity`, except that setup reports an over-budget
+selection as `503 runner_unavailable`. A failed memory check also returns
+`503 runner_unavailable`. In a live Realtime session it reports
+`inference_failed` or `transcription_failed`. BouBou does not replay the
+request. The next one measures again.
+
+Worker reads have a 30-second deadline. Decoder progress counts during long prompt
 processing, before the first visible token. Audio jobs in Realtime also
 time out after 120 seconds without output, excluding output backpressure.
 Game Link also applies `timeout_ms` to background requests. After cancellation,

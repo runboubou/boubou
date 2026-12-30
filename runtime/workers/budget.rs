@@ -1,6 +1,7 @@
 //! Crash-released reservations across all hosts running as the same user.
-use crate::Unavailable;
+use super::{Pool, pool::Candidate};
 use crate::{
+    Unavailable,
     models::catalog::{Model, Selection},
     platform,
 };
@@ -14,6 +15,7 @@ use std::os::{
     unix::fs::{FileExt as _, OpenOptionsExt},
 };
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     process::Command,
@@ -28,7 +30,7 @@ use windows_sys::Win32::{
 /// Identifies which idle workers can free the missing memory. The public
 /// refusal is the same on dedicated and unified memory hosts.
 #[derive(Debug)]
-pub(crate) struct DeviceMemory;
+struct DeviceMemory;
 
 impl std::fmt::Display for DeviceMemory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -64,7 +66,7 @@ impl Model {
     }
 
     /// Check physical feasibility at the binding's default context, without reserving it.
-    pub fn check_capacity(&self) -> Result<(), String> {
+    pub fn check_capacity(&self) -> Result<(), Unavailable> {
         Peak::new(self, self.peak()).check_capacity()
     }
 }
@@ -82,61 +84,78 @@ impl Selection {
 
     /// A selection that exceeds physical RAM cannot recover by waiting
     /// for other sessions. Transient headroom is checked at admission.
-    pub fn check_capacity(&self) -> Result<(), String> {
+    pub fn check_capacity(&self) -> Result<(), Unavailable> {
         self.peak().check_capacity()
     }
 }
 
 impl Peak {
-    fn check_host_memory(&self, total: Option<u64>) -> Result<(), String> {
+    fn check_host_memory(
+        &self,
+        total: Option<u64>,
+        _previous: Option<u64>,
+    ) -> Result<(), Unavailable> {
         let bytes = self.ram;
         #[cfg(windows)]
-        let bytes = bytes.saturating_add(windows_reserve(bytes, 0, None));
-        if total.is_none_or(|total| bytes > total) {
+        let bytes = bytes.saturating_add(windows_reserve(bytes, 0, _previous));
+        if bytes > total.ok_or(Unavailable::Measurement("Cannot measure total memory."))? {
             let gib = bytes.div_ceil(1 << 30);
-            return Err(format!(
+            return Err(Unavailable::Limit(format!(
                 "BouBou budgets {gib} GiB of memory for this selection and context. Choose a smaller model or context."
-            ));
+            )));
         }
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
-    fn fits_process_limit(self) -> bool {
+    fn check_process_limit(self) -> Result<(), Unavailable> {
         if self.largest_reader == 0 {
-            return true;
+            return Ok(());
         }
         let mut limit = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
         // SAFETY: getrlimit fills the supplied structure on success.
-        unsafe {
-            libc::getrlimit(libc::RLIMIT_AS, &mut limit) == 0
-                && self.largest_reader <= limit.rlim_cur
+        if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 {
+            return Err(Unavailable::Measurement(
+                "Cannot measure the per-process memory limit.",
+            ));
         }
+        if self.largest_reader > limit.rlim_cur {
+            return Err(Unavailable::Limit(
+                "A pinned model exceeds this host's per-process memory limit.".into(),
+            ));
+        }
+        Ok(())
     }
 
-    fn check_capacity(&self) -> Result<(), String> {
+    pub(super) fn check_capacity(&self) -> Result<(), Unavailable> {
         #[cfg(target_os = "linux")]
-        if !self.fits_process_limit() {
-            return Err("A pinned model exceeds this host's per-process memory limit.".into());
-        }
-        self.check_host_memory(platform::memory())?;
+        self.check_process_limit()?;
+        self.check_host_memory(platform::memory(), None)?;
         #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
-        if let Some(needed) = self.vram {
+        if self.vram.is_some() {
             let card = platform::device().ok();
             #[cfg(target_os = "linux")]
             let card = card.flatten();
             let (total, _) = card
                 .and_then(|gpu| gpu.memory().ok())
-                .ok_or("Cannot measure video memory.")?;
-            if total < needed {
-                let gib = needed.div_ceil(1 << 30);
-                return Err(format!(
-                    "BouBou budgets {gib} GiB of video memory for this selection and context. Choose a smaller model or context."
-                ));
-            }
+                .ok_or(Unavailable::Measurement("Cannot measure video memory."))?;
+            self.check_video_memory(total)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+    fn check_video_memory(&self, total: u64) -> Result<(), Unavailable> {
+        if let Some(needed) = self.vram
+            && total < needed
+        {
+            let gib = needed.div_ceil(1 << 30);
+            return Err(Unavailable::Limit(format!(
+                "BouBou budgets {gib} GiB of video memory for this selection and context. Choose a smaller model or context."
+            )));
         }
         Ok(())
     }
@@ -170,22 +189,28 @@ impl std::iter::Sum for Peak {
 }
 
 #[derive(Clone, Copy)]
-enum Credit {
-    Idle(Peak),
-    Resize(Peak),
+pub(super) enum Recovery<'a> {
+    Preview(&'a Pool),
+    Reclaim(&'a Pool),
 }
 
-pub(super) fn check(peak: Peak, idle: Peak, active: &dyn Fn() -> Result<()>) -> Result<()> {
-    admit(&mut [], peak, Some(Credit::Idle(idle)), active).map(drop)
+pub(super) fn check(
+    peak: Peak,
+    resize: Option<&File>,
+    recovery: Option<Recovery<'_>>,
+    active: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    admit(&mut [], peak, resize, recovery, active).map(drop)
 }
 
 /// Attach all reservations under one lock, before starting any worker.
 pub(super) fn reserve_all(
     commands: &mut [(&mut Command, Peak)],
+    pool: Option<&Pool>,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<File>> {
     let peak = commands.iter().map(|(_, peak)| *peak).sum();
-    Ok(admit(commands, peak, None, active)?.1)
+    Ok(admit(commands, peak, None, pool.map(Recovery::Reclaim), active)?.1)
 }
 
 #[cfg(unix)]
@@ -208,6 +233,7 @@ pub(super) fn resize(
     record: &File,
     model: &Model,
     change: Resize,
+    pool: Option<&Pool>,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<u64> {
     let previous = read_peak(record)?;
@@ -220,8 +246,13 @@ pub(super) fn resize(
             (peak, peak)
         }
     };
-    let current = Credit::Resize(Peak::new(model, previous));
-    let _guard = admit(&mut [], Peak::new(model, peak), Some(current), active)?;
+    let _guard = admit(
+        &mut [],
+        Peak::new(model, peak),
+        Some(record),
+        pool.map(Recovery::Reclaim),
+        active,
+    )?;
     if charge != previous {
         write_peak(record, charge)?;
     }
@@ -315,12 +346,13 @@ pub(super) fn shrink(record: &File, bytes: u64) -> Result<()> {
 fn admit(
     commands: &mut [(&mut Command, Peak)],
     peak: Peak,
-    credit: Option<Credit>,
+    resize: Option<&File>,
+    recovery: Option<Recovery<'_>>,
     active: &dyn Fn() -> Result<()>,
 ) -> Result<(File, Vec<File>)> {
     #[cfg(target_os = "linux")]
-    ensure!(peak.fits_process_limit(), Unavailable::Capacity);
-    claim(&folder()?, commands, peak, credit, active, |_| {
+    peak.check_process_limit()?;
+    claim(&folder()?, commands, peak, resize, recovery, active, |_| {
         Some((platform::memory()?, platform::available()?))
     })
 }
@@ -337,16 +369,16 @@ fn options() -> OpenOptions {
     options
 }
 
-fn validate(record: &File) -> Result<()> {
+pub(super) fn record_id(record: &File) -> Result<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let info = record.metadata()?;
         ensure!(info.is_file() && info.nlink() == 1, "Invalid worker record");
+        Ok(info.ino())
     }
     #[cfg(windows)]
-    platform::files::validate(record)?;
-    Ok(())
+    platform::files::validate(record)
 }
 
 fn open(path: &Path, exclusive: bool) -> std::io::Result<File> {
@@ -360,7 +392,7 @@ fn open(path: &Path, exclusive: bool) -> std::io::Result<File> {
         .truncate(false)
         .write(true)
         .open(path)?;
-    validate(&file).map_err(std::io::Error::other)?;
+    record_id(&file).map_err(std::io::Error::other)?;
     #[cfg(unix)]
     if exclusive {
         file.try_lock_exclusive()?;
@@ -432,43 +464,22 @@ fn lock(folder: &Path, active: &dyn Fn() -> Result<()>) -> Result<File> {
 // Keep headroom for Windows. Allow extra launch space for a new group of
 // workers alongside a live one. Expanding an existing cache starts no process.
 #[cfg(any(windows, test))]
-fn windows_reserve(bytes: u64, occupied: u64, credit: Option<Credit>) -> u64 {
-    let (growth, remaining) = match credit {
-        None => (bytes, occupied),
-        Some(Credit::Idle(idle)) => (bytes, occupied.saturating_sub(idle.ram)),
-        Some(Credit::Resize(old)) => (bytes.saturating_sub(old.ram), 0),
-    };
-    if growth == 0 {
+fn windows_reserve(bytes: u64, occupied: u64, previous: Option<u64>) -> u64 {
+    if bytes <= previous.unwrap_or_default() {
         0
-    } else if remaining > 0 {
+    } else if previous.is_none() && occupied > 0 {
         4 << 30
     } else {
         2 << 30
     }
 }
 
-fn claim(
+// Never credit an idle slot unless this scan found the same locked file.
+fn scan(
     folder: &Path,
-    commands: &mut [(&mut Command, Peak)],
-    peak: Peak,
-    credit: Option<Credit>,
-    active: &dyn Fn() -> Result<()>,
-    memory: impl FnOnce(u64) -> Option<(u64, u64)>,
-) -> Result<(File, Vec<File>)> {
-    let reclaim = match credit {
-        Some(Credit::Idle(peak) | Credit::Resize(peak)) => peak,
-        None => Peak::default(),
-    };
-    #[cfg(all(windows, feature = "cuda"))]
-    let device = peak.vram.map(|_| platform::device()).transpose()?;
-    #[cfg(all(target_os = "linux", feature = "cuda"))]
-    let device = peak.vram.map(|_| platform::device()).transpose()?.flatten();
-    let admission = lock(folder, active)?;
-    let mut ram = Reserved::default();
-    #[cfg(windows)]
-    let mut commit = Reserved::default();
-    #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
-    let mut vram = Reserved::default();
+    wanted: usize,
+    mut visit: impl FnMut(File) -> Result<()>,
+) -> Result<(Vec<File>, u64)> {
     let mut free = Vec::new();
     let mut next = 0_u64;
     for entry in fs::read_dir(folder)? {
@@ -484,107 +495,218 @@ fn claim(
         ensure!(entry.file_type()?.is_file(), "Invalid worker record");
         match open(&entry.path(), true) {
             Ok(record) => {
-                if free.len() < commands.len() {
+                if free.len() < wanted {
                     free.push(record);
                 }
             }
             Err(error) if held(&error) => {
                 let record = options().open(entry.path())?;
-                validate(&record)?;
-                let bytes = read_peak(&record)?;
-                #[cfg(target_os = "linux")]
-                let process = platform::process(record.as_raw_fd(), PEAK_WIDTH as i64);
-                #[cfg(target_os = "linux")]
-                let resident = process.map_or(0, |(_, bytes)| bytes);
-                #[cfg(target_os = "macos")]
-                let resident = platform::resident(record.as_raw_fd(), PEAK_WIDTH as i64);
-                #[cfg(windows)]
-                let process = platform::process(&record, IDENTITY);
-                #[cfg(windows)]
-                let (resident, private) = process.as_ref().map_or((0, 0), platform::resident);
-                // A CPU-only host also shares RAM with installed GPU builds.
-                #[cfg(any(windows, target_os = "linux"))]
-                let gpu = adapter(&record)?;
-                #[cfg(any(windows, target_os = "linux"))]
-                let host = host_bytes(bytes, gpu.is_some());
-                #[cfg(target_os = "macos")]
-                let host = bytes;
-                ram.add(host, resident);
-                #[cfg(windows)]
-                commit.add(host, private);
-                #[cfg(all(target_os = "linux", feature = "cuda"))]
-                if let Some(card) = device
-                    && gpu == Some(card.id)
-                {
-                    vram.add(bytes, process.map_or(0, |(pid, _)| card.resident(pid)));
-                }
-                #[cfg(all(windows, feature = "cuda"))]
-                if let Some(card) = device
-                    && gpu == Some(card.luid)
-                {
-                    vram.add(bytes, process.as_ref().map_or(0, |p| card.resident(p)));
-                }
+                visit(record)?;
             }
             Err(error) => return Err(error).context("Cannot lock a worker memory record"),
         }
     }
+    Ok((free, next))
+}
+
+fn claim(
+    folder: &Path,
+    commands: &mut [(&mut Command, Peak)],
+    peak: Peak,
+    resize: Option<&File>,
+    recovery: Option<Recovery<'_>>,
+    active: &dyn Fn() -> Result<()>,
+    memory: impl Fn(u64) -> Option<(u64, u64)>,
+) -> Result<(File, Vec<File>)> {
+    let resizing = resize.map(record_id).transpose()?;
     #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
-    if let Some(card) = device {
-        vram.check(
-            peak.vram.unwrap(),
-            reclaim.vram.unwrap_or(0),
-            0,
-            card.memory()?,
-        )
-        .context(DeviceMemory)?;
-    }
-    #[cfg(windows)]
-    let reserve = windows_reserve(peak.ram, ram.used, credit);
-    #[cfg(not(windows))]
-    let reserve = 0;
-    ram.check(
-        peak.ram,
-        reclaim.ram,
-        reserve,
-        memory(reserve).ok_or(Unavailable::Capacity)?,
-    )?;
-    #[cfg(windows)]
-    commit.check(
-        peak.ram,
-        reclaim.ram,
-        reserve,
-        platform::commit().ok_or(Unavailable::Capacity)?,
-    )?;
-    let mut records = Vec::with_capacity(commands.len());
-    for (_command, worker) in commands {
-        let record = match free.pop() {
-            Some(record) => record,
-            None => {
-                let record = open(&folder.join(next.to_string()), true)?;
-                next += 1;
-                record
-            }
-        };
-        record.set_len(0)?;
-        write_peak(&record, worker.vram.unwrap_or(worker.ram))?;
-        #[cfg(unix)]
-        attach(_command, &record)?;
-        #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
-        if let Some(card) = device
-            && worker.vram.is_some()
+    let device = if peak.vram.is_some() {
+        let card = platform::device().ok();
+        #[cfg(target_os = "linux")]
+        let card = card.flatten();
+        Some(card.ok_or(Unavailable::Measurement("Cannot measure video memory."))?)
+    } else {
+        None
+    };
+    let mut remaining: Option<Vec<Candidate>> = None;
+    loop {
+        active()?;
+        if remaining.is_some()
+            && let Some(Recovery::Preview(pool) | Recovery::Reclaim(pool)) = recovery
         {
-            #[cfg(target_os = "linux")]
-            record.write_all_at(&card.id, ADAPTER)?;
-            #[cfg(windows)]
-            ensure!(
-                record.seek_write(&card.luid.to_le_bytes(), ADAPTER)? == 8,
-                "Cannot record GPU"
-            );
-            _command.env("CUDA_VISIBLE_DEVICES", card.uuid.to_str()?);
+            pool.reap_finished();
         }
-        records.push(record);
+        let admission = lock(folder, active)?;
+        let mut charges = HashMap::new();
+        let mut previous: Option<u64> = None;
+        let mut demand = peak;
+        let mut ram = Reserved::default();
+        #[cfg(windows)]
+        let mut commit = Reserved::default();
+        #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+        let mut vram = Reserved::default();
+        let (mut free, mut next) = scan(folder, commands.len(), |record| {
+            let id = record_id(&record)?;
+            let bytes = read_peak(&record)?;
+            #[cfg(target_os = "linux")]
+            let process = platform::process(record.as_raw_fd(), PEAK_WIDTH as i64);
+            #[cfg(target_os = "linux")]
+            let resident = process.map_or(0, |(_, bytes)| bytes);
+            #[cfg(target_os = "macos")]
+            let resident = platform::resident(record.as_raw_fd(), PEAK_WIDTH as i64);
+            #[cfg(windows)]
+            let process = platform::process(&record, IDENTITY);
+            #[cfg(windows)]
+            let (resident, private) = process.as_ref().map_or((0, 0), platform::resident);
+            // A CPU-only host also shares RAM with installed GPU builds.
+            #[cfg(any(windows, target_os = "linux"))]
+            let gpu = adapter(&record)?;
+            #[cfg(any(windows, target_os = "linux"))]
+            let host = host_bytes(bytes, gpu.is_some());
+            #[cfg(target_os = "macos")]
+            let host = bytes;
+            // Replace the target in this calculation only. Other requests
+            // still see the larger published charge until a confirmed shrink.
+            let target = resizing == Some(id);
+            let charge = if target {
+                previous = Some(host);
+                demand.ram = 0;
+                peak.ram
+            } else {
+                host
+            };
+            ram.add(charge, resident);
+            #[cfg(windows)]
+            commit.add(charge, private);
+            let cost = Peak {
+                ram: host,
+                ..Peak::default()
+            };
+            #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+            let mut cost = cost;
+            #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+            if let Some(card) = device {
+                #[cfg(target_os = "linux")]
+                let matches = gpu == Some(card.id);
+                #[cfg(windows)]
+                let matches = gpu == Some(card.luid);
+                if matches {
+                    cost.vram = Some(bytes);
+                    #[cfg(target_os = "linux")]
+                    let used = process.map_or(0, |(pid, _)| card.resident(pid));
+                    #[cfg(windows)]
+                    let used = process.as_ref().map_or(0, |p| card.resident(p));
+                    let size = if target {
+                        demand.vram.take().unwrap()
+                    } else {
+                        bytes
+                    };
+                    vram.add(size, used);
+                }
+            }
+            if !target && remaining.is_some() {
+                charges.insert(id, cost);
+            }
+            Ok(())
+        })?;
+        #[cfg(windows)]
+        let allowance = |idle| windows_reserve(peak.ram, ram.used.saturating_sub(idle), previous);
+        #[cfg(not(windows))]
+        let allowance = |_: u64| 0;
+        let host = memory(allowance(0))
+            .ok_or(Unavailable::Measurement("Cannot measure system memory."))?;
+        #[cfg(windows)]
+        let committed = platform::commit()
+            .ok_or(Unavailable::Measurement("Cannot measure available commit."))?;
+        #[cfg(windows)]
+        let host = (host.0.min(committed.0), host.1);
+        peak.check_host_memory(Some(host.0), previous)?;
+        #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+        let video = device
+            .map(|card| card.memory())
+            .transpose()
+            .map_err(|_| Unavailable::Measurement("Cannot measure video memory."))?;
+        #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+        if let Some((total, _)) = video {
+            peak.check_video_memory(total)?;
+        }
+        let fits = |idle: Peak| -> Result<()> {
+            #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+            if let Some(video) = video {
+                vram.check(demand.vram.unwrap_or(0), idle.vram.unwrap_or(0), 0, video)
+                    .context(DeviceMemory)?;
+            }
+            let reserve = allowance(idle.ram);
+            ram.check(demand.ram, idle.ram, reserve, host)?;
+            #[cfg(windows)]
+            commit.check(demand.ram, idle.ram, reserve, committed)?;
+            Ok(())
+        };
+        if let Err(shortage) = fits(Peak::default()) {
+            let Some(Recovery::Preview(pool) | Recovery::Reclaim(pool)) = recovery else {
+                return Err(shortage);
+            };
+            let Some(mut candidates) = remaining.take() else {
+                // Freeze the set before reaping crashed readers outside both
+                // locks. A warm hit never needs this second scan.
+                remaining = Some(pool.candidates());
+                continue;
+            };
+            // An idle entry can be gone or belong to a different scan. Credit
+            // only locked records actually charged here, never the resize target.
+            candidates.retain(|item| charges.contains_key(&item.record));
+            fits(candidates.iter().map(|item| charges[&item.record]).sum())?;
+            if matches!(recovery, Some(Recovery::Preview(_))) {
+                return Ok((admission, Vec::new()));
+            }
+            let device_only = shortage.is::<DeviceMemory>();
+            let (index, _) = candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !device_only || charges[&c.record].vram.is_some())
+                .min_by_key(|(_, c)| c.since)
+                .ok_or(Unavailable::Capacity)?;
+            drop(free);
+            drop(admission);
+            active()?;
+            if let Some((victim, worker)) = pool.take_idle(&mut candidates, index) {
+                // A delayed exit remains charged on the next pass.
+                pool.retire(&victim, worker);
+            }
+            remaining = Some(candidates);
+            continue;
+        }
+        let mut records = Vec::with_capacity(commands.len());
+        for (_command, worker) in commands {
+            let record = match free.pop() {
+                Some(record) => record,
+                None => {
+                    let record = open(&folder.join(next.to_string()), true)?;
+                    next += 1;
+                    record
+                }
+            };
+            record.set_len(0)?;
+            write_peak(&record, worker.vram.unwrap_or(worker.ram))?;
+            #[cfg(unix)]
+            attach(_command, &record)?;
+            #[cfg(all(feature = "cuda", any(windows, target_os = "linux")))]
+            if let Some(card) = device
+                && worker.vram.is_some()
+            {
+                #[cfg(target_os = "linux")]
+                record.write_all_at(&card.id, ADAPTER)?;
+                #[cfg(windows)]
+                ensure!(
+                    record.seek_write(&card.luid.to_le_bytes(), ADAPTER)? == 8,
+                    "Cannot record GPU"
+                );
+                _command.env("CUDA_VISIBLE_DEVICES", card.uuid.to_str()?);
+            }
+            records.push(record);
+        }
+        return Ok((admission, records));
     }
-    Ok((admission, records))
 }
 
 #[cfg(test)]
