@@ -21,7 +21,9 @@ Use a CLI build that includes `run` and keep the [matching workers](../engines/R
 
 Audio inputs can be up to 25 MiB and 600 seconds long. Quote text and paths containing spaces. Put `--` before input beginning with a hyphen. Use `-` for standard input, or omit the input when piping. Explicit input takes precedence. For sensitive text, a pipe avoids putting it in shell history or process arguments.
 
-In a terminal, omit the chat prompt to start a conversation. Each line starts a turn. Pipe long prompts to avoid terminal line limits. The session retains history within the model’s context budget. A turn that exceeds the context or produces an incomplete answer returns to the prompt. Partial answers stay out of history. End input to leave, or press Ctrl-C to interrupt. A single question supplied as an argument or through stdin can use all the tokens left after counting the prompt.
+In a terminal, omit the chat prompt to start a conversation. Each line starts a turn. The session retains history within the model’s context budget. An oversized turn or an answer cut short by the output limit returns to the prompt. Partial answers stay out of history. Inference errors end the session, including a GGUF reply that ends inside a reasoning block. End input to leave, or press Ctrl-C to interrupt.
+
+Pipe long prompts to avoid terminal line limits. A single question supplied as an argument or through stdin can use all the tokens left after counting the prompt.
 
 Only speech runs accept `--voice` and `-o`. Use the default voice or name a built-in one. For a reference recording, use the [speech API](../server/README.md#voice-cloning). BouBou saves `boubou.wav` in the working directory, then `boubou-2.wav` and so on. Supply a new path with `-o`. On Windows, choose a volume that supports private access control lists (ACLs). BouBou never replaces an existing file or plays the audio. With redirected stdout, `-o -` emits the complete WAV alone. Prefer a path if your shell converts binary output to text.
 

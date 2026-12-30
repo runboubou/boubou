@@ -234,9 +234,15 @@ impl Game {
                 phase => phase.map_or(Waiting::Resource, Waiting::preparing),
             },
             Files::Ready if b.prepare_only() => Waiting::FilesReady,
-            _ if matches!(fallback, Waiting::Paused | Waiting::Busy) => fallback,
+            _ if fallback == Waiting::Paused => fallback,
+            // File preparation is independent of the game using the session.
             Files::Needed => b.deferred.map_or(Waiting::Resource, |(_, reason)| reason),
-            _ if b.activated || matches!(fallback, Waiting::Verifying | Waiting::Loading) => {
+            _ if b.activated
+                || matches!(
+                    fallback,
+                    Waiting::Busy | Waiting::Verifying | Waiting::Loading
+                ) =>
+            {
                 fallback
             }
             _ => b.deferred.map_or(fallback, |(_, reason)| reason),
@@ -393,11 +399,11 @@ impl DesktopGroup {
 
     /// The host challenge is unique to this particular load and survives its heartbeats.
     pub(crate) fn prepare(&mut self, local_only: bool) -> Option<(String, Selection, Operation)> {
-        let (b, waiting) = self
+        let b = self
             .games
             .iter_mut()
-            .filter_map(|g| Some((g.binding.as_mut()?, &mut g.waiting)))
-            .filter(|(b, _)| {
+            .filter_map(|g| g.binding.as_mut())
+            .filter(|b| {
                 b.files == Files::Needed
                     && b.operation.is_some()
                     && b.heard.elapsed() < STALE
@@ -408,7 +414,7 @@ impl DesktopGroup {
                         !local_only && reason == Waiting::Transfer || Instant::now() >= until
                     })
             })
-            .min_by_key(|(b, _)| {
+            .min_by_key(|b| {
                 let next = b.deferred.filter(|_| local_only).map(|(until, _)| until);
                 (next, b.prepare_only())
             })?;
@@ -418,10 +424,8 @@ impl DesktopGroup {
             Files::Preparing
         };
         let operation = b.operation.clone()?;
-        // Restore this caller's wait until the retry reports its own phase.
-        // Another game's session may have temporarily shown it as busy.
+        // Keep the previous wait until the retry reports its own phase.
         if matches!(b.deferred.take(), Some((_, Waiting::Memory))) {
-            *waiting = Waiting::Memory;
             operation.set_phase(Phase::Idle);
         }
         Some((

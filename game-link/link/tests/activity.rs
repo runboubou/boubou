@@ -438,16 +438,18 @@ fn a_memory_wait_allows_another_game_to_prepare_and_play() {
     poll(&mut group, &activity);
     assert_eq!(group.active().unwrap().reserved(), Some(hosts[1].as_str()));
 
-    // The selected game can temporarily mask a different caller's wait.
+    // Preparing another caller's files does not need the live session.
     let first = group.file_game(&hosts[0]).unwrap();
     first.request_files();
     first.defer(Waiting::Memory);
     first.binding.as_mut().unwrap().deferred.as_mut().unwrap().0 -= HEARTBEAT;
     poll(&mut group, &activity);
-    assert!(group.file_game(&hosts[0]).unwrap().waiting == Waiting::Busy);
+    assert!(group.file_game(&hosts[0]).unwrap().waiting == Waiting::Memory);
     let (pending, _, operation) = group.prepare(false).unwrap();
     assert_eq!(pending, hosts[0]);
+    poll(&mut group, &activity);
     assert!(group.waiting_for_memory());
+    assert!(group.file_game(&hosts[0]).unwrap().waiting == Waiting::Memory);
     operation.set_phase(Phase::Waiting);
     assert!(!group.waiting_for_memory());
 }
