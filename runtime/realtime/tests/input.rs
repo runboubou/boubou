@@ -313,6 +313,27 @@ fn pending_detector_edits_keep_listening_until_the_whole_update_commits() {
 }
 
 #[test]
+fn a_commit_counts_only_the_failures_left_after_taking_queued_samples() {
+    let d = Driver::new(all());
+    d.send(update(json!({"instructions":"new","audio":{"input":{
+        "format":{"rate":16000},"turn_detection":null
+    }}})));
+    d.session.reject_user_input();
+    d.append(vec![1; 960]);
+    d.session.reject_user_input();
+    for _ in 0..61 {
+        assert!(d.send(Command::Retrieve("item".into())).is_empty());
+    }
+    d.session.reject_user_input();
+    let (reset, _) = d.job();
+    reset.send(ResultPart::Count(Some(10)));
+    updated(&[d.session.read().unwrap().unwrap()]);
+    assert!(!d.session.can_queue(1));
+    committed(&d.send(Command::Commit { after: None }));
+    recognition(&d, 960);
+}
+
+#[test]
 fn manual_chunks_waiting_for_a_mode_change_are_limited_by_duration() {
     let d = Driver::new(all());
     d.send(update(json!({"truncation":"disabled","audio":{"input":{
