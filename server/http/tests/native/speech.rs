@@ -314,6 +314,16 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
                     session.complete_io(&mut &socket)?;
                     sent.join().unwrap()
                 })?;
+                // Wait for the alert to reach the server. Leave the request
+                // buffered for answer() and the TCP connection open.
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                while !session.process_new_packets()?.peer_has_closed() {
+                    assert_ne!(
+                        session.read_tls(&mut &socket)?,
+                        0,
+                        "TCP closed before close_notify"
+                    );
+                }
                 let transport = Transport {
                     peer: socket.peer_addr()?.ip(),
                     local,
