@@ -205,13 +205,13 @@ impl Requests {
         Ok(())
     }
 
-    // A later queued record can already have a flight while a supplied
-    // line at the front is still delivering its text.
+    // Records and replies enter the session in file order. A clip keeps
+    // its original press number even when it is submitted much later.
     fn first_line(&self) -> Option<u64> {
         let (&seq, flight) = self
             .active
             .iter()
-            .filter(|(_, f)| f.cancelled_at.is_none())
+            .filter(|(_, f)| f.cancelled_at.is_none() && !matches!(f.kind, Kind::Clip { .. }))
             .min_by_key(|(seq, _)| **seq)?;
         match flight.kind {
             Kind::Reply {
@@ -697,5 +697,34 @@ impl Binding {
             Request::Cancel { .. } | Request::Report(_) => unreachable!(),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_released_clip_keeps_its_press_number_but_joins_after_the_line() {
+        let mut requests = Requests::default();
+        let flight = |kind| Flight {
+            kind,
+            cancelled_at: None,
+            deadline: None,
+        };
+        let line = Kind::Reply {
+            private: true,
+            synchronous: true,
+        };
+        let clip = Kind::Clip { grant: "g".into() };
+        requests.active.insert(2, flight(Kind::Record));
+        requests.active.insert(3, flight(line));
+        requests.active.insert(4, flight(Kind::Record));
+        requests.active.insert(1, flight(clip));
+        assert_eq!(requests.first_line(), None);
+        requests.active.remove(&2);
+        assert_eq!(requests.first_line(), Some(3));
+        requests.active.remove(&3);
+        assert_eq!(requests.first_line(), None);
     }
 }
