@@ -9,16 +9,18 @@ from team_ci import CONTROLLER
 
 DIGEST = "d" * 64
 SHA = "a" * 40
+ATTEMPT = "https://github.com/runboubou/boubou/actions/runs/123/attempts/2"
 MAC, WINDOWS, LINUX = NAMES = [f"team-{p}/release/private/{DIGEST}" for p in ("mac", "windows", "linux")]
 
 
-def status(context, state="success", account=CONTROLLER):
-    return {"context": context, "state": state, "creator": {"id": account}}
+def status(context, state="success", account=CONTROLLER, url=ATTEMPT):
+    return {"context": context, "state": state, "creator": {"id": account}, "target_url": url}
 
 
 PASSED = [status(name) for name in NAMES]
 
 
+@patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2")
 class ReleaseChecks(unittest.TestCase):
     def check(self, posted, passes, seconds):
         """`posted` holds the second at which each status appears."""
@@ -54,6 +56,12 @@ class ReleaseChecks(unittest.TestCase):
                   status(LINUX.replace(DIGEST, "e" * 64)), status(LINUX + "0"), status("team-linux/voices"))
         for other in others:
             self.check([(0, PASSED[0]), (0, PASSED[1]), (0, other)], False, release_checks.WAIT)
+
+    def test_reruns_ignore_prior_success_and_failure(self):
+        for url in ATTEMPT[:-1] + "1", ATTEMPT.replace("/123/", "/456/"), None:
+            old = [(0, status(LINUX, url=url))]
+            self.check(old + [(0, PASSED[0]), (0, PASSED[1])], False, release_checks.WAIT)
+            self.check([(0, status(LINUX, "failure", url=url))] + [(30, s) for s in PASSED], True, 30)
 
     def run_gate(self, latest, *arguments):
         with (patch.dict(os.environ, GITHUB_SHA=SHA), contextlib.redirect_stdout(io.StringIO()),

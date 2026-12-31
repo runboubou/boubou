@@ -10,13 +10,16 @@ on:
       - 'packaging/build-macos.py'
       - 'packaging/native-notices.lock'
       - 'desktop/**'
+      - 'assets/boubou-logo.png'
+      - 'assets/boubou.ico'
       - 'tests/unit/test_install_commands.py'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'runtime/**'
       - 'server/**'
       - '.cargo/config.toml'
-      - 'game-link/Cargo.toml'
+      - 'game-link/**'
+      - '!game-link/lua/**'
       - 'cli/**'
       - '.github/workflows/packages.yml'
       - '.github/scripts/check_mac_packages.sh'
@@ -86,18 +89,9 @@ jobs:
           receipt=$(sha256sum "$RUNNER_TEMP/linux/SHA256SUMS" | cut -d ' ' -f 1)
           python3 -B tests/smoke/smoke_native_cli.py "$dist/boubou-$version-linux-x64.tar.gz" --linux-sha256 "$receipt"
 
-  team-mac:
-    if: github.event_name == 'pull_request'
-    permissions:
-      contents: read
-      statuses: read
-    uses: ./.github/workflows/team.yml
-    with:
-      check: mac/packages
-
+  # Build and mount disk images on a disposable Mac. The team's main check only needs the CLI.
   mac:
-    needs: team-mac
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.team-mac.outputs.verified != 'true' }}
+    if: github.event_name == 'pull_request'
     runs-on: macos-15
     timeout-minutes: 60
     steps:

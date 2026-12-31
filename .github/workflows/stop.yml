@@ -1,7 +1,6 @@
 name: Stop
 
-# Main runs these checks again after a merge. What a merged pull request has left in the queue for a hosted Mac
-# would only keep main waiting.
+# Main repeats Quality. Leave Packages running because only the PR checks the Mac disk image.
 on:
   pull_request:
     types: [closed]
@@ -16,7 +15,7 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Cancel the unfinished checks of a merged pull request
+      - name: Cancel unfinished Quality runs of a merged pull request
         env:
           GH_TOKEN: ${{ github.token }}
           RUNS: repos/${{ github.repository }}/actions/runs
@@ -24,5 +23,5 @@ jobs:
         run: |
           set -euo pipefail
           gh api "$RUNS?event=pull_request&head_sha=$HEAD&per_page=100" --jq '.workflow_runs[]
-            | select(.status != "completed" and (.name == "Quality" or .name == "Packages")) | .id' |
+            | select(.status != "completed" and .name == "Quality") | .id' |
             while read -r run; do gh api -X POST "$RUNS/$run/cancel" --silent; done
