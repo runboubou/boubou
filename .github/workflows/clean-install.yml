@@ -8,12 +8,6 @@ on:
       - '.github/workflows/clean-install.yml'
       - '.github/scripts/clean_install.py'
       - '.github/scripts/check_installed.py'
-      - 'desktop/install.rs'
-      - 'desktop/unix_path.rs'
-      - 'desktop/*/install.rs'
-      - 'desktop/windows/setup.rs'
-      - 'desktop/packaging/commands.py'
-      - 'desktop/packaging/linux/wrappers.py'
 
 permissions:
   contents: read
@@ -43,7 +37,11 @@ jobs:
         with:
           python-version: '3.11'
       - name: Rust toolchain
-        run: rustup default stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          if [[ "$RUNNER_OS" == Windows ]]; then echo CARGO_PROFILE_DEV_DEBUG=0 >> "$GITHUB_ENV"; fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ runner.os == 'Windows' && 'windows-desktop-portable' || 'release' }}
@@ -65,5 +63,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-bin libssl-dev rpm xauth xdotool xvfb
-          xvfb-run -a python -B .github/scripts/clean_install.py ${{ matrix.route }}
+          sudo apt-get install -y --no-install-recommends libssl-dev rpm
+          if [[ "${{ matrix.route }}" == terminal ]]; then
+            python -B .github/scripts/clean_install.py terminal
+          else
+            sudo apt-get install -y --no-install-recommends libgtk-3-bin xauth xdotool xvfb
+            xvfb-run -a python -B .github/scripts/clean_install.py ${{ matrix.route }}
+          fi

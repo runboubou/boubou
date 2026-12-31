@@ -48,7 +48,7 @@ def windows(work):
 
 
 def build(work, route):
-    os.environ.update(CARGO_PROFILE_DEV_DEBUG="0", GGML_NATIVE="OFF")
+    os.environ["GGML_NATIVE"] = "OFF"
     if installed.WINDOWS:
         return windows(work)
     # Keep the real stagers, but compile in the debug-only local offer source.
@@ -95,7 +95,8 @@ def install(package, route, record):
         else:
             run(package, timeout=180)
         import check_windows_desktop as tray
-        tray.wait(lambda: tray.user32.FindWindowW(tray.CLASS, None), "the installed tray owner")
+        window = tray.wait(lambda: tray.user32.FindWindowW(tray.CLASS, None), "the installed tray owner")
+        tray.wait(lambda: tray.icon(window, tray.NIM_MODIFY), "the installed tray icon")
     elif installed.MAC:
         mount = Path.cwd() / "mounted"
         mount.mkdir()
@@ -108,17 +109,16 @@ def install(package, route, record):
             else:
                 run("open", "-n", "-W", app, timeout=180)
         finally:
-            run("hdiutil", "detach", "-quiet", mount)
+            run("hdiutil", "detach", "-quiet", "-force", mount, timeout=30)
     elif silent:
-        os.environ.pop("DISPLAY", None)
-        # Feed the generated Bash command the local archive and signed offer, not the public download.
+        # Serve local downloads to the generated command. Let curl probe the real installed service.
         sys.path.insert(0, str(ROOT / "tests/unit"))
         from test_install_commands import CURL, program
         import commands
         artifact = dict(url=f"https://dl.runboubou.com/linux/{VERSION}/{package.name}",
                         size=package.stat().st_size, sha256=digest(package))
         line = commands.command("linux-x64", VERSION, artifact, digest(record))
-        program(Path.cwd() / "curl", CURL)
+        program(Path.cwd() / "curl", '#!/bin/sh\ncase "$*" in *--cacert*) exec /usr/bin/curl "$@";; esac\n' + CURL)
         run("/bin/bash", "-c", line + ' && boubou --version', timeout=180,
             env=dict(os.environ, PATH=f"{Path.cwd()}:{os.environ['PATH']}", CHANNEL=record.read_text(), DOWNLOAD=str(package)))
     else:
@@ -150,16 +150,17 @@ def main(route):
     if installed.WINDOWS:
         os.environ["PATH"] = os.path.expandvars(r"%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\WindowsPowerShell\v1.0")
     else:
+        os.environ.pop("ZDOTDIR", None)
         os.environ.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", SHELL="/bin/zsh" if installed.MAC else "/bin/bash")
     installed.require_clean()
     with chdir(download):
         install(package, route, record)
     cli = installed.command(route == "terminal")
     record.unlink()  # A working installation must not need the offer again.
-    if sys.platform == "linux" and route == "terminal" and subprocess.run(
-            ["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL).returncode:
-        subprocess.Popen([cli, "serve", "--headless", "--offline"], stdin=subprocess.DEVNULL)
-    result = installed.observe(cli)
+    headless = sys.platform == "linux" and route == "terminal"
+    if headless and subprocess.run(["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL).returncode:
+        subprocess.Popen([cli, "serve", "--headless"], stdin=subprocess.DEVNULL)
+    result = installed.observe(cli, headless=headless)
     require(result["version"] == f"boubou {VERSION}", "Wrong installed version")
     require(result["release"] == [1, expected], "Wrong installed release")
     print(f"{sys.platform} {route}: installed {VERSION}, CLI and authenticated HTTPS passed")
