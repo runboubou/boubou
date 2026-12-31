@@ -1,4 +1,4 @@
--- BouBou Game Link v3. Copy this file with the repository's MIT license.
+-- BouBou Game Link. Copy this file with the repository's MIT license.
 local json = { null = {} }
 local array = {}
 function json.array()

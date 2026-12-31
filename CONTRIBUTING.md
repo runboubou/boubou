@@ -26,7 +26,7 @@ short test on a real Mac.
 | --- | --- |
 | Every PR | [Quality](.github/workflows/quality.yml) and [review policy](.github/workflows/trusted-review-gate.yml) |
 | Relevant PR changes | [CLI and desktop packages](.github/workflows/packages.yml), [Windows host, Desktop and Setup](.github/workflows/windows-host.yml), [worker isolation](.github/workflows/worker-isolation.yml) on fresh Mac and Linux hosts |
-| Standalone archive verification or instructions change | [Native CLI acceptance](.github/workflows/native-cli.yml) assembles both archives, relocates them and tests the documented commands |
+| Standalone archive verification changes | [Native CLI acceptance](.github/workflows/native-cli.yml) checks archive integrity and runs the CLI after relocation |
 | After a merge | The team Mac checks Realtime on the latest main commit at most once per half hour. [Windows native speech](.github/workflows/windows-native-speech.yml) runs Pocket, Whisper and Parakeet on relevant changes |
 | Published stable GitHub Release | [Release](.github/workflows/release.yml) verifies the source, builds the installers and changes the download offer after acceptance |
 
@@ -87,6 +87,12 @@ Merge a new `X.Y.Z` workspace version and wait for Quality on that `main` commit
 - Run the [platform checks](.github/scripts/release_checks.py) on the trusted controller from a reviewed copy. During each `Accept` step, match the signed record digest in the job name to the devices' observations. Keep device reports private. Post `team-{mac,windows,linux}/release/<phase>/<sha256>` on the workflow commit with the current attempt URL as `target_url`. All three platforms must pass in this attempt.
 
 ### Acceptance and recovery
+
+For a private signing rehearsal, use **Release → Run workflow** on protected `main`. Enter `rehearse`
+and the full commit SHA after Quality and Windows native speech pass. This requires separate authorization
+for that branch in the build and signing environments. Restore their tag-only rules after the run.
+The rehearsal checks Apple and Windows signatures and signs the five-file inventory in memory. It cannot
+reserve a version, authorize installations, publish files or replace the signed release checks.
 
 1. In `private`, route the page and downloads on isolated machines to the candidate at `candidates/<run-id>/<sha256>/`. Use the normal URLs and trust roots. Restore a clean image for each graphical, shell and Linux wrapper install. Verify each Linux download against its signed size and SHA-256 before saving it. Check the installed version, authenticated API, default voice and changed models on each platform.
 2. In `public`, repeat with the final immutable download URLs and the privately routed candidate record. After both checks the workflow rechecks the source and replaces `stable.json` only if the previous revision still matches.

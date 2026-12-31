@@ -1,8 +1,8 @@
 # Game Link for Lua
 
 Copy [BouBou.lua](BouBou.lua) and the [MIT license](../../LICENSE) into your
-mod. No other Lua modules are required. Use Game Link v3 on both sides.
-Upgrade the client and BouBou Desktop together.
+mod. No other Lua modules are required. Use a client and Desktop that agree
+on the [file format](../README.md#file-protocol).
 
 ## Try it in Project Zomboid Build 42
 

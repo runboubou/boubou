@@ -67,12 +67,13 @@ class ReleaseStore(unittest.TestCase):
         (self.source / "folder/b.txt").chmod(0o755)
         self.output.write_text("kept=1\n")
 
-    def store(self, *args):
+    def store(self, *args, event="release"):
         return subprocess.run([sys.executable, "-B", SCRIPT, *args], cwd=self.work, capture_output=True, text=True, env={
             "PATH": f"{self.work}/bin:{os.environ['PATH']}", "TMPDIR": str(self.work / "tmp"),
             "STAGE_BUCKET": "stage", "AWS_ENDPOINT_URL_S3": f"https://{'a' * 32}.r2.cloudflarestorage.com",
             "AWS_ACCESS_KEY_ID": "dummy", "AWS_SECRET_ACCESS_KEY": "dummy",
-            "RUNNER_OS": "Linux", "GITHUB_REF_NAME": "v1.2.3", "GITHUB_RUN_ID": "123", "GITHUB_OUTPUT": str(self.output)})
+            "GITHUB_EVENT_NAME": event, "RUNNER_OS": "Linux", "GITHUB_REF_NAME": "v1.2.3" if event == "release" else "main",
+            "GITHUB_RUN_ID": "123", "GITHUB_OUTPUT": str(self.output)})
 
     def put(self, *names):
         self.output.write_text("kept=1\n")
@@ -106,6 +107,13 @@ class ReleaseStore(unittest.TestCase):
         (self.source / "a.txt").write_bytes(b"changed")
         self.assertNotEqual(self.put("a.txt"), first)
         self.get(first)
+        self.assertEqual(files(self.dest), {"a.txt": b"a"})
+
+    def test_private_builds_transfer_the_installer_without_reserving_a_version(self):
+        result = self.store("put", self.source, "--reserve", "a.txt", event="workflow_dispatch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(list(self.objects.glob("versions*")))
+        self.get(re.search(r"digest=(\w+)", self.output.read_text())[1])
         self.assertEqual(files(self.dest), {"a.txt": b"a"})
 
     def test_only_an_uploaded_bundle_reserves_its_final_files_together(self):

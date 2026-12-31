@@ -79,7 +79,7 @@ def transfer(bucket, source, names, *, reserve=()):
                 raise ValueError("No release files")
         sha = digest(path)
         bucket.write(f"runs/{os.environ['GITHUB_RUN_ID']}/{sha}.tar", path)
-        if reserve:
+        if reserve and os.environ["GITHUB_EVENT_NAME"] == "release":
             # Pin the platform's final bytes in one write after staging succeeds. Retry
             # comparisons exclude tar headers and evidence containing the run ID.
             hashes = {}
