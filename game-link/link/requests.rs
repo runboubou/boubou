@@ -210,17 +210,10 @@ impl Requests {
     // Leaving its text in the session can crowd out Stop's playback report.
     fn finishing_line(&self) -> bool {
         let mut live = self.active.values().filter(|f| f.cancelled_at.is_none());
-        let Some(only) = live.next() else {
+        let Some(Kind::Reply { synchronous, .. }) = live.next().map(|f| &f.kind) else {
             return false;
         };
-        live.next().is_none()
-            && matches!(
-                only.kind,
-                Kind::Reply {
-                    synchronous: true,
-                    ..
-                }
-            )
+        *synchronous && live.next().is_none()
     }
 
     fn background_id(&self) -> Option<u64> {
@@ -390,6 +383,14 @@ impl Binding {
         // withdraws the recording grant and prevents automatic promotion.
         let active = self.ready.is_some() && now.duration_since(self.heard) < STALE;
         if active {
+            // Account for playback corrections before granting outbox space
+            // to new work. Leave worker results pending until after input.
+            while !self.requests.reports.is_empty()
+                && self.out.queued() < HOST_BYTES
+                && let Some(event) = host.session().poll_queued()?
+            {
+                self.event(host, event, Instant::now(), held)?;
+            }
             self.receive_pending();
             while self.pending.front().is_some_and(|p| {
                 // A background count is the only job in its slot. A

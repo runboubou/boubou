@@ -936,13 +936,19 @@ fn a_playback_receipt_can_fill_the_outbox_before_a_large_line_and_stop() {
                 "conversation":"none","output_modalities":["text"],
                 "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Idle"}]}]
             }}));
+            c.count();
+            let (job, Work::Generate(_)) = c.player.job() else {
+                panic!()
+            };
+            job.send(ResultPart::Text(line.clone()));
+            c.step();
             response["conversation"] = "none".into();
             5
         } else {
+            c.player.reports.push(c.player.items.pop_front().unwrap());
             response["after"] = after;
             4
         };
-        c.player.reports.push(c.player.items.pop_front().unwrap());
         c.player.heard = 24000;
         let last = json!({"seq":seq,"type":"reply","response":response});
         c.write(std::slice::from_ref(&last));
@@ -953,12 +959,15 @@ fn a_playback_receipt_can_fill_the_outbox_before_a_large_line_and_stop() {
         assert!(c.player.items.is_empty());
         c.through = record(&mail, 3, "done")["seq"].as_u64().unwrap();
         let mail = c.send(last);
-        assert_eq!(record(&mail, 1, "playback")["status"], "completed");
+        assert_eq!(record(&mail, 1, "playback")["samples"], 24000);
         assert_eq!(record(&mail, 2, "playback")["status"], "interrupted");
         if with_background {
             assert_eq!(record(&mail, 4, "done")["status"], "cancelled");
+            assert_eq!(record(&mail, seq, "done")["code"], "result_too_large");
+        } else {
+            // The first playback receipt filled the outbox before admission.
+            assert_eq!(record(&mail, seq, "done")["status"], "cancelled");
         }
-        assert_eq!(record(&mail, seq, "done")["code"], "result_too_large");
     }
 }
 
