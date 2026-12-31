@@ -76,11 +76,17 @@ pub(crate) fn toggle() {
         if File::create_new(path).is_err() {
             return;
         }
-        settings.ready.store(false, Relaxed);
     } else if clear(&settings.root, &[OFF]).is_err() {
         return;
     }
-    let _ = settings.wake.try_send(());
+    refresh();
+}
+
+pub(crate) fn refresh() {
+    if let Some(settings) = SETTINGS.get() {
+        settings.ready.store(false, Relaxed);
+        let _ = settings.wake.try_send(());
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -98,7 +104,7 @@ pub(crate) fn now(report: fn(&str), busy: &'static str) {
                     Err(error) if error.is::<install::Unavailable>() => install::DOWNLOAD,
                     Err(_) => install::VERIFY,
                 };
-                let _ = settings.wake.try_send(());
+                refresh();
                 report(message);
             });
     }
@@ -241,6 +247,8 @@ fn download(item: &Update, file: &mut File, offset: u64, root: &Path) -> Result<
     let client = client
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
+        // Blocking Response::read applies this limit to each read. Large
+        // downloads can take longer while bytes continue to arrive.
         .timeout(Duration::from_secs(90))
         .build()?;
     let mut request = client.get(&item.url);
@@ -294,6 +302,14 @@ pub(crate) fn on_launch(background: bool) -> bool {
             .unwrap_or(false)
 }
 
+fn try_activation(lock: &File) -> Result<bool> {
+    match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 pub(crate) fn activate(root: &Path, automatic: bool, _background: bool) -> Result<bool> {
     let package = root.join(PACKAGE);
     let failed = root.join(FAILED);
@@ -309,11 +325,13 @@ pub(crate) fn activate(root: &Path, automatic: bool, _background: bool) -> Resul
             return Ok(false);
         }
         lock.lock()?;
-    } else {
-        lock.try_lock()?;
+    } else if !try_activation(&lock)? {
+        return Ok(false);
     }
     #[cfg(not(target_os = "linux"))]
-    lock.try_lock()?;
+    if !try_activation(&lock)? {
+        return Ok(false);
+    }
     if automatic && failed.try_exists()? {
         return Ok(false);
     }
@@ -335,18 +353,27 @@ pub(crate) fn activate(root: &Path, automatic: bool, _background: bool) -> Resul
     ensure!(input.metadata()?.len() == item.size && sha256(&input)? == item.sha256);
     ensure!(enabled(root));
     ensure!(fs2::available_space(root)? >= item.size);
-    // Record the attempt before handing off. A crash or a rollback can
-    // reopen the old desktop without repeatedly launching a broken update.
-    write(&failed, &item.sha256)?;
     #[cfg(target_os = "linux")]
-    let installed = apply_update(input, &item.payload_sha256, automatic)?;
-    #[cfg(not(target_os = "linux"))]
-    let installed = apply_update(&package, automatic, _background)?;
-    if !installed {
-        clear(root, &[FAILED])?;
-        return Ok(false);
+    {
+        // The service waits for its child. Logout can kill both processes,
+        // which is not evidence that the new release failed its trial.
+        let result = apply_update(input, &item.payload_sha256, automatic);
+        if result.is_err() {
+            write(&failed, &item.sha256)?;
+        }
+        result
     }
-    Ok(true)
+    #[cfg(not(target_os = "linux"))]
+    {
+        // The installer can outlive this process. Record the attempt first
+        // so a rollback cannot repeatedly relaunch a broken installer.
+        write(&failed, &item.sha256)?;
+        let installed = apply_update(&package, automatic, _background)?;
+        if !installed {
+            clear(root, &[FAILED])?;
+        }
+        Ok(installed)
+    }
 }
 
 #[cfg(test)]

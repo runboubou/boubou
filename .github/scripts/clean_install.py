@@ -163,7 +163,12 @@ def install(package, route, record):
             run("sudo", "dpkg" if route == "deb" else "rpm", "-i", package)
             command = ["gtk-launch", "com.runboubou.boubou-installer"]
         subprocess.Popen(command, stdin=subprocess.DEVNULL)
-        run("xdotool", "search", "--sync", "--onlyvisible", "--name", "^BouBou$", timeout=180)
+        wait_panel()
+
+
+def wait_panel():
+    # Linux advertises interactive approval only after the panel attaches.
+    run("xdotool", "search", "--sync", "--onlyvisible", "--name", "^BouBou$", timeout=180)
 
 
 def wait(ready, what):
@@ -201,6 +206,8 @@ def restart(cli, offer=None):
     before = json.loads(connection.read_bytes())["listener"]
     subprocess.Popen(command, stdin=None if installed.WINDOWS else subprocess.DEVNULL)
     wait(lambda: json.loads(connection.read_bytes())["listener"] != before, "the reopened service")
+    if sys.platform == "linux":
+        wait_panel()
 
 
 def update(cli, first, release):

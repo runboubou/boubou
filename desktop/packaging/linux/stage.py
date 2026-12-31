@@ -98,7 +98,11 @@ def pack(folder, archive):
         return entry
 
     with gzip.GzipFile(archive, "wb", mtime=committed) as stream, tarfile.open(fileobj=stream, mode="w") as tar:
-        tar.add(folder, folder.name, filter=normalize)
+        tar.add(folder, folder.name, recursive=False, filter=normalize)
+        # Interrupted updates can reclaim complete files only after the
+        # inventory proves they belong to this release.
+        for path in sorted(folder.iterdir(), key=lambda p: (p.name != "inventory.json", p.name)):
+            tar.add(path, f"{folder.name}/{path.name}", filter=normalize)
 
 
 def stage(output):

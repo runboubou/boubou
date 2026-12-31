@@ -378,7 +378,7 @@ mod menu {
         };
         // SAFETY: run once before launching any threads.
         unsafe { bou_prepare() };
-        crate::updates::start();
+        installed.start_updates();
         let (mut app, receive) = Desktop::new(Some(installed));
         app.start(receive);
         macos::run(&mut app, false);

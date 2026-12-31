@@ -51,6 +51,7 @@ enum EventDef {
 #[derive(Serialize, Deserialize)]
 enum Request {
     Panel(#[serde(with = "EventDef")] Event),
+    RefreshUpdate,
     Stop,
 }
 
@@ -200,6 +201,10 @@ fn attend(host: &Host, stream: UnixStream) -> Result<()> {
                 host.stopped.store(true, SeqCst);
                 // The kernel closes it when this process ends, which is what `stop` waits for.
                 mem::forget(wire);
+                return Ok(());
+            }
+            Request::RefreshUpdate => {
+                crate::updates::refresh();
                 return Ok(());
             }
             Request::Panel(event) => event,
@@ -382,6 +387,13 @@ fn show(target: &str) {
             thread::spawn(move || opener.wait());
         }
         Err(error) => trace("open_failed", format_args!("{error}")),
+    }
+}
+
+/// The panel ran the installer but the host owns the update timer.
+pub(super) fn refresh_update() {
+    if let Ok(Session(mut wire, _)) = connect() {
+        let _ = wire.send(&Request::RefreshUpdate);
     }
 }
 

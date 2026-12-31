@@ -332,7 +332,9 @@ fn install(source: &Path, app: &Path, data: &Path, mode: Mode, gate: File) -> Re
             bundle::verified(&previous)?;
             bundle::place(&previous, app, true)?;
             drop((guard, _commands, _owner));
-            open(app, true, false)?;
+            // A failed candidate may still be showing a launch error at
+            // this path. Always start the restored bundle itself.
+            open(app, true, true)?;
         }
         return Err(error);
     }
@@ -350,16 +352,19 @@ fn register(home: &Path, app: &Path, terminal: bool) -> bool {
     }
 }
 
-/// An automatic update never waits for work or asks for a password, neither to
-/// replace the app nor to restore it.
-fn unattended(app: &Path) -> Result<bool> {
+/// Only prepare an update where we can install and restore the app
+/// without administrator access.
+fn replaceable(app: &Path) -> Result<bool> {
     // SAFETY: geteuid has no preconditions.
     let user = unsafe { libc::geteuid() };
     let backup = previous(app);
-    if !writable(app.parent().unwrap())?
-        || app.symlink_metadata()?.uid() != user
-        || (backup.try_exists()? && backup.symlink_metadata()?.uid() != user)
-    {
+    Ok(writable(app.parent().unwrap())?
+        && app.symlink_metadata()?.uid() == user
+        && (!backup.try_exists()? || backup.symlink_metadata()?.uid() == user))
+}
+
+fn unattended(app: &Path) -> Result<bool> {
+    if !replaceable(app)? {
         return Ok(false);
     }
     for path in [programs(app), executable(app)] {
@@ -521,6 +526,12 @@ impl Installed {
             _owner: owner,
             needs_path,
         }))
+    }
+
+    pub(super) fn start_updates(&self) {
+        if replaceable(&self.app).unwrap_or(false) {
+            crate::updates::start();
+        }
     }
 
     pub(super) fn settings(&self, menu: &mut Menu) {

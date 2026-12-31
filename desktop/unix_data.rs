@@ -126,15 +126,11 @@ pub(crate) fn after_claim(data: &Path, removal: crate::Removal) -> Result<()> {
         &[
             "release.json",
             "release.lock",
-            "installed-mac",
             "update.target",
             "update.failed",
             "update.part",
             "updates.off",
             "update.lock",
-            #[cfg(target_os = "macos")]
-            "update.dmg",
-            #[cfg(target_os = "linux")]
             "update.tar.gz",
         ],
     )
@@ -159,6 +155,10 @@ mod tests {
         let data = root.path().join(".boubou 语音");
         let model = "models/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin";
         let managed = [
+            "update.tar.gz",
+            "update.target",
+            "updates.off",
+            "update.part",
             "serve/key",
             "serve/lock",
             "serve/connection.json",
@@ -170,6 +170,8 @@ mod tests {
             "serve/name/certificate.json",
         ];
         let others = [
+            "installed-mac",
+            "update.dmg",
             "models/proof.gguf",
             "qwen/mine",
             "serve/notes",

@@ -132,6 +132,13 @@ fn register(home: &Path, base: &Path, mode: Mode) -> Result<()> {
     Ok(())
 }
 
+fn staging(releases: &Path, digest: &str) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(digest)
+        .rand_bytes(6)
+        .tempdir_in(releases)
+}
+
 /// Runs the installer in `file`, a verified download, to replace the running `program`.
 /// Returns `false` if the update has to wait.
 pub(super) fn update(
@@ -154,20 +161,23 @@ pub(super) fn update(
             unix::reserve(&base.join("releases"))?.unlock()?;
             writer.unlock()?;
         }
-        let folder = tempfile::tempdir_in(&base)?;
-        let source = folder.path().join("BouBou");
+        // Reuse the existing inventory-based cleanup after an interrupted
+        // switch. Pin the extraction while the child prunes other releases.
+        let folder = staging(&base.join("releases"), payload)?;
+        let source = folder.path();
+        let _pin = unix::reserve(source)?;
         // Use the exact archive we hashed, even if its name changed.
         file.rewind()?;
         let unpacked = Command::new("tar")
-            .args(["-xzf", "-", "-C"])
-            .arg(folder.path())
+            .args(["-xzf", "-", "--strip-components=1", "-C"])
+            .arg(source)
             .stdin(file)
             .status()
             .context("Cannot run tar.")?;
         ensure!(unpacked.success(), "Cannot unpack BouBou.");
-        let inventory = Inventory::read(&source)?;
+        let inventory = Inventory::read(source)?;
         ensure!(inventory.digest == payload, "Unexpected update inventory.");
-        inventory.check_host(&source)?;
+        inventory.check_host(source)?;
         let status = Command::new(source.join("BouBou"))
             .arg("--update")
             .args(automatic.then_some("--automatic"))
@@ -210,10 +220,7 @@ pub(super) fn activate(home: &Path, source: &Path, mode: Mode) -> Result<bool> {
         );
     }
     let releases = base.join("releases");
-    let stage = tempfile::Builder::new()
-        .prefix(&candidate.digest)
-        .rand_bytes(6)
-        .tempdir_in(&releases)?;
+    let stage = staging(&releases, &candidate.digest)?;
     candidate.copy(source, stage.path())?;
     // The host and commands keep these directory locks even if one of
     // their executables disappears. A trial takes the same host lock.

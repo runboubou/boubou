@@ -460,19 +460,11 @@ void bou_path_error(const char *message) {
     dispatch_async(dispatch_get_main_queue(), ^{ bou_error(text.UTF8String); });
 }
 
-// Retire a previous bundle through Finder.
+// Login can run before Finder. Leave the previous bundle in place on failure.
 bool bou_trash(const char *path) {
     @autoreleasepool {
         NSURL *url = [NSURL fileURLWithPath:String(path)];
-        __block BOOL done = NO, removed = NO;
-        [NSWorkspace.sharedWorkspace recycleURLs:@[url] completionHandler:^(NSDictionary *items, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                removed = error == nil && items[url] != nil;
-                done = YES;
-            });
-        }];
-        while (!done) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-        return removed;
+        return [NSFileManager.defaultManager trashItemAtURL:url resultingItemURL:NULL error:NULL];
     }
 }
 
@@ -510,10 +502,11 @@ void bou_prepare(void) {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
     if (![prefs boolForKey:@"OfferedLogin"]) {
         SMAppService *service = SMAppService.mainAppService;
-        if (service.status == SMAppServiceStatusNotRegistered) {
-            [service registerAndReturnError:NULL];
+        SMAppServiceStatus status = service.status;
+        if (status == SMAppServiceStatusEnabled || status == SMAppServiceStatusRequiresApproval ||
+            [service registerAndReturnError:NULL]) {
+            [prefs setBool:YES forKey:@"OfferedLogin"];
         }
-        [prefs setBool:YES forKey:@"OfferedLogin"];
     }
     // CLI diagnostics can include conversation text.
     freopen("/dev/null", "w", stdout);

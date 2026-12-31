@@ -12,7 +12,6 @@ use boubou_desktop::{Kind, Row, install::VERIFY};
 use boubou_runtime::{installation, models::cache::account_root};
 use install::Mode;
 use std::{
-    cell::Cell,
     env,
     ffi::OsStr,
     fs::File,
@@ -20,7 +19,6 @@ use std::{
     os::unix::process::CommandExt,
     path::Path,
     process::{Command, ExitCode, Stdio},
-    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
@@ -32,10 +30,7 @@ pub(super) fn main() -> ExitCode {
             .next()
             .is_some_and(|name| Path::new(&name).ends_with("boubou"));
     let graphical = desktop || args == ["--install"] || args == ["--panel"];
-    // A panel started at login may later be used for an update.
-    // Show a failed action to that user without opening a window at login.
-    let clicked = Rc::new(Cell::new(false));
-    match start(&args, desktop, clicked.clone()) {
+    match start(&args, desktop) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // Without a connection nothing is known against this release, so an update can wait.
@@ -43,21 +38,8 @@ pub(super) fn main() -> ExitCode {
                 || args.first().is_some_and(|option| option == "--update")
                     && e.to_string() == VERIFY;
             eprintln!("BouBou: {e:#}");
-            if graphical || clicked.get() {
-                let error = if clicked.get() {
-                    e.to_string()
-                } else {
-                    unix::message(&e)
-                };
-                let _ = panel::show(false, move |event| {
-                    Ok(match event {
-                        panel::Event::Close | panel::Event::Click(_) => None,
-                        _ => Some(vec![
-                            Row::new(Kind::Text, &error, ""),
-                            Row::item("Done", boubou_desktop::Action::Quit),
-                        ]),
-                    })
-                });
+            if graphical {
+                notice(unix::message(&e));
             }
             if later {
                 ExitCode::from(2)
@@ -66,6 +48,18 @@ pub(super) fn main() -> ExitCode {
             }
         }
     }
+}
+
+fn notice(error: String) {
+    let _ = panel::show(false, move |event| {
+        Ok(match event {
+            panel::Event::Close | panel::Event::Click(_) => None,
+            _ => Some(vec![
+                Row::new(Kind::Text, &error, ""),
+                Row::item("Done", boubou_desktop::Action::Quit),
+            ]),
+        })
+    });
 }
 
 // Run outside the service so stopping the host cannot kill its installer.
@@ -79,7 +73,7 @@ pub(crate) fn apply_update(file: File, payload: &str, automatic: bool) -> Result
     )
 }
 
-fn start(args: &[std::ffi::OsString], desktop: bool, clicked: Rc<Cell<bool>>) -> Result<()> {
+fn start(args: &[std::ffi::OsString], desktop: bool) -> Result<()> {
     if args == ["--setup-check"] {
         return unix::trial();
     }
@@ -180,19 +174,23 @@ fn start(args: &[std::ffi::OsString], desktop: bool, clicked: Rc<Cell<bool>>) ->
     drop(gate);
     let mut session = attach(&base)?;
     let update = session.1.clone();
-    let shown = panel::show(hidden, move |event| {
-        clicked.set(matches!(event, panel::Event::Click(_)));
-        session.event(event)
-    });
+    let shown = panel::show(hidden, move |event| session.event(event));
     // The window, the connection and the pin are gone, so the installer can stop the host.
     drop(pin);
     if update.get() {
         match crate::updates::activate(&account_root()?, false, false) {
             Ok(true) => {}
-            Ok(false) => return Err(unix::Busy.into()),
-            Err(error) if error.is::<boubou_desktop::install::Unavailable>() => return Err(error),
-            Err(_) => anyhow::bail!(VERIFY),
+            Ok(false) => notice(unix::BUSY.into()),
+            Err(error) => {
+                control::refresh_update();
+                notice(if error.is::<boubou_desktop::install::Unavailable>() {
+                    error.to_string()
+                } else {
+                    VERIFY.into()
+                });
+            }
         }
+        // Restore interactive approvals even when an update was refused.
         return Err(launch(&base, ["--panel"]));
     }
     match shown {
