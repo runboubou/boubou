@@ -49,9 +49,9 @@ use windows_sys::Win32::{
             GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, HICON,
             IDI_APPLICATION, IsDialogMessageW, IsWindow, IsWindowVisible, KillTimer, LoadIconW,
             MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, MessageBoxW, PostMessageW,
-            PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, ReplyMessage, SM_CXSMICON,
-            SW_SHOWNORMAL, SetForegroundWindow, SetTimer, TranslateMessage, WM_APP, WM_CLOSE,
-            WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+            PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL,
+            SetForegroundWindow, SetTimer, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+            WM_DESTROY, WM_ENDSESSION, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -60,6 +60,7 @@ use windows_sys::Win32::{
 const NAME: &str = "BouBou menu";
 const ICON_ID: u32 = 1;
 const ICON_EVENT: u32 = WM_APP + 1;
+const OPEN_MENU: u32 = WM_APP + 4;
 const DISCOVERY: usize = 1;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
@@ -216,7 +217,7 @@ pub(super) fn run(check: bool, background: bool, first: bool) -> io::Result<()> 
         // Game Link and the listener are already discovering callers. Keep
         // serving clicks during this one cold-launch grace period.
         if !background && !check && SetTimer(window, DISCOVERY, 200, None) == 0 {
-            PostMessageW(window, REVEAL, 0, 0);
+            PostMessageW(window, OPEN_MENU, 0, 0);
         }
         // Without a taskbar yet, the icon appears when Explorer announces one.
         add_icon(window);
@@ -288,15 +289,17 @@ unsafe extern "system" fn procedure(
                 0
             }
             REVEAL if !CLOSING.load(Ordering::Relaxed) => {
-                // Let the second process exit without waiting for the menu to close.
-                ReplyMessage(1);
+                // A sent message can overtake a posted close of the previous menu.
+                PostMessageW(window, OPEN_MENU, 0, 0) as LRESULT
+            }
+            OPEN_MENU if !CLOSING.load(Ordering::Relaxed) => {
                 let from = if wparam == 0 {
                     From::Launch
                 } else {
                     From::Setup
                 };
                 show_menu(window, anchor(window), from);
-                1
+                0
             }
             LEAVE => leave(activity(), &CLOSING, || {
                 PostMessageW(window, WM_CLOSE, 0, 0) != 0
@@ -605,7 +608,7 @@ pub(super) fn act(action: SetupAction) {
         unsafe {
             let window = FindWindowW(wide(CLASS).as_ptr(), ptr::null());
             if !window.is_null() {
-                PostMessageW(window, REVEAL, 1, 0);
+                PostMessageW(window, OPEN_MENU, 1, 0);
             }
         }
         return;
@@ -888,6 +891,32 @@ mod tests {
         }
         *TROUBLE.lock().unwrap() = None;
         *SETUP.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn a_manual_reveal_queues_behind_the_previous_menu_close() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+
+        let _ui = TEST_UI.lock().unwrap();
+        // SAFETY: a null destination posts to this thread. PeekMessage creates its
+        // queue before the first post. No window or live tray is involved.
+        unsafe {
+            let thread = ptr::null_mut();
+            let mut message: MSG = mem::zeroed();
+            PeekMessageW(&mut message, thread, OPEN_MENU, OPEN_MENU, PM_REMOVE);
+            assert_ne!(PostMessageW(thread, WM_CLOSE, 0, 0), 0);
+            MENU_OPEN.store(true, Ordering::Relaxed);
+            let reply = procedure(thread, REVEAL, 0, 0);
+            MENU_OPEN.store(false, Ordering::Relaxed);
+            assert_eq!(reply, 1);
+            for expected in [WM_CLOSE, OPEN_MENU] {
+                assert_ne!(
+                    PeekMessageW(&mut message, thread, WM_CLOSE, OPEN_MENU, PM_REMOVE),
+                    0
+                );
+                assert_eq!(message.message, expected);
+            }
+        }
     }
 
     #[test]

@@ -266,13 +266,15 @@ impl Setup {
             && crate::owner::register_uninstall(&self.app.join(APP)).is_ok()
             && installed(&self.app).is_ok_and(|version| version.as_ref() == Some(own))
             && self.starts(own, reserved)
-            && self.register(own, false).is_ok()
             // A power cut before the flush could leave empty files.
             && patient(|| flush(&self.app)).is_ok()
-            && flush_registry().is_ok()
         {
-            // The offer can change during the trial. Keep the previous version until now.
-            Self::authorize()
+            // The offer can change during the trial. A damaged prior install
+            // may have no launcher to put back, so check before replacing it.
+            Self::authorize()?;
+            self.register(own, false)
+                .and_then(|()| flush_registry())
+                .map_err(|_| failure)
         } else {
             Err(failure)
         }

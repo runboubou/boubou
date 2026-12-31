@@ -159,6 +159,7 @@ def check(machine, a, b, broken, scratch):
         with subprocess.Popen([b, "--silent"], env=machine.env) as process:
             try:
                 smoke.wait(lambda: trial() or process.poll() is not None, "the new trial", 90)
+                require(process.poll() is None, "Setup exited before withdrawal")
                 marker.touch()
                 require(process.wait(timeout=90) == UNAVAILABLE, "Setup accepted a withdrawn release")
             finally:
@@ -238,6 +239,12 @@ def check(machine, a, b, broken, scratch):
     for missing in (machine.exe.with_name(LAUNCHER), machine.root / "Update.exe"):
         missing.unlink()
         if missing.name == LAUNCHER:
+            machine.terminal.unlink()
+            withdraw()
+            require(machine.installed() == old and not machine.terminal.exists(),
+                    "A withdrawn release supplied the missing launcher")
+            smoke.wait(machine.owner, "the damaged previous version to reopen")
+            machine.quit()
             machine.cut(a, machine.previous.exists, None, "during a repair with no launcher")
         machine.setup(a, DONE)
         machine.settled(old, f"after repairing {missing.name}")

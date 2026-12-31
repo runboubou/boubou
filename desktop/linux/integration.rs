@@ -131,34 +131,25 @@ impl Places {
 
     fn register(&self, graphical: bool) -> Result<()> {
         self.record_bytes()?;
-        let off = self.off();
         // A blocked entry stays out of the record, where a missing autostart means disabled.
-        let place = |path: PathBuf, text: String| match write(&path, &text) {
-            Err(error)
-                if !graphical
-                    && matches!(
-                        super::kind(&error),
-                        Some(io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
-                    ) =>
-            {
-                eprintln!("BouBou: {error:#}");
-                Ok(None)
-            }
-            result => result.map(|()| Some(path)),
+        let place = |path: PathBuf, text: String| {
+            desktop_entry(graphical, write(&path, &text).map(|()| path))
         };
         let mut written = Vec::from_iter(place(self.shortcut(), self.entry(PANEL)?)?);
+        // An unreadable choice must neither disable an existing service nor prevent its repair.
+        let off = desktop_entry(graphical, self.off())?;
         for config in &self.configs {
             let (unit, autostart) = (unit(config), autostart(config));
-            if !exists(&unit) && !off {
+            if !exists(&unit) && off != Some(true) {
                 // Before the unit, because a unit without its link means that login is disabled.
                 enable(&unit)?;
             }
             write(&unit, UNIT)?;
-            if off && ours(&unit).is_some() {
+            if off == Some(true) && ours(&unit).is_some() {
                 disable(&unit)?;
             }
             written.push(unit);
-            if !off {
+            if off == Some(false) {
                 let hidden = graphical || ours(&autostart).is_some_and(|text| runs(&text, HIDDEN));
                 let entry = self.entry(if hidden { HIDDEN } else { REFRESH })?;
                 written.extend(place(autostart, entry)?);
@@ -205,7 +196,7 @@ impl Places {
     }
 
     fn login(&self) -> bool {
-        !self.off()
+        matches!(self.off(), Ok(false))
             && self.configs.iter().any(|config| {
                 ours(&unit(config)).is_some()
                     || ours(&autostart(config)).is_some_and(|text| runs(&text, HIDDEN))
@@ -239,17 +230,27 @@ impl Places {
 
     /// Whether the person turned login off anywhere: here, in systemd, or in desktop settings,
     /// which either edit the autostart entry or delete it.
-    fn off(&self) -> bool {
+    fn off(&self) -> Result<bool> {
         let record = self.record();
-        self.configs.iter().any(|config| {
+        for config in &self.configs {
             let (unit, autostart) = (unit(config), autostart(config));
-            masked(&unit)
-                || ours(&unit).is_some() && !exists(&wants(&unit))
-                || match ours(&autostart) {
-                    Some(text) => disabled(&text),
-                    None => record.contains(&autostart) && !exists(&autostart),
+            if masked(&unit) || ours(&unit).is_some() && !exists(&wants(&unit)) {
+                return Ok(true);
+            }
+            if let Some(text) = ours(&autostart) {
+                if disabled(&text) {
+                    return Ok(true);
                 }
-        })
+            } else if record.contains(&autostart)
+                && let Err(error) = autostart.symlink_metadata()
+            {
+                if error.kind() == io::ErrorKind::NotFound {
+                    return Ok(true);
+                }
+                return Err(error).with_context(|| format!("Cannot check {}", autostart.display()));
+            }
+        }
+        Ok(false)
     }
 
     /// The files that BouBou wrote and did not take back itself.
@@ -399,6 +400,22 @@ fn enable(unit: &Path) -> Result<()> {
         symlink(unit, &link).with_context(|| format!("Could not create {}", link.display()))?;
     }
     Ok(())
+}
+
+fn desktop_entry<T>(graphical: bool, result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(error)
+            if !graphical
+                && matches!(
+                    super::kind(&error),
+                    Some(io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+                ) =>
+        {
+            eprintln!("BouBou: {error:#}");
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
 }
 
 /// Writes BouBou's file unless someone else's stands there.
@@ -558,10 +575,24 @@ mod tests {
         places.register(false).unwrap();
         assert!(places.login() && entries.iter().all(|path| ours(path).is_some()));
 
+        for path in &entries {
+            allow(path, 0);
+        }
+        places.register(false).unwrap();
+        assert!(!places.login(), "do not start until the choice is known");
         fs::remove_file(unit(config)).unwrap();
         allow(&unit(config), 0o500);
         assert!(places.register(false).is_err());
         allow(&unit(config), 0o700);
+        places.register(false).unwrap();
+        assert!(ours(&unit(config)).is_some());
+        for path in &entries {
+            allow(path, 0o700);
+        }
+        assert!(places.login() && exists(&wants(&unit(config))));
+        allow(&wants(&unit(config)), 0);
+        assert!(!places.login());
+        allow(&wants(&unit(config)), 0o700);
     }
 
     #[test]

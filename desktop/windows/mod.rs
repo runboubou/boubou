@@ -225,7 +225,8 @@ fn claim_or_reveal(
     background: bool,
     mut ask: impl FnMut(u32) -> Option<isize>,
 ) -> io::Result<Option<Owner>> {
-    let deadline = Instant::now() + QUIT_WAIT;
+    // The previous owner can spend all of QUIT_WAIT draining its workers.
+    let deadline = Instant::now() + owner::CLAIM_WAIT;
     loop {
         if let Some(owner) = Owner::claim(folder)? {
             return Ok(Some(owner));
