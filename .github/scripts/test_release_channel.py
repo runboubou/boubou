@@ -273,8 +273,8 @@ class ReleaseChannel(unittest.TestCase):
                 actions.append(request["phase"])
                 step["status"] = "completed"
             self.assertIsNone(release_checks.request(run, job))
-        self.assertEqual(actions, [args.split()[0] for script, args in [*PUBLISH, LIVE] if script == "release_checks"])
-        self.assertEqual(LIVE, ("release_checks", 'live "$CANDIDATE"'))
+        self.assertEqual(actions, [args.split()[0] for script, args in PUBLISH if script == "release_checks"] + ["live"])
+        self.assertEqual(LIVE, ("release_channel", "live"))
 
     def test_device_observations_match_the_signed_offer(self):
         self.tag("1.2.3")
@@ -320,7 +320,9 @@ class ReleaseChannel(unittest.TestCase):
         self.assertEqual(fixtures.sha256(self.objects[STABLE]), env["CANDIDATE"])
         writes = self.writes.copy()
         with patch.dict(self.states, private="failure", public="failure"):
-            self.step(env, *LIVE, GITHUB_RUN_ATTEMPT="2")
+            with patch.dict(self.cdn, {"stable.json": b"earlier revision"}):
+                self.refuses("Unexpected live", self.step, env, *LIVE, GITHUB_RUN_ATTEMPT="2")
+            self.step(env, *LIVE, GITHUB_RUN_ATTEMPT="3")
         self.assertEqual(self.writes, writes)
 
     def test_reruns_keep_the_same_bytes(self):

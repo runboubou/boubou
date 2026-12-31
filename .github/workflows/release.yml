@@ -201,7 +201,7 @@ jobs:
   live:
     name: Verify live ${{ needs.candidate.outputs.digest }}
     needs: [candidate, publish]
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' && !cancelled() && needs.publish.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:
@@ -216,4 +216,4 @@ jobs:
         env:
           CANDIDATE: ${{ needs.candidate.outputs.digest }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B .github/scripts/release_checks.py live "$CANDIDATE"
+        run: python3 -B .github/scripts/release_channel.py live
