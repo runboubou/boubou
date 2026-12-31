@@ -25,6 +25,8 @@ VENDORS = json.loads(Path(__file__).with_name("vendors.json").read_bytes())
 WORKERS = {f"{name}.exe": key for name, key in licenses.NATIVE["WORKERS"].items()}
 RECEIPT = "BUILD.json"
 CUDA_ARCHS = "75;80;86;89;90;100;120"
+# CMake's compiler probe uses a new name every time. Only cache the GPU target.
+CUDA_LAUNCHER = "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,ggml-cuda>:{}>"
 CCACHE = {
     "url": "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-windows-x86_64.zip",
     "sha256": "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e",
@@ -156,7 +158,7 @@ def archive(item, target):
 def cuda_toolchain(env):
     # CMake retains the compiler path and target list even when Cargo reruns build.rs.
     compiler = Path(shutil.which("cl.exe"))
-    inputs = [VENDORS["cuda"], CUDA_ARCHS, CCACHE, env["VCTOOLSVERSION"], env["WINDOWSSDKVERSION"],
+    inputs = [VENDORS["cuda"], CUDA_ARCHS, CUDA_LAUNCHER, CCACHE, env["VCTOOLSVERSION"], env["WINDOWSSDKVERSION"],
               *[digest(compiler.with_name(name)) for name in ("cl.exe", "c1xx.dll", "c2.dll")]]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -191,7 +193,10 @@ def build(output, *, release, cuda):
             # A random path defeats both CMake and nvcc cache hits. Remove only our own extraction.
             # Leave Cargo to create and mark its own target directory for clean and retry.
             toolkit = target.with_suffix(".cuda")
-            toolkit.mkdir(parents=True)
+            try:
+                toolkit.mkdir(parents=True)
+            except FileExistsError:
+                raise SystemExit(f"CUDA toolkit in use. If no build is running, move {toolkit} aside and retry.") from None
             cleanup.callback(shutil.rmtree, toolkit)
             for item in VENDORS["cuda"].values():
                 with archive(item, source / "cuda.zip") as package:
@@ -205,10 +210,11 @@ def build(output, *, release, cuda):
                 cache.write_bytes(package.read(f"{Path(CCACHE['url']).stem}/ccache.exe"))
             env.setdefault("CCACHE_DIR", str(target / "ccache"))
             env.setdefault("CCACHE_STATSLOG", str(source / "cuda.log"))
+            # nvcc -E can omit code for later architectures. Hash dependencies from the actual compile.
             env.update(CUDA_PATH=str(toolkit), PATH=f"{toolkit / 'bin'};{env['PATH']}",
                        CMAKE_CUDA_ARCHITECTURES=CUDA_ARCHS, GGML_CCACHE="OFF",
-                       CMAKE_CUDA_COMPILER_LAUNCHER=cache.as_posix(), CCACHE_COMPILERCHECK="content",
-                       CCACHE_NAMESPACE=target.name)
+                       CMAKE_CUDA_COMPILER_LAUNCHER=CUDA_LAUNCHER.format(cache.as_posix()),
+                       CCACHE_COMPILERCHECK="content", CCACHE_DEPEND="1", CCACHE_NAMESPACE=target.name)
             command += ["--features", "llama-cpp-2/cuda"]
             done = threading.Event()
             progress = threading.Thread(target=cuda_progress, args=(cache, env, done), daemon=True)
