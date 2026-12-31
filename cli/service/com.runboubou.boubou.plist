@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- A launchd agent for Boubou's voice API. See https://runboubou.com/docs/service/.
-     Install: copy to ~/Library/LaunchAgents/, replace USER, then run
+<!-- Manual offline API. See https://runboubou.com/docs/service/.
+     Turn off Open at Login, quit BouBou and stop any other boubou serve first.
+     Copy to ~/Library/LaunchAgents/ and replace USER. If BouBou installed the
+     command in ~/bin, use /Users/USER/bin/boubou instead. Then run
        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.runboubou.boubou.plist -->
 <plist version="1.0">
 <dict>
@@ -9,7 +11,7 @@
 	<string>com.runboubou.boubou</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Users/USER/.local/opt/boubou/boubou</string>
+		<string>/Users/USER/.local/bin/boubou</string>
 		<string>serve</string>
 		<string>--headless</string>
 		<string>--offline</string>

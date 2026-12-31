@@ -447,6 +447,12 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
         require(smoke.value(run, name) == foreign, "Uninstall hook changed a foreign Run command")
         verify_no_desktop()
 
+        owner, window = smoke.launch(exe, env)
+        smoke.close(owner, window)
+        require(smoke.value(run, name) == foreign, "First launch changed a foreign Run command")
+        smoke.restore(run, name, None)
+        smoke.restore(own, smoke.OFFERED, None)
+
         sibling_exe = scratch / APP
         shutil.copyfile(exe, sibling_exe)
         verify_file(scratch, APP, desktop)
@@ -489,7 +495,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
                     waiting_hook.wait(timeout=5)
                 waiting_hook.stdout.close()
         require(smoke.value(run, name) is None and smoke.value(APPROVED, name) == disabled
-                and smoke.value(own, smoke.OFFERED) == (1, reg.REG_DWORD),
+                and smoke.value(own, smoke.OFFERED) == sibling_command,
                 "Uninstall hook did not remove only the installed command while the sibling ran")
         require(sibling.poll() is None and not smoke.menu_of(sibling.pid)
                 and smoke.user32.FindWindowW(smoke.CLASS, None) == window,
@@ -552,7 +558,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
         uninstalling = True
         uninstall()
         require(smoke.value(run, name) is None, "Uninstall left its Start with Windows command")
-        require(offered == (1, reg.REG_DWORD) and smoke.value(own, smoke.OFFERED) == offered and
+        require(offered == installed_command and smoke.value(own, smoke.OFFERED) == offered and
                 smoke.value(APPROVED, name) == disabled, "Uninstall did not preserve the startup choice")
         require(not registered_machine_wide() and not smoke.user32.FindWindowW(smoke.CLASS, None),
                 "Uninstall left a desktop owner or machine-wide registration")

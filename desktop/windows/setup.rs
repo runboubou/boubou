@@ -222,14 +222,12 @@ impl Setup {
         }
         let result = if !replacing_first && self.set_aside(&reserved, update).is_err() {
             Err(Trouble::Unchanged)
-        } else if self.deploy(&reserved, &own) && (!update || self.retire(&self.previous).is_ok()) {
-            Ok(())
         } else if update {
-            Err(Trouble::WentBack)
+            self.deploy(&reserved, &own, Trouble::WentBack)
+                .and_then(|()| self.retire(&self.previous).map_err(|_| Trouble::WentBack))
         } else {
-            self.reject_first().map_err(|_| Trouble::Unfinished)?;
-            self.complete(&reserved)?;
-            return Err(Trouble::Removed);
+            self.first(&reserved, &own)?;
+            Ok(())
         };
         if result.is_ok() {
             self.complete(&reserved)?;
@@ -252,8 +250,17 @@ impl Setup {
         })
     }
 
-    fn deploy(&self, reserved: &File, own: &Version) -> bool {
-        self.velopack(reserved).is_ok()
+    fn first(&self, reserved: &File, own: &Version) -> Result<(), Trouble> {
+        let result = self.deploy(reserved, own, Trouble::Removed);
+        if result.is_err() {
+            self.reject_first().map_err(|_| Trouble::Unfinished)?;
+            self.complete(reserved)?;
+        }
+        result
+    }
+
+    fn deploy(&self, reserved: &File, own: &Version, failure: Trouble) -> Result<(), Trouble> {
+        if self.velopack(reserved).is_ok()
             // Velopack registers its own uninstaller last. Take over before
             // the bounded worker trial so Settings observes the pending lock.
             && crate::owner::register_uninstall(&self.app.join(APP)).is_ok()
@@ -263,6 +270,12 @@ impl Setup {
             // A power cut before the flush could leave empty files.
             && patient(|| flush(&self.app)).is_ok()
             && flush_registry().is_ok()
+        {
+            // The offer can change during the trial. Keep the previous version until now.
+            Self::authorize()
+        } else {
+            Err(failure)
+        }
     }
 
     /// Finishes a switch that was cut off, then starts BouBou. If BouBou runs already, only what
@@ -315,11 +328,7 @@ impl Setup {
                 self.isolate().map_err(|_| Trouble::Unfinished)?;
                 let own =
                     Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo checks its version");
-                if !self.deploy(reserved, &own) {
-                    self.reject_first().map_err(|_| Trouble::Unfinished)?;
-                    self.complete(reserved)?;
-                    return Err(Trouble::Removed);
-                }
+                self.first(reserved, &own)?;
             }
             None => {}
         }
@@ -517,6 +526,7 @@ impl Setup {
 
     fn open(&self) {
         let _ = Command::new(self.app.join(APP))
+            .current_dir(&self.data)
             .args(self.background.then_some(startup::BACKGROUND))
             .spawn();
     }

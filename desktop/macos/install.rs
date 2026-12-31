@@ -96,11 +96,28 @@ fn open(bundle: &Path, silent: bool) -> Result<()> {
     Ok(())
 }
 
-fn check(app: &Path) -> Result<String> {
-    let program = executable(app);
-    unix::authorize(&program)?;
-    unix::run(&program, "--setup-check")?;
+fn checked_digest(program: &Path) -> Result<String> {
+    unix::run(program, "--setup-check")?;
     sha256(File::open(program)?)
+}
+
+fn activate(
+    data: &Path,
+    app: &Path,
+    digest: &str,
+    authorize: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    if accepted(data, digest) {
+        return Ok(());
+    }
+    let program = executable(app);
+    authorize(&program)?;
+    ensure!(
+        checked_digest(&program)? == digest,
+        "BouBou changed during startup."
+    );
+    authorize(&program)?;
+    remember(data, app, digest, None)
 }
 
 fn previous(app: &Path) -> PathBuf {
@@ -170,7 +187,9 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
         .with_context(|| format!("Cannot install in {}.", parent.display()))?;
     let staged = staging.path().join("BouBou.app");
     bundle::stage(source, &staged)?;
-    let digest = check(&staged)?;
+    let program = executable(&staged);
+    unix::authorize(&program)?;
+    let digest = checked_digest(&program)?;
     let commands = if exists {
         Some(unix::reserve(&programs(app))?)
     } else {
@@ -182,7 +201,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
             "BouBou changed during installation."
         );
     }
-    unix::authorize(&executable(&staged))?;
+    unix::authorize(&program)?;
     let mut stopped = false;
     let owner = if exists {
         Some(match unix::reserve(&executable(app)) {
@@ -343,10 +362,7 @@ impl Installed {
             bundle::verified(&app)?.to_string() == VERSION,
             "Unexpected version."
         );
-        if !accepted(&data, &digest) {
-            ensure!(check(&app)? == digest, "BouBou changed during startup.");
-            remember(&data, &app, &digest, None)?;
-        }
+        activate(&data, &app, &digest, unix::authorize)?;
         let needs_path = register(&home, &app, silent);
         Ok(Some(Self {
             home,
@@ -418,6 +434,38 @@ impl Installed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dragged_copy_needs_a_current_offer_after_its_trial() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let data = temp.path();
+        let app = data.join("BouBou.app");
+        let program = executable(&app);
+        fs::create_dir_all(programs(&app))?;
+        fs::write(cli(&app), "cli")?;
+        fs::write(
+            &program,
+            "#!/bin/sh\n[ \"$1\" = --setup-check ] && : > \"$0.ran\"\n",
+        )?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        let digest = sha256(File::open(&program)?)?;
+        let verify = |path: &Path| {
+            ensure!(
+                !path.with_extension("ran").exists(),
+                boubou_desktop::install::Unavailable
+            );
+            Ok(())
+        };
+        let error = activate(data, &app, &digest, verify).unwrap_err();
+        assert!(error.is::<boubou_desktop::install::Unavailable>());
+        assert!(!accepted(data, &digest));
+        activate(data, &app, &digest, |_| Ok(()))?;
+        activate(data, &app, &digest, |_| {
+            panic!("accepted launch went online")
+        })
+    }
+
     #[test]
     fn an_existing_install_wins_even_after_permissions_change() -> Result<()> {
         let temp = tempfile::tempdir()?;

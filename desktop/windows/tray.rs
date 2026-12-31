@@ -3,7 +3,7 @@
 
 use super::{
     icon,
-    owner::{BUSY, CLASS, LEAVE, LEAVING},
+    owner::{BUSY, CLASS, LEAVE, LEAVING, REVEAL},
     pause,
     startup::{self, Keys, Startup},
     view::{self, Action as SetupAction},
@@ -27,7 +27,6 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -46,14 +45,13 @@ use windows_sys::Win32::{
             ShellExecuteW,
         },
         WindowsAndMessaging::{
-            AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
-            DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
-            GetSystemMetrics, GetWindowThreadProcessId, HICON, IDI_APPLICATION, IsDialogMessageW,
-            IsWindow, IsWindowVisible, KillTimer, LoadIconW, MB_ICONWARNING, MB_OK,
-            MB_SETFOREGROUND, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-            RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
-            TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
-            WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+            GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, HICON,
+            IDI_APPLICATION, IsDialogMessageW, IsWindow, IsWindowVisible, KillTimer, LoadIconW,
+            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, MessageBoxW, PostMessageW,
+            PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, ReplyMessage, SM_CXSMICON,
+            SW_SHOWNORMAL, SetForegroundWindow, SetTimer, TranslateMessage, WM_APP, WM_CLOSE,
+            WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
         },
     },
 };
@@ -62,14 +60,14 @@ use windows_sys::Win32::{
 const NAME: &str = "BouBou menu";
 const ICON_ID: u32 = 1;
 const ICON_EVENT: u32 = WM_APP + 1;
-/// A second launch asks the owner to show itself.
-const REVEAL: u32 = WM_APP + 2;
 const DISCOVERY: usize = 1;
 /// Enter or Space on the focused icon.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 /// Explorer broadcasts this after it restarts, when every icon must be added again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// A closing or trial window cannot take a manual launch.
+static CLOSING: AtomicBool = AtomicBool::new(false);
 /// While the menu is open, its loop still dispatches messages; a second request does nothing.
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 // The native menu and window tests exercise the same process-wide state.
@@ -197,6 +195,7 @@ pub(super) fn run(check: bool, background: bool, first: bool) -> io::Result<()> 
             Ordering::Relaxed,
         );
         let title = wide("BouBou");
+        CLOSING.store(check, Ordering::Relaxed);
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -265,28 +264,6 @@ pub(super) fn run(check: bool, background: bool, first: bool) -> io::Result<()> 
     }
 }
 
-/// Asks the running owner to show itself, for a second launch. Waits briefly while the owner
-/// is still creating its window; `false` if it never appears.
-pub(super) fn reveal() -> bool {
-    let class = wide(CLASS);
-    for _ in 0..50 {
-        // SAFETY: the class name is NUL-terminated and outlives the calls.
-        unsafe {
-            let window = FindWindowW(class.as_ptr(), ptr::null());
-            if !window.is_null() {
-                // A launch the person started may hand the foreground to the owner, so the menu
-                // closes when they click elsewhere.
-                let mut owner = 0;
-                GetWindowThreadProcessId(window, &mut owner);
-                AllowSetForegroundWindow(owner);
-                return PostMessageW(window, REVEAL, 0, 0) != 0;
-            }
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    false
-}
-
 unsafe extern "system" fn procedure(
     window: HWND,
     message: u32,
@@ -310,22 +287,22 @@ unsafe extern "system" fn procedure(
                 }
                 0
             }
-            REVEAL => {
+            REVEAL if !CLOSING.load(Ordering::Relaxed) => {
+                // Let the second process exit without waiting for the menu to close.
+                ReplyMessage(1);
                 let from = if wparam == 0 {
                     From::Launch
                 } else {
                     From::Setup
                 };
                 show_menu(window, anchor(window), from);
-                0
+                1
             }
-            LEAVE => {
-                static CLOSING: AtomicBool = AtomicBool::new(false);
-                leave(activity(), &CLOSING, || {
-                    PostMessageW(window, WM_CLOSE, 0, 0) != 0
-                })
-            }
+            LEAVE => leave(activity(), &CLOSING, || {
+                PostMessageW(window, WM_CLOSE, 0, 0) != 0
+            }),
             WM_CLOSE => {
+                CLOSING.store(true, Ordering::Relaxed);
                 DestroyWindow(window);
                 0
             }
@@ -571,7 +548,9 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
         }
         match menu.chosen {
             Some(Choice::Quit) => {
-                PostMessageW(window, WM_CLOSE, 0, 0);
+                if PostMessageW(window, WM_CLOSE, 0, 0) != 0 {
+                    CLOSING.store(true, Ordering::Relaxed);
+                }
             }
             Some(Choice::Setup) => {
                 if !window::show() {

@@ -30,7 +30,8 @@ const REFRESH: &str = "--refresh-shortcut";
 
 /// Installs or repairs the shortcut and service without starting anything. After a graphical
 /// install or deliberate open, later logins start the hidden panel. After a headless install, the
-/// next graphical login only repairs the shortcut. A disabled login stays disabled.
+/// next graphical login only repairs the shortcut. A disabled login stays disabled. A headless
+/// install can defer desktop entries in read-only directories until the next repair.
 pub(super) fn register(graphical: bool) -> Result<()> {
     Places::user()?.register(graphical)
 }
@@ -131,8 +132,21 @@ impl Places {
     fn register(&self, graphical: bool) -> Result<()> {
         self.record_bytes()?;
         let off = self.off();
-        let mut written = vec![self.shortcut()];
-        write(&self.shortcut(), &self.entry(PANEL)?)?;
+        // A blocked entry stays out of the record, where a missing autostart means disabled.
+        let place = |path: PathBuf, text: String| match write(&path, &text) {
+            Err(error)
+                if !graphical
+                    && matches!(
+                        super::kind(&error),
+                        Some(io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+                    ) =>
+            {
+                eprintln!("BouBou: {error:#}");
+                Ok(None)
+            }
+            result => result.map(|()| Some(path)),
+        };
+        let mut written = Vec::from_iter(place(self.shortcut(), self.entry(PANEL)?)?);
         for config in &self.configs {
             let (unit, autostart) = (unit(config), autostart(config));
             if !exists(&unit) && !off {
@@ -146,11 +160,8 @@ impl Places {
             written.push(unit);
             if !off {
                 let hidden = graphical || ours(&autostart).is_some_and(|text| runs(&text, HIDDEN));
-                write(
-                    &autostart,
-                    &self.entry(if hidden { HIDDEN } else { REFRESH })?,
-                )?;
-                written.push(autostart);
+                let entry = self.entry(if hidden { HIDDEN } else { REFRESH })?;
+                written.extend(place(autostart, entry)?);
             }
         }
         self.note(written)
@@ -423,7 +434,11 @@ fn remove(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, os::unix::process::ExitStatusExt, process::ExitStatus};
+    use std::{
+        cell::RefCell,
+        os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+        process::ExitStatus,
+    };
 
     fn places(home: &Path, xdg: Option<&str>) -> Places {
         let config = xdg.map_or(home.join(".config"), |name| home.join(name).join("config"));
@@ -511,6 +526,51 @@ mod tests {
             }
         }
         assert!(!exists(&session.program.join("registered")));
+    }
+
+    #[test]
+    fn only_headless_installs_can_defer_unwritable_desktop_entries() {
+        // SAFETY: geteuid has no preconditions. Root can write to these directories.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let places = places(home.path(), None);
+        let config = &places.configs[0];
+        let entries = [places.shortcut(), autostart(config)];
+        let allow = |path: &Path, mode| {
+            let folder = path.parent().unwrap();
+            fs::create_dir_all(folder).unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for path in &entries {
+            allow(path, 0o500);
+        }
+        for _ in 0..2 {
+            places.register(false).unwrap();
+            assert!(places.login() && exists(&wants(&unit(config))));
+            assert!(entries.iter().all(|path| !exists(path)));
+        }
+        for path in &entries {
+            assert!(places.register(true).is_err());
+            allow(path, 0o700);
+        }
+        places.register(false).unwrap();
+        assert!(places.login() && entries.iter().all(|path| ours(path).is_some()));
+
+        fs::remove_file(unit(config)).unwrap();
+        allow(&unit(config), 0o500);
+        assert!(places.register(false).is_err());
+        allow(&unit(config), 0o700);
+    }
+
+    #[test]
+    fn a_broken_data_path_still_fails_a_headless_install() {
+        let home = tempfile::tempdir().unwrap();
+        let places = places(home.path(), None);
+        fs::create_dir_all(places.data.parent().unwrap()).unwrap();
+        fs::write(&places.data, "not a folder").unwrap();
+        assert!(places.register(false).is_err());
     }
 
     #[test]

@@ -21,7 +21,8 @@ use clap::Parser;
 use owner::{Owner, data_folder};
 use std::{
     ffi::{OsStr, OsString},
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
     sync::{
         Arc,
@@ -95,17 +96,15 @@ pub fn main() -> ExitCode {
         } else {
             folder.clone()
         };
-        Ok((Owner::claim(&control)?, folder, control))
+        Ok((
+            claim_or_reveal(&control, background, owner::ask)?,
+            folder,
+            control,
+        ))
     });
     let (owner, folder, lock) = match claimed {
         Ok((Some(owner), folder, lock)) => (owner, folder, lock),
-        // Another BouBou already runs for this user: show it instead, if a person asked for it.
-        Ok((None, _, _)) => {
-            if !background {
-                tray::reveal();
-            }
-            return ExitCode::SUCCESS;
-        }
+        Ok((None, _, _)) => return ExitCode::SUCCESS,
         Err(_) => return ExitCode::FAILURE,
     };
     // A tray launched after a power cut requests recovery instead of
@@ -219,6 +218,37 @@ pub fn main() -> ExitCode {
     }
 }
 
+/// The owner creates its window after claiming the lock and destroys it before draining work.
+/// A manual launch must either find that window or become the next owner.
+fn claim_or_reveal(
+    folder: &Path,
+    background: bool,
+    mut ask: impl FnMut(u32) -> Option<isize>,
+) -> io::Result<Option<Owner>> {
+    let deadline = Instant::now() + QUIT_WAIT;
+    loop {
+        if let Some(owner) = Owner::claim(folder)? {
+            return Ok(Some(owner));
+        }
+        if background || ask(owner::REVEAL) == Some(1) {
+            return Ok(None);
+        }
+        // Do not keep an executable open while Setup is trying to replace it.
+        if let Err(error) = boubou_runtime::installation::admit(folder)
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+            )
+        {
+            return Err(error);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Without this line, the log would show an ordinary Quit.
 fn failed() -> ExitCode {
     log::note(log::Event::Trouble(Trouble::Failed));
@@ -277,6 +307,26 @@ fn join_until(thread: JoinHandle<()>, deadline: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manual_reopen_can_outlive_the_window_of_the_closing_owner() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path();
+        let mut closing = Owner::claim(folder)?;
+        assert!(claim_or_reveal(folder, true, |_| panic!("background reveal"))?.is_none());
+        assert!(claim_or_reveal(folder, false, |_| Some(1))?.is_none());
+        let setup = boubou_runtime::installation::reserve(folder)?;
+        let blocked = claim_or_reveal(folder, false, |_| None);
+        assert!(matches!(blocked, Err(error) if error.raw_os_error() == Some(32)));
+        drop(setup);
+        let next = claim_or_reveal(folder, false, |message| {
+            assert_eq!(message, owner::REVEAL);
+            assert!(closing.take().is_some());
+            Some(0) // The window is already closing and declined the launch.
+        })?;
+        assert!(next.is_some() && Owner::claim(folder)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn only_exact_install_and_uninstall_hooks_bypass_the_desktop() {

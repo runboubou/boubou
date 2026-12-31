@@ -1,0 +1,21 @@
+# Manual offline API. Stop any other boubou serve first.
+# Turn off Open at Login and quit BouBou. On a headless system, stop the managed unit with
+#   systemctl --user disable --now boubou.service
+# Copy to ~/.config/systemd/user/boubou-offline.service, then run
+#   systemctl --user daemon-reload && systemctl --user enable --now boubou-offline
+# See https://runboubou.com/docs/service/.
+[Unit]
+Description=BouBou offline API
+
+[Service]
+# %h is your home folder.
+ExecStart=%h/.local/opt/boubou/boubou serve --headless --offline
+StandardInput=null
+# Signal BouBou alone, so it can finish requests before it stops its workers.
+KillMode=mixed
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
