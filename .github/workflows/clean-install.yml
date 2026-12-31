@@ -1,0 +1,66 @@
+name: Clean install
+
+# Run on demand, outside PR and release checks. Each installation needs a fresh machine.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clean-install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    name: ${{ matrix.os }} / ${{ matrix.route }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025, ubuntu-24.04]
+        route: [app, terminal]
+        include:
+          - {os: ubuntu-24.04, route: deb}
+          - {os: ubuntu-24.04, route: rpm}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          if [[ "$RUNNER_OS" == Windows ]]; then echo CARGO_PROFILE_DEV_DEBUG=0 >> "$GITHUB_ENV"; fi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ runner.os == 'Windows' && 'windows-desktop-portable' || 'release' }}
+          save-if: false
+      - name: Install from the Mac image
+        if: runner.os == 'macOS'
+        run: |
+          prefix=$(brew --prefix openssl@3)
+          export PATH="$prefix/bin:$PATH"
+          python -m pip install --only-binary=:all: --require-hashes -r desktop/packaging/macos/requirements.txt
+          python -B .github/scripts/clean_install.py ${{ matrix.route }}
+      - name: Install with Windows Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          . ./.github/scripts/windows_toolchain.ps1
+          python -B .github/scripts/clean_install.py ${{ matrix.route }}
+      - name: Install on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev rpm
+          if [[ "${{ matrix.route }}" == terminal ]]; then
+            python -B .github/scripts/clean_install.py terminal
+          else
+            sudo apt-get install -y --no-install-recommends libgtk-3-bin xauth xdotool xvfb
+            xvfb-run -a python -B .github/scripts/clean_install.py ${{ matrix.route }}
+          fi
