@@ -96,28 +96,34 @@ fn open(bundle: &Path, silent: bool) -> Result<()> {
     Ok(())
 }
 
-fn checked_digest(program: &Path) -> Result<String> {
-    unix::run(program, "--setup-check")?;
-    sha256(File::open(program)?)
-}
-
-fn activate(
+/// A reinstall may repair a failed trial. An ordinary launch of an accepted
+/// app needs neither a trial nor the network.
+fn ready(
     data: &Path,
     app: &Path,
     digest: &str,
+    reinstall: bool,
     authorize: impl Fn(&Path) -> Result<()>,
-) -> Result<()> {
-    if accepted(data, digest) {
-        return Ok(());
-    }
+) -> Result<bool> {
+    let known = accepted(data, digest);
     let program = executable(app);
-    authorize(&program)?;
-    ensure!(
-        checked_digest(&program)? == digest,
-        "BouBou changed during startup."
-    );
-    authorize(&program)?;
-    remember(data, app, digest, None)
+    if !known {
+        authorize(&program)?;
+    } else if !reinstall {
+        return Ok(true);
+    }
+    if let Err(error) = unix::run(&program, "--setup-check") {
+        return if reinstall { Ok(false) } else { Err(error) };
+    }
+    if !known {
+        ensure!(
+            sha256(File::open(&program)?)? == digest,
+            "BouBou changed during startup."
+        );
+        authorize(&program)?;
+        remember(data, app, digest, None)?;
+    }
+    Ok(true)
 }
 
 fn previous(app: &Path) -> PathBuf {
@@ -153,6 +159,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
         open(app, silent || !installed)
     };
     let mut old = None;
+    let mut rollback = false;
     if exists {
         ensure!(
             app.symlink_metadata()?.is_dir(),
@@ -161,25 +168,24 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
         let hash = sha256(File::open(executable(app))?)?;
         match bundle::verified(app) {
             Ok(version) => {
-                if version >= own && unix::run(&executable(app), "--setup-check").is_ok() {
-                    if !accepted(data, &hash) {
-                        ensure!(
-                            version == own,
-                            "Open the installed BouBou to verify this newer version."
-                        );
-                        unix::authorize(&executable(app))?;
-                        remember(data, app, &hash, None)?;
-                    }
+                ensure!(
+                    version <= own || accepted(data, &hash),
+                    "Open the installed BouBou to verify this newer version."
+                );
+                if version >= own && ready(data, app, &hash, true, unix::authorize)? {
                     return launch(true);
                 }
                 ensure!(version <= own, "Repair needs a newer installer.");
-                old = Some(hash);
+                rollback = true;
             }
             // Only the previously accepted executable may authorize in-place
             // repair of a bundle that lost a helper.
             Err(e) if !accepted(data, &hash) => return Err(e),
             Err(_) => {}
         }
+        // A damaged app cannot be a rollback target, but a failed exchange
+        // must leave its receipt valid for another repair.
+        old = Some(hash);
     }
     let staging = tempfile::Builder::new()
         .prefix(".BouBou-")
@@ -189,7 +195,8 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
     bundle::stage(source, &staged)?;
     let program = executable(&staged);
     unix::authorize(&program)?;
-    let digest = checked_digest(&program)?;
+    unix::run(&program, "--setup-check")?;
+    let digest = sha256(File::open(&program)?)?;
     let commands = if exists {
         Some(unix::reserve(&programs(app))?)
     } else {
@@ -229,7 +236,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
         None
     };
     let switch = || -> Result<()> {
-        let from = if old.is_some() {
+        let from = if rollback {
             discard_backup(app)?;
             // Exchange the two final names. Even a crash immediately after
             // the swap leaves the previous release at its recovery path.
@@ -251,7 +258,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
         }
         return Err(error);
     }
-    if exists && old.is_none() {
+    if exists && !rollback {
         // A damaged bundle may contain unrelated files. Never delete it recursively.
         let _ = staging.keep();
         let path = CString::new(staged.as_os_str().as_bytes())?;
@@ -261,7 +268,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
     File::open(parent)?.sync_all()?;
     drop((commands, owner));
     if let Err(error) = launch(true) {
-        if old.is_some() {
+        if rollback {
             let guard = File::open(data)?;
             guard.try_lock().map_err(|_| unix::Busy)?;
             let _commands = unix::reserve(&programs(app))?;
@@ -362,7 +369,7 @@ impl Installed {
             bundle::verified(&app)?.to_string() == VERSION,
             "Unexpected version."
         );
-        activate(&data, &app, &digest, unix::authorize)?;
+        ready(&data, &app, &digest, false, unix::authorize)?;
         let needs_path = register(&home, &app, silent);
         Ok(Some(Self {
             home,
@@ -446,7 +453,7 @@ mod tests {
         fs::write(cli(&app), "cli")?;
         fs::write(
             &program,
-            "#!/bin/sh\n[ \"$1\" = --setup-check ] && : > \"$0.ran\"\n",
+            "#!/bin/sh\n[ \"$1\" = --setup-check ] && : > \"$0.ran\" && [ ! -f \"$0.fail\" ]\n",
         )?;
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
         let digest = sha256(File::open(&program)?)?;
@@ -457,13 +464,21 @@ mod tests {
             );
             Ok(())
         };
-        let error = activate(data, &app, &digest, verify).unwrap_err();
-        assert!(error.is::<boubou_desktop::install::Unavailable>());
-        assert!(!accepted(data, &digest));
-        activate(data, &app, &digest, |_| Ok(()))?;
-        activate(data, &app, &digest, |_| {
-            panic!("accepted launch went online")
-        })
+        for reinstall in [false, true] {
+            let withdrawn = |_: &Path| anyhow::bail!(boubou_desktop::install::Unavailable);
+            assert!(ready(data, &app, &digest, reinstall, withdrawn).is_err());
+            assert!(!program.with_extension("ran").exists());
+            let error = ready(data, &app, &digest, reinstall, verify).unwrap_err();
+            assert!(error.is::<boubou_desktop::install::Unavailable>());
+            assert!(!accepted(data, &digest));
+            fs::remove_file(program.with_extension("ran"))?;
+        }
+        assert!(ready(data, &app, &digest, false, |_| Ok(()))?);
+        let offline = |_: &Path| panic!("accepted launch went online");
+        fs::write(program.with_extension("fail"), "")?;
+        assert!(ready(data, &app, &digest, false, offline)?);
+        assert!(!ready(data, &app, &digest, true, offline)?);
+        Ok(())
     }
 
     #[test]
@@ -489,7 +504,12 @@ mod tests {
         fs::write(cli(&local), b"cli")?;
         remember(&home, &local, "old", Some("other"))?;
         assert!(!accepted(&home, "other"));
-        remember(&home, &local, "new", Some("old"))?;
+        // A failed exchange must allow repair of the old app even if it lost its CLI.
+        fs::remove_file(cli(&local))?;
+        let staged = home.join("staged.app");
+        fs::create_dir_all(programs(&staged))?;
+        fs::write(cli(&staged), b"new cli")?;
+        remember(&home, &staged, "new", Some("old"))?;
         assert!(accepted(&home, "new") && accepted(&home, "old") && !accepted(&home, "other"));
         Ok(())
     }
