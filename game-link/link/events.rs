@@ -226,7 +226,7 @@ impl Binding {
             }
             Output::Delta { text, .. } => {
                 if self.requests.active.get(&seq).is_some_and(|f| {
-                    f.cancelled_at.is_none() && matches!(f.kind, Kind::Reply { private: false })
+                    f.cancelled_at.is_none() && matches!(f.kind, Kind::Reply { private: false, .. })
                 }) {
                     if self.caption.as_ref().is_some_and(|c| c.request != seq) {
                         self.caption = None;

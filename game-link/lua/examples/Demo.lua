@@ -1,7 +1,7 @@
 -- Shared Project Zomboid Build 42 controls. Install one example at a time.
 local BouBou = require("BouBouDemo/BouBou")
--- Change the F8 hints below together with the action key.
 local actionKey, stopKey = Keyboard.KEY_F8, Keyboard.KEY_F7
+local actionName = getKeyName(actionKey)
 local retryable = { lost = true, failed = true, missing_files = true }
 
 -- Say what the player can do next. Each change is shown once. Only a pending
@@ -17,9 +17,9 @@ local messages = {
     paused = "Paused in BouBou. Resume there to continue",
     busy = "BouBou is busy with another app",
     waiting_for_memory = "Close other apps to free memory",
-    lost = "Connection lost. Open BouBou, then press F8 to retry",
-    missing_files = "AI files are missing. Press F8 to retry",
-    failed = "Setup failed. Check the configuration or update BouBou, then press F8 to retry"
+    lost = "Connection lost. Open BouBou, then press " .. actionName .. " to retry",
+    missing_files = "AI files are missing. Press " .. actionName .. " to retry",
+    failed = "Setup failed. Check the configuration or update BouBou, then press " .. actionName .. " to retry"
 }
 
 return function(models, action, onTranscript)
@@ -38,7 +38,9 @@ return function(models, action, onTranscript)
         released, shown, note = false, nil, nil
         link = BouBou.open(models)
         function link.onDone(request, result)
-            show(request.state, result.completed and result.text or result.code)
+            local text = result.completed and result.text or result.code
+            if result.status == "incomplete" then text = "Reply incomplete" end
+            show(request.state, text)
         end
         function link.onCaptureLimit(press)
             show(press.state, "Recording ended at 30 seconds")
@@ -53,7 +55,8 @@ return function(models, action, onTranscript)
         link, target = nil, nil
     end
 
-    Events.OnMainMenuEnter.Add(leave)
+    -- PZ reloads Lua before the main menu. Leave while this save still owns the link.
+    Events.OnPostSave.Add(leave)
     Events.OnPlayerDeath.Add(function(player)
         if target and target.player == player then leave() end
     end)

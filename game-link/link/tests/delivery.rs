@@ -142,13 +142,13 @@ fn stop_precedes_every_unseen_record_and_the_original_press_cannot_be_rebound() 
 
 #[test]
 fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
-    for order in ["session", "file", "stale_source", "coalesced"] {
+    for order in ["session", "file", "stale_source", "coalesced", "record"] {
         let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
         c.arm();
         c.hold(1, 30);
         c.transcribe("Older.");
         let keep = json!({"seq":2,"type":"record","user_text":"Keep this."});
-        if order != "coalesced" {
+        if !matches!(order, "coalesced" | "record") {
             c.send(keep.clone());
         }
         let mut words = json!({"seq":3,"type":"reply","response":{"user_text":"Newer."}});
@@ -158,7 +158,9 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
             c.cut = 3;
             c.send(bare);
         } else {
-            if matches!(order, "stale_source" | "coalesced") {
+            if order == "record" {
+                words = json!({"seq":3,"type":"record","source":1,"user_text":"Newer."});
+            } else if matches!(order, "stale_source" | "coalesced") {
                 words["source"] = 1.into();
             }
             c.cut = 3;
@@ -167,7 +169,12 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
         }
         let mail = c.count();
         let saved = record(&mail, 2, "recorded");
-        assert_eq!(record(&mail, 3, "done")["status"], "cancelled");
+        let stopped = record(&mail, 3, "done");
+        if order == "record" {
+            assert_eq!(stopped["code"], "stale_source");
+        } else {
+            assert_eq!(stopped["status"], "cancelled");
+        }
         if matches!(order, "session" | "file") {
             assert!(
                 c.player.jobs.next().is_none(),
@@ -185,7 +192,18 @@ fn stop_cannot_retarget_a_bare_reply_across_the_two_queues() {
 
 #[test]
 fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
-    for source in ["live", "expired", "revoked", "clock_change"] {
+    for (source, kind) in [
+        ("live", "record"),
+        ("expired", "record"),
+        ("revoked", "record"),
+        ("key_removed", "record"),
+        ("clock_change", "record"),
+        ("live", "reply"),
+        ("expired", "reply"),
+        ("revoked", "reply"),
+        ("key_removed", "reply"),
+        ("clock_change", "reply"),
+    ] {
         let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
         c.send(json!({"seq":1,"type":"record","user_text":"Keep this."}));
         c.count();
@@ -204,19 +222,29 @@ fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
                 .1 -= SILENT;
         } else if source == "revoked" {
             c.state["paused"] = true.into();
+        } else if source == "key_removed" {
+            // Stop and the next tick can reach the host in one publication.
+            c.state = json!({"paused":false,"input":2});
         } else if source == "clock_change" {
             let mut sample = c.sample.unwrap();
             sample.wall += Duration::from_secs(4);
             assert!(c.game.binding.as_mut().unwrap().voice.arm_at(sample));
         }
+        let words = if kind == "record" {
+            json!({"seq":3,"type":"record","source":2,"user_text":"Newer."})
+        } else {
+            json!({"seq":3,"type":"reply","source":2,"response":{"user_text":"Newer."}})
+        };
         c.cut = 3;
-        c.write(&[
-            json!({"seq":3,"type":"reply","source":2,"response":{"user_text":"Newer."}}),
-            json!({"seq":4,"type":"reply","response":{}}),
-        ]);
+        c.write(&[words, json!({"seq":4,"type":"reply","response":{}})]);
         let mail = c.step();
         let mail = finish_batch(&mut c, mail);
-        assert_eq!(record(&mail, 3, "done")["status"], "cancelled");
+        let stopped = record(&mail, 3, "done");
+        if kind == "record" {
+            assert_eq!(stopped["code"], "stale_source");
+        } else {
+            assert_eq!(stopped["status"], "cancelled");
+        }
         if source != "live" {
             let (_, Work::Count(prompt)) = c.player.job() else {
                 panic!()
@@ -225,6 +253,38 @@ fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
         } else {
             assert!(c.player.jobs.next().is_none());
             assert_eq!(record(&mail, 4, "done")["field"], "input");
+        }
+    }
+}
+
+#[test]
+fn an_invalid_return_only_blocks_fallback_for_a_live_press() {
+    for (source, cut) in [(2, 0), (2, 3), (1, 3), (1, 0)] {
+        let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
+        c.send(json!({"seq":1,"type":"record","user_text":"Keep this."}));
+        c.count();
+        c.arm();
+        c.hold(2, 30);
+        c.transcribe("Newer.");
+        c.cut = cut;
+        c.write(&[
+            json!({"seq":3,"type":"record","source":source,"user_text":"Newer.","after":false}),
+            json!({"seq":4,"type":"reply","response":{}}),
+        ]);
+        let mail = c.step();
+        let mail = finish_batch(&mut c, mail);
+        assert_eq!(record(&mail, 3, "done")["field"], "after");
+        if source == 2 {
+            assert!(
+                c.player.jobs.next().is_none(),
+                "answered older input, cut={cut}"
+            );
+            assert_eq!(record(&mail, 4, "done")["field"], "input");
+        } else {
+            let (_, Work::Count(prompt)) = c.player.job() else {
+                panic!()
+            };
+            assert_eq!(prompt.messages[0]["content"], "Keep this.");
         }
     }
 }
@@ -814,4 +874,141 @@ fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
         }
         assert!(c.player.jobs.next().is_none());
     }
+}
+
+#[test]
+fn large_idle_lines_leave_room_for_the_next_question_and_playback_corrections() {
+    for large_text in [false, true] {
+        let mut c = Client::open(json!({"llm":LLM,"tts":TTS}));
+        let after = c.step()["state"]["position"].clone();
+        let line = "Listen. ".repeat(256);
+        c.send(json!({"seq":1,"type":"reply","response":{"after":after,"say":line}}));
+        c.synthesize(&line, 24000);
+        c.player.heard = 24000;
+        let mut response =
+            json!({"say":"Later.","conversation":"none","output_modalities":["text"]});
+        if large_text {
+            response["say"] = "a".repeat(APP_BYTES - 1024).into();
+        } else {
+            response["metadata"] = json!({"data":"x".repeat(APP_BYTES / 2)});
+        }
+        c.send(json!({"seq":2,"type":"reply","background":true,"response":response}));
+        let mail = c.send(json!({"seq":3,"type":"reply","response":{"user_text":"Now?"}}));
+        let playback = record(&mail, 1, "playback");
+        assert_eq!(playback["status"], "interrupted");
+        assert_eq!(playback["samples"], 24000);
+        let done = record(&mail, 2, "done");
+        if large_text {
+            assert_eq!(done["code"], "result_too_large");
+        } else {
+            assert_eq!(done["text"], "Later.");
+        }
+        let (_, Work::Count(prompt)) = c.player.job() else {
+            panic!()
+        };
+        assert_eq!(prompt.messages.last().unwrap()["content"], "Now?");
+    }
+}
+
+#[test]
+fn a_playback_receipt_can_fill_the_outbox_before_a_large_line_and_stop() {
+    for with_background in [false, true] {
+        let mut models = json!({"tts":TTS});
+        if with_background {
+            models["llm"] = LLM.into();
+        }
+        let mut c = Client::open(models);
+        let mut after = c.step()["state"]["position"].clone();
+        let line = "Listen. ".repeat(256);
+        for seq in [1, 2] {
+            c.send(json!({"seq":seq,"type":"reply","response":{"after":after,"say":line}}));
+            let mail = c.synthesize(&line, 24000);
+            after = record(&mail, seq, "done")["position"].clone();
+        }
+        // Leave too little room for the first playback receipt.
+        c.send(
+            json!({"seq":3,"type":"reply","response":{"conversation":"none",
+            "output_modalities":["text"],"say":"x".repeat(HOST_BYTES - 6 * 1024)}}),
+        );
+        let mut response = json!({"output_modalities":["text"],"say":"x".repeat(APP_BYTES - 1024)});
+        let seq = if with_background {
+            c.send(json!({"seq":4,"type":"reply","background":true,"response":{
+                "conversation":"none","output_modalities":["text"],
+                "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Idle"}]}]
+            }}));
+            c.count();
+            let (job, Work::Generate(_)) = c.player.job() else {
+                panic!()
+            };
+            job.send(ResultPart::Text(line.clone()));
+            c.step();
+            response["conversation"] = "none".into();
+            5
+        } else {
+            c.player.reports.push(c.player.items.pop_front().unwrap());
+            response["after"] = after;
+            4
+        };
+        c.player.heard = 24000;
+        let last = json!({"seq":seq,"type":"reply","response":response});
+        c.write(std::slice::from_ref(&last));
+        let mail = c.step();
+        c.cut = seq;
+        c.write(std::slice::from_ref(&last));
+        c.step();
+        assert!(c.player.items.is_empty());
+        c.through = record(&mail, 3, "done")["seq"].as_u64().unwrap();
+        let mail = c.send(last);
+        assert_eq!(record(&mail, 1, "playback")["samples"], 24000);
+        assert_eq!(record(&mail, 2, "playback")["status"], "interrupted");
+        if with_background {
+            assert_eq!(record(&mail, 4, "done")["status"], "cancelled");
+            assert_eq!(record(&mail, seq, "done")["code"], "result_too_large");
+        } else {
+            // The first playback receipt filled the outbox before admission.
+            assert_eq!(record(&mail, seq, "done")["status"], "cancelled");
+        }
+    }
+}
+
+#[test]
+fn preempting_a_large_private_reply_keeps_the_next_question() {
+    let mut c = Client::open(json!({"llm":LLM}));
+    let bad = c.send(json!({"seq":1,"type":"reply","response":{"user_text":"Bad","metadata":1}}));
+    assert_eq!(record(&bad, 1, "done")["field"], "metadata");
+    c.send(json!({"seq":2,"type":"reply","background":true,"response":{
+        "conversation":"none","metadata":{"data":"x".repeat(APP_BYTES - 1024)},
+        "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Idle"}]}]
+    }}));
+    c.count();
+    let (job, Work::Generate(_)) = c.player.job() else {
+        panic!()
+    };
+    job.send(ResultPart::Text("x".repeat(2048)));
+    c.step();
+    let mail = c.send(json!({"seq":3,"type":"reply","response":{"user_text":"Play"}}));
+    assert_eq!(record(&mail, 2, "done")["status"], "cancelled");
+    let (_, Work::Count(prompt)) = c.player.job() else {
+        panic!()
+    };
+    assert_eq!(prompt.messages[0]["content"], "Play");
+}
+
+#[test]
+fn yielding_mid_batch_does_not_start_idle_work_ahead_of_the_player() {
+    let mut c = Client::open(json!({"llm":LLM}));
+    c.player.full = true;
+    c.write(&[
+        json!({"seq":1,"type":"reply","background":true,"response":{"conversation":"none",
+            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Idle"}]}]}}),
+        json!({"seq":2,"type":"reply","response":{"user_text":"Play"}}),
+    ]);
+    c.step();
+    assert!(c.player.jobs.next().is_none());
+    c.player.full = false;
+    c.step();
+    let (_, Work::Count(prompt)) = c.player.job() else {
+        panic!()
+    };
+    assert_eq!(prompt.messages[0]["content"], "Play");
 }

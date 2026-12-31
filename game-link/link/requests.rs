@@ -4,13 +4,18 @@ use super::*;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+// A returned question is ordered by its press, even if another field
+// fails to decode. Check the press at cancellation or dispatch.
+enum Question {
+    At(u64),
+    Press(u64),
+}
+
 pub(super) struct Pending {
     pub seq: u64,
     since: Instant,
     bytes: usize,
-    // Keep the input's original order even when cancellation replaces the
-    // request. An earlier queued record can still retire a returned press.
-    user_seq: Option<u64>,
+    question: Option<Question>,
     // A cancellation can settle an operation behind a blocked prefix.
     action: Result<Request, Value>,
 }
@@ -18,13 +23,17 @@ pub(super) struct Pending {
 impl Pending {
     // Preserve the input barrier in queue order. A press that was already
     // stale cannot invalidate an unrelated question.
-    fn cancel(&mut self, current: Option<u64>, at: Instant) -> bool {
+    fn cancel(&mut self, cause: Interrupt, current: Option<u64>, at: Instant) -> bool {
+        if let Some(Question::Press(n)) = self.question
+            && (cause == Interrupt::Stop || matches!(self.action, Ok(Request::Reply { .. })))
+        {
+            self.question = (current == Some(n)).then_some(Question::At(n));
+        }
         let result = match self.action {
-            Ok(Request::Reply {
-                source: Some(n), ..
-            }) if self.user_seq.is_some() => {
-                self.user_seq = (current == Some(n)).then_some(n);
-                cancelled()
+            Ok(Request::Record {
+                source: Some(_), ..
+            }) if cause == Interrupt::Stop && self.question.is_some() => {
+                refusal("stale_source", "source")
             }
             Ok(Request::Reply {
                 background: true,
@@ -60,7 +69,11 @@ impl Pending {
             }
             _ => false,
         };
-        let sourced = record.get("source").is_some();
+        let question = match record.get("source") {
+            _ if !user => None,
+            Some(n) => n.as_u64().map(Question::Press),
+            None => Some(Question::At(seq)),
+        };
         let action = if bytes > APP_BYTES {
             Err(refusal("input_too_long", "record"))
         } else if record.get("source").is_some_and(|source| !source.is_u64()) {
@@ -74,7 +87,7 @@ impl Pending {
             seq,
             since,
             bytes: bytes.min(APP_BYTES),
-            user_seq: (user && (!sourced || action.is_ok())).then_some(seq),
+            question,
             action,
         }
     }
@@ -110,6 +123,7 @@ impl Deadline {
 struct Background {
     seq: u64,
     response: Response,
+    kind: Kind,
     deadline: Deadline,
     bytes: usize,
 }
@@ -117,7 +131,7 @@ struct Background {
 pub(super) enum Kind {
     Record,
     Clip { grant: String },
-    Reply { private: bool },
+    Reply { private: bool, synchronous: bool },
 }
 
 pub(super) struct Flight {
@@ -189,6 +203,22 @@ impl Requests {
             self.cancel(session, id, Instant::now())?;
         }
         Ok(())
+    }
+
+    // Records and replies enter the session in file order. A clip keeps
+    // its original press number even when it is submitted much later.
+    fn first_line(&self) -> Option<u64> {
+        let (&seq, flight) = self
+            .active
+            .iter()
+            .filter(|(_, f)| f.cancelled_at.is_none() && !matches!(f.kind, Kind::Clip { .. }))
+            .min_by_key(|(seq, _)| **seq)?;
+        match flight.kind {
+            Kind::Reply {
+                synchronous: true, ..
+            } => Some(seq),
+            _ => None,
+        }
     }
 
     fn background_id(&self) -> Option<u64> {
@@ -263,7 +293,7 @@ impl Binding {
                 false
             } else if let Some(previous) = request.checked_sub(self.pending[0].seq)
                 && let Some(target) = self.pending.get_mut(previous as usize)
-                && target.cancel(self.voice.current(), at)
+                && target.cancel(Interrupt::Cancel, self.voice.current(), at)
             {
                 true
             } else if let Some(i) = self
@@ -299,8 +329,9 @@ impl Binding {
     fn poll(&mut self, host: &mut impl Host, held: bool) -> Result<()> {
         // Bound a turn of the event loop so a synchronous stream cannot starve input.
         let until = Instant::now() + Duration::from_millis(5);
+        let room = self.out.queued() < HOST_BYTES;
+        let mut finish = None;
         loop {
-            let room = self.out.queued() < HOST_BYTES;
             let blocked = self.requests.deferred.as_ref().is_some_and(|chunk| {
                 held || host.full() || chunk.pcm.len() > crate::playback::AHEAD
             });
@@ -313,8 +344,17 @@ impl Binding {
                 break;
             };
             self.event(host, event, Instant::now(), held)?;
-            if Instant::now() >= until {
-                break;
+            if let Some(seq) = finish {
+                if !self.requests.active.contains_key(&seq) {
+                    break;
+                }
+            } else if self.out.queued() >= HOST_BYTES || Instant::now() >= until {
+                // A supplied line can leave enough text in the session to
+                // crowd out Stop's playback correction. Finish at most one.
+                finish = self.requests.first_line();
+                if finish.is_none() {
+                    break;
+                }
             }
         }
         Ok(())
@@ -338,7 +378,7 @@ impl Binding {
             self.cancel_presses(self.cut, now);
             self.interrupt(host, Interrupt::Stop, self.heard)?;
             for pending in self.pending.iter_mut().take_while(|p| p.seq <= self.cut) {
-                pending.cancel(source, self.heard);
+                pending.cancel(Interrupt::Stop, source, self.heard);
             }
         }
         self.cancellations(host, now)?;
@@ -358,6 +398,14 @@ impl Binding {
         // withdraws the recording grant and prevents automatic promotion.
         let active = self.ready.is_some() && now.duration_since(self.heard) < STALE;
         if active {
+            // Account for playback corrections before granting outbox space
+            // to new work. Leave worker results pending until after input.
+            while !self.requests.reports.is_empty()
+                && self.out.queued() < HOST_BYTES
+                && let Some(event) = host.session().poll_queued()?
+            {
+                self.event(host, event, Instant::now(), held)?;
+            }
             self.receive_pending();
             while self.pending.front().is_some_and(|p| {
                 // A background count is the only job in its slot. A
@@ -399,6 +447,8 @@ impl Binding {
         if active
             && !held
             && self.voice.clip.is_none()
+            && self.pending.is_empty()
+            && self.out.queued() < HOST_BYTES
             && self.requests.active.is_empty()
             && let Some(job) = self.requests.background.pop_front()
         {
@@ -410,11 +460,12 @@ impl Binding {
             self.requests.submit(
                 host.session(),
                 job.seq,
-                Kind::Reply { private: true },
+                job.kind,
                 Command::Reply(job.response),
                 job.bytes,
                 Some(job.deadline),
             )?;
+            self.poll(host, held)?;
         }
         Ok(())
     }
@@ -495,9 +546,13 @@ impl Binding {
             since,
             action,
             bytes,
-            user_seq,
+            question,
         } = pending;
-        let user = user_seq.is_some_and(|n| n > self.voice.last_user);
+        let user = match question {
+            Some(Question::At(n)) => n > self.voice.last_user,
+            Some(Question::Press(n)) => self.valid_source(Some(n)),
+            None => false,
+        };
         let reject = |this: &mut Self, error| {
             if user {
                 host.session().reject_user_input();
@@ -562,6 +617,7 @@ impl Binding {
                     self.queue(seq, refusal("stale_source", "source"), now);
                     return Ok(());
                 }
+                let supplied = response.get("say").is_some();
                 let response = match protocol::reply(response, source, background, timeout_ms) {
                     Ok(response) => response,
                     Err(field) => {
@@ -570,20 +626,25 @@ impl Binding {
                 };
                 // A malformed or unsupported request cannot cut a valid reply,
                 // consume a press, or displace an unrelated background job.
-                let private = match host.session().validate_response(&response) {
+                let silent = match host.session().validate_response(&response) {
                     Ok(Some(rate)) if rate != crate::playback::RATE => {
                         return reject(
                             self,
                             refusal("unsupported_setting", "audio.output.format.rate"),
                         );
                     }
-                    Ok(rate) => response.is_isolated() && rate.is_none(),
+                    Ok(rate) => rate.is_none(),
                     Err(error) => {
                         return reject(
                             self,
                             protocol::rejection(error.code, error.field, error.range),
                         );
                     }
+                };
+                let private = silent && response.is_isolated();
+                let kind = Kind::Reply {
+                    private,
+                    synchronous: silent && supplied,
                 };
                 if background {
                     if !private {
@@ -610,6 +671,7 @@ impl Binding {
                         self.requests.background.push_back(Background {
                             seq,
                             response,
+                            kind,
                             deadline,
                             bytes,
                         });
@@ -630,7 +692,7 @@ impl Binding {
                 self.requests.submit(
                     host.session(),
                     seq,
-                    Kind::Reply { private },
+                    kind,
                     Command::Reply(response),
                     bytes,
                     None,
@@ -639,5 +701,34 @@ impl Binding {
             Request::Cancel { .. } | Request::Report(_) => unreachable!(),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_released_clip_keeps_its_press_number_but_joins_after_the_line() {
+        let mut requests = Requests::default();
+        let flight = |kind| Flight {
+            kind,
+            cancelled_at: None,
+            deadline: None,
+        };
+        let line = Kind::Reply {
+            private: true,
+            synchronous: true,
+        };
+        let clip = Kind::Clip { grant: "g".into() };
+        requests.active.insert(2, flight(Kind::Record));
+        requests.active.insert(3, flight(line));
+        requests.active.insert(4, flight(Kind::Record));
+        requests.active.insert(1, flight(clip));
+        assert_eq!(requests.first_line(), None);
+        requests.active.remove(&2);
+        assert_eq!(requests.first_line(), Some(3));
+        requests.active.remove(&3);
+        assert_eq!(requests.first_line(), None);
     }
 }
