@@ -19,7 +19,7 @@ from urllib.response import addinfourl
 
 import release_channel
 import release_checks
-from release_offer import FILES, ORIGIN, read, verified
+from release_offer import FILES, ORIGIN, canonical, read, sha256, verified
 import release_source
 from release_source import REPO, Refused
 from release_store import Bucket, transfer
@@ -29,7 +29,7 @@ from trusted_review_gate import REPO_ID
 
 # Follow the order in the workflow itself, so that moving a check behind the promotion fails here.
 WORKFLOW = (Path(__file__).resolve().parents[1] / "workflows/release.yml").read_text()
-PREPARE, *PUBLISH = re.findall(r"run: python3 -B \.github/scripts/(release_ch\w+)\.py (.+)", WORKFLOW)
+CHECK, PREPARE, *PUBLISH, LIVE = re.findall(r"run: python3 -B \.github/scripts/(release_ch\w+)\.py (.+)", WORKFLOW)
 COMMANDS = {"release_channel": release_channel.main, "release_checks": release_checks.main}
 BUNDLES = {"MAC": ["BouBou.dmg", "macos-arm64.json"], "WINDOWS": ["BouBou-Setup.exe", "windows-signatures.json"],
            "LINUX": [*list(FILES.values())[2:], "linux-x64.json", "linux-wrappers.sha256"]}
@@ -51,7 +51,7 @@ class ReleaseChannel(unittest.TestCase):
         self.private, self.public = fixtures.keys()
         self.base = {
             "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-            "GH_TOKEN": "dummy", "GITHUB_REPOSITORY": REPO, "GITHUB_REF_PROTECTED": "true",
+            "GH_TOKEN": "dummy", "GITHUB_REPOSITORY": REPO, "GITHUB_REF_PROTECTED": "true", "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_EVENT_PATH": str(self.root / "event.json"), "GITHUB_OUTPUT": str(self.root / "output"),
             "STAGE_BUCKET": "stage", "DOWNLOAD_BUCKET": "download",
             "AWS_ENDPOINT_URL_S3": f"https://{'a' * 32}.r2.cloudflarestorage.com", "AWS_SECRET_ACCESS_KEY": "dummy"}
@@ -117,7 +117,8 @@ class ReleaseChannel(unittest.TestCase):
         else:
             self.assertEqual(url, f"https://api.github.com/repos/{REPO}/commits/{os.environ['GITHUB_SHA']}/statuses?per_page=100")
             data = json.dumps([
-                {"context": name, "state": state, "creator": {"id": CONTROLLER}}
+                {"context": name, "state": state, "creator": {"id": CONTROLLER},
+                 "target_url": release_checks.attempt_url(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])}
                 for channel, state in self.states.items()
                 for name in release_checks.contexts(channel, os.environ["CANDIDATE"])]).encode()
         response = addinfourl(io.BytesIO(data or b""), Message(), url, 404 if data is None else 200)
@@ -154,6 +155,16 @@ class ReleaseChannel(unittest.TestCase):
         if action == "release":
             env.update(GITHUB_EVENT_NAME="release", GITHUB_REF=f"refs/tags/v{self.version}",
                        GITHUB_REF_NAME=f"v{self.version}")
+            with patch.dict(os.environ, env, clear=True):
+                env["RELEASE_SOURCE"] = json.dumps(release_source.source())
+        else:
+            env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main", OPERATION=action,
+                       EXPECTED_OFFER=fixtures.sha256(self.objects[STABLE]))
+        output = self.root / "output"
+        output.write_text("")
+        self.step(env, *CHECK, BOUBOU_SIGNING_KEY=self.private.decode())
+        self.assertEqual(output.read_text(), f"public_key={self.public}\n")
+        if action == "release":
             unique = {name: f"{name} {self.version}{build}".encode() for name in fixtures.PACKAGES}
             with (patch.dict(fixtures.SOURCE, version=self.version, commit=self.sha),
                   patch.dict(fixtures.PACKAGES, unique), patch.multiple(
@@ -161,18 +172,14 @@ class ReleaseChannel(unittest.TestCase):
                       INVENTORY=fixtures.sha256(b"linux" + self.sha.encode()))):
                 fixtures.files(folder)
             with patch.dict(os.environ, {**env, **stage}, clear=True):
-                env["RELEASE_SOURCE"] = json.dumps(release_source.source())
                 for name, files in BUNDLES.items():
                     os.environ["RUNNER_OS"] = name
                     downloads = [file for file in files if file in FILES.values()]
                     receipts = [file for file in files if file not in downloads]
                     env[name + "_BUNDLE"] = transfer(Bucket("stage"), folder, receipts, reserve=downloads)
-        else:
-            env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main", OPERATION=action,
-                       EXPECTED_OFFER=fixtures.sha256(self.objects[STABLE]))
         env.update(values)
         self.step(env, *PREPARE, **stage, RUNNER_TEMP=str(folder), BOUBOU_SIGNING_KEY=self.private.decode())
-        env["CANDIDATE"] = (self.root / "output").read_text().split("candidate=")[-1].strip()
+        env["CANDIDATE"] = output.read_text().split("candidate=")[-1].strip()
         return env
 
     def publish(self, env, before_promote=lambda: None):
@@ -185,6 +192,8 @@ class ReleaseChannel(unittest.TestCase):
             bucket = "stage" if arguments == "fetch" else "download"
             self.step(env, script, arguments, RUNNER_TEMP=folder, AWS_ACCESS_KEY_ID=bucket)
         self.assertEqual(fixtures.sha256(self.objects[STABLE]), env["CANDIDATE"])
+        if env["GITHUB_EVENT_NAME"] == "release":
+            self.step(env, *LIVE)
         return verified(self.objects[STABLE], env["BOUBOU_RELEASE_KEY"])
 
     def refuses(self, message, function, *args, error=Refused, **options):
@@ -207,7 +216,11 @@ class ReleaseChannel(unittest.TestCase):
             self.assertEqual(current, released)
             self.assertEqual(verified(saved, self.public), commands)
         with patch.dict(self.states, private="failure", public="failure", live="failure"):
-            withdrawn = self.publish(self.start(2, "withdraw"))
+            withdrawal = self.start(2, "withdraw")
+            with patch.dict(self.cdn, {"stable.json": self.objects[STABLE]}), self.assertRaisesRegex(Refused, "Public bytes"):
+                self.publish(withdrawal)
+            withdrawn = self.publish(withdrawal)
+            self.assertEqual(self.writes.count(STABLE), 2)
         self.assertEqual((withdrawn["sequence"], withdrawn["artifacts"]), (2, {}))
         self.refuses("channel advanced", self.publish, first)
         self.tag("1.2.4")
@@ -244,14 +257,77 @@ class ReleaseChannel(unittest.TestCase):
         self.objects["download", "windows/1.2.3/other.exe"] = b"inner setup"
         self.refuses("Unexpected public Windows files", self.publish, self.start(1))
 
+    def test_only_the_running_workflow_step_requests_a_check(self):
+        digest = "d" * 64
+        run = dict(id=1, run_attempt=2, head_sha="a" * 40, event="release", status="in_progress")
+        jobs = WORKFLOW.replace("${{ needs.candidate.outputs.digest }}", digest).split("\n  live:\n")
+        actions = []
+        for section in jobs:
+            title = re.search(r"^    name: (Verify .+)$", section, re.M)[1]
+            names = re.findall(r"- name: (Accept .+)", section)
+            steps = [dict(name=name, status="pending") for name in names]
+            job = dict(run, run_id=1, id=42, name=title, steps=steps)
+            for step in steps:
+                step["status"] = "in_progress"
+                self.assertIsNone(release_checks.request(dict(run, event="workflow_dispatch"), job))
+                self.assertIsNone(release_checks.request(run, dict(job, run_attempt=1)))
+                self.assertIsNone(release_checks.request(run, dict(job, status="completed")))
+                request = release_checks.request(run, job)
+                self.assertEqual(request["digest"], digest)
+                actions.append(request["phase"])
+                step["status"] = "completed"
+            self.assertIsNone(release_checks.request(run, job))
+        self.assertEqual(actions, [args.split()[0] for script, args in PUBLISH if script == "release_checks"] + ["live"])
+        self.assertEqual(LIVE, ("release_channel", "live"))
+
+    def test_device_observations_match_the_signed_offer(self):
+        self.tag("1.2.3")
+        digest = self.start(1)["CANDIDATE"]
+        prefix = f"candidates/1/{digest}/"
+        record = self.objects["stage", prefix + "stable.json"]
+        commands = self.objects["stage", prefix + f"commands/{digest}.json"]
+        offer, lines = read(record, self.public)
+        release = [offer["sequence"], sha256(canonical(offer))]
+        request = dict(run=1, attempt=2, commit=self.sha, job=42, phase="private", digest=digest)
+        observed = dict(request=request, record=record.decode(), commands=commands.decode())
+        for platform, target in release_checks.PLATFORMS.items():
+            links = {key: item["url"] for key, item in offer["artifacts"].items() if key.startswith(target)}
+            installed = {key: dict(version="boubou 1.2.3", release=release, certificate_sha256=sha256(key.encode()))
+                         for key in links}
+            observed.update(copied=lines["commands"][target], links=links, installed=installed)
+            self.refuses("installation path", release_checks.verify, request, platform, observed, self.public)
+            installed["terminal"] = installed[target].copy()
+            self.refuses("reused", release_checks.verify, request, platform, observed, self.public)
+            installed["terminal"]["certificate_sha256"] = "1" * 64
+            private = release_checks.verify(request, platform, observed, self.public)
+        with patch.dict(installed["terminal"], version="boubou 1.2.2"):
+            self.refuses("Wrong installed", release_checks.verify, request, platform, observed, self.public)
+        request["phase"] = "public"
+        self.refuses("Missing private", release_checks.verify, request, platform, observed, self.public)
+        self.refuses("reused", release_checks.verify, request, platform, observed, self.public, private)
+        for result in installed.values():
+            result["certificate_sha256"] = sha256(result["certificate_sha256"].encode())
+        release_checks.verify(request, platform, observed, self.public, private)
+        request["phase"] = "live"
+        del observed["installed"]
+        release_checks.verify(request, platform, observed, self.public)
+        for message, changed in (("another check", dict(request=dict(request, attempt=1))),
+                                 ("Unexpected record", dict(record=record.decode() + " ")),
+                                 ("Wrong install command", dict(copied="stale")), ("Wrong download links", dict(links={}))):
+            self.refuses(message, release_checks.verify, request, platform, observed | changed, self.public)
+
     def test_live_failure_reports_the_published_state_and_retry_cannot_switch_it_again(self):
         self.tag("1.2.3")
         env = self.start(1)
         with patch.dict(self.states, live="failure"), self.assertRaisesRegex(SystemExit, "incomplete"):
             self.publish(env)
         self.assertEqual(fixtures.sha256(self.objects[STABLE]), env["CANDIDATE"])
-        self.assertEqual(self.publish(env)["sequence"], 1)
-        self.assertEqual(self.writes.count(STABLE), 1)
+        writes = self.writes.copy()
+        with patch.dict(self.states, private="failure", public="failure"):
+            with patch.dict(self.cdn, {"stable.json": b"earlier revision"}):
+                self.refuses("Unexpected live", self.step, env, *LIVE, GITHUB_RUN_ATTEMPT="2")
+            self.step(env, *LIVE, GITHUB_RUN_ATTEMPT="3")
+        self.assertEqual(self.writes, writes)
 
     def test_reruns_keep_the_same_bytes(self):
         self.tag("1.2.3")
@@ -275,8 +351,10 @@ class ReleaseChannel(unittest.TestCase):
         self.private, self.public = fixtures.keys()
         self.tag("1.2.4")
         self.refuses("Invalid release signature", self.start, 2)
+        writes = self.writes.copy()
         with patch.object(self, "private", retired):
             self.refuses("Invalid release signature", self.start, 3, PREVIOUS_RELEASE_KEY=old)
+        self.assertEqual(self.writes, writes)
         self.assertEqual(self.publish(self.start(4, PREVIOUS_RELEASE_KEY=old))["sequence"], 2)
         self.refuses("Invalid release signature", verified, self.objects[STABLE], old)
 

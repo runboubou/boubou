@@ -13,7 +13,6 @@ from release_source import VERSION, Refused, require
 from release_store import digest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging"))
-import commands
 
 SHA256 = re.compile("[0-9a-f]{64}")
 ORIGIN = "https://dl.runboubou.com/"
@@ -160,6 +159,8 @@ def withdraw(current):
 
 def read(envelope, public):
     """Commands pin the envelope itself. Sign them separately to avoid a circular digest."""
+    import commands
+
     offer = verified(envelope, public)
     check(offer)
     if not offer["artifacts"]:

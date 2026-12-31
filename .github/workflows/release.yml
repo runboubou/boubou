@@ -31,11 +31,12 @@ jobs:
       github.repository == 'runboubou/boubou' &&
       ((github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected))
+    environment: release-authority
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       identity: ${{ steps.source.outputs.identity }}
-      public_key: ${{ steps.source.outputs.public_key }}
+      public_key: ${{ steps.authority.outputs.public_key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,12 +46,10 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          KEY: ${{ vars.BOUBOU_RELEASE_KEY }}
         run: |
           set -euo pipefail
-          [[ $KEY =~ ^[A-Za-z0-9_-]{43}$ ]] || { echo "::error::Missing or invalid release public key"; exit 1; }
-          test -n "$STAGE_BUCKET" && test -n "$DOWNLOAD_BUCKET" && test "$STAGE_BUCKET" != "$DOWNLOAD_BUCKET" || exit 1
-          echo "public_key=$KEY" >> "$GITHUB_OUTPUT"
+          : "${AWS_ENDPOINT_URL_S3:?}" "${STAGE_BUCKET:?}" "${DOWNLOAD_BUCKET:?}"
+          [[ $STAGE_BUCKET != "$DOWNLOAD_BUCKET" ]]
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
             identity=$(python3 -B .github/scripts/release_source.py)
             echo "identity=$identity" >> "$GITHUB_OUTPUT"
@@ -58,6 +57,12 @@ jobs:
             [[ $OPERATION == withdraw ]]
             [[ $EXPECTED_OFFER =~ ^[0-9a-f]{64}$ ]]
           fi
+      - name: Check the signing key before any installer reserves this version
+        id: authority
+        env:
+          BOUBOU_RELEASE_KEY: ${{ vars.BOUBOU_RELEASE_KEY }}
+          BOUBOU_SIGNING_KEY: ${{ secrets.BOUBOU_SIGNING_KEY }}
+        run: python3 -B .github/scripts/release_channel.py check
 
   verify:
     needs: source
@@ -155,7 +160,7 @@ jobs:
       needs.candidate.outputs.digest != ''
     environment: downloads
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 195
     permissions:
       contents: read
       actions: read
@@ -170,7 +175,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Require both installation paths on all three platforms
+      # The controller starts a rehearsal only while the corresponding Accept step is running.
+      - name: Accept private
         if: github.event_name == 'release'
         run: python3 -B .github/scripts/release_checks.py private "$CANDIDATE"
       - name: Retrieve only the tested downloads
@@ -181,15 +187,33 @@ jobs:
       - name: Write immutable downloads and verify their public bytes
         if: github.event_name == 'release'
         env: &publish
-          AWS_ACCESS_KEY_ID: ${{ secrets.DOWNLOAD_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.DOWNLOAD_SECRET_ACCESS_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python3 -B .github/scripts/release_channel.py upload
-      - name: Require the rehearsal with the final URLs before activation
+      - name: Accept public
         if: github.event_name == 'release'
         run: python3 -B .github/scripts/release_checks.py public "$CANDIDATE"
       - name: Recheck the release and promote the exact record
         env: *publish
         run: python3 -B .github/scripts/release_channel.py promote
-      - name: Confirm the live page and commands on all platforms
-        if: github.event_name == 'release'
-        run: python3 -B .github/scripts/release_checks.py live "$CANDIDATE"
+
+  # Retrying the live check must neither repeat installation nor have write access.
+  live:
+    name: Verify live ${{ needs.candidate.outputs.digest }}
+    needs: [candidate, publish]
+    if: github.event_name == 'release' && !cancelled() && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Accept live
+        env:
+          CANDIDATE: ${{ needs.candidate.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/release_channel.py live

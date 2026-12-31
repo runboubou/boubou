@@ -2,7 +2,8 @@
 # Build this commit's Mac archive and app, then check them. A pull request loads no model. After the merge, the team's Mac
 # also stops spoken replies with each native recognizer.
 #
-#   check_mac_packages.sh build WORK    build the archive and an ad-hoc signed app; needs the network
+#   check_mac_packages.sh build_cli WORK  prepare the CLI for the team's voice checks
+#   check_mac_packages.sh build WORK    build the archive and an ad-hoc signed app
 #   check_mac_packages.sh check WORK    everything that needs no model, offline
 #   check_mac_packages.sh voices WORK   pull the models, then speak, listen and stop replies offline
 set -euo pipefail
@@ -22,7 +23,7 @@ export BOUBOU_HOME="$work/native-cache"
 # Most tests here say nothing when they fail.
 explain() { trap 'echo "::error::failed: $BASH_COMMAND"' ERR; }
 
-build() {
+build_cli() {
   [ ! -e "$dist" ] || { echo "The archive of this commit exists already: $root/$dist"; exit 1; }
   explain
   cargo fetch --locked
@@ -30,6 +31,10 @@ build() {
   shasum -a 256 "$archive" | cut -c 1-64 > "$work/archive-sha"
   python3 -B tests/smoke/smoke_native_cli.py "$archive" --archive-sha256 "$(cat "$work/archive-sha")" \
     --prepare-for-inference "$work/cli"
+}
+
+build() {
+  build_cli
   python3 -B desktop/packaging/macos/stage.py "$work/desktop"
   python3 -m venv "$work/dmg"
   "$work/dmg/bin/python" -m pip install --only-binary=:all: --require-hashes -r desktop/packaging/macos/requirements.txt

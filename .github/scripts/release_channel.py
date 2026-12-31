@@ -189,13 +189,24 @@ def publish(folder, public, action, *, promote):
     if promote:
         if etag != "current":
             bucket.write(STABLE, folder / STABLE, previous=etag)
-        read_back(STABLE, sha, (folder / STABLE).stat().st_size)
-        print(f"Verified channel sequence {offer['sequence']} ({sha})")
+        if action == "withdraw":  # No live job follows an emergency withdrawal.
+            read_back(STABLE, sha, (folder / STABLE).stat().st_size)
+        print(f"Selected channel sequence {offer['sequence']} ({sha})")
 
 
 def main(task):
     action = operation()
+    if task == "live":
+        sha = os.environ["CANDIDATE"]
+        release_checks.main("live", sha)
+        require(channel.sha256(active() or b"") == sha, "Unexpected live release")
+        return
     public = os.environ["BOUBOU_RELEASE_KEY"]
+    if task == "check":
+        channel.verified(channel.seal({}, os.environ.pop("BOUBOU_SIGNING_KEY").encode()), public)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"public_key={public}", file=output)
+        return
     folder = Path(os.environ["RUNNER_TEMP"]) / "delivery"
     if task in ("prepare", "fetch"):
         folder.mkdir()
@@ -206,7 +217,7 @@ def main(task):
     elif task in ("upload", "promote"):
         publish(folder, public, action, promote=task == "promote")
     else:
-        sys.exit("Expected prepare, fetch, upload or promote")
+        sys.exit("Expected check, prepare, fetch, upload, promote or live")
 
 
 if __name__ == "__main__":
