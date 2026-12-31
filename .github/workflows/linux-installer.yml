@@ -1,7 +1,6 @@
 name: Linux installer
 
-# Build the unsigned Linux archive, .deb and .rpm for the release that started this run, then check the same bytes on a
-# clean runner. It publishes nothing. The caller checks Quality and signs the files.
+# Build the Linux archive, deb and rpm packages, then check the same files on a fresh runner.
 on:
   workflow_call:
     inputs:
@@ -25,9 +24,11 @@ env:
 jobs:
   build:
     if: >-
-      github.repository == 'runboubou/boubou' && github.event_name == 'release' &&
-      github.event.action == 'published' && !github.event.release.prerelease &&
-      github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
+      github.repository == 'runboubou/boubou' && github.ref_protected &&
+      ((github.event_name == 'release' && github.event.action == 'published' && !github.event.release.prerelease &&
+        github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        github.event.inputs.operation == 'rehearse' && github.event.inputs.expected == github.sha))
     environment: release-build
     # Build on glibc 2.35 and check the actual requirements of every bundled program and library.
     runs-on: ubuntu-22.04

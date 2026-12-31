@@ -65,15 +65,30 @@ class Source(unittest.TestCase):
         self.git("commit", "-qm", version)
         self.sha = self.environ["GITHUB_SHA"] = self.git("rev-parse", "HEAD")
 
-    def source(self):
+    def source(self, check=release_source.source):
         (self.root / "event.json").write_text(json.dumps(self.event))
         with patch.dict(os.environ, self.environ), patch.object(release_source, "ROOT", self.root), \
              patch.object(release_source, "api", self.table.__getitem__):
-            return release_source.source()
+            return check()
 
     def refuses(self, message):
         with self.assertRaisesRegex(release_source.Refused, message):
             self.source()
+
+    def test_rehearsal_only_accepts_the_requested_green_commit_on_protected_main(self):
+        self.environ.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main")
+        inputs = {"operation": "rehearse", "expected": self.sha}
+        self.event = {"repository": REPOSITORY, "inputs": inputs}
+        self.table[MAIN]["object"]["sha"] = self.sha
+        self.assertEqual(self.source(release_source.rehearsal), {"commit": self.sha, "version": "1.2.3"})
+        self.refuses("tag")
+        for target, key, value in ((inputs, "expected", OTHER), (inputs, "operation", "withdraw"),
+                                   (self.environ, "GITHUB_REF_PROTECTED", "false"),
+                                   (self.environ, "GITHUB_REF", "refs/heads/other"),
+                                   (self.table[MAIN]["object"], "sha", TIP),
+                                   (self.table[self.runs], "workflow_runs", [])):
+            with self.subTest(key), patch.dict(target, {key: value}), self.assertRaises(release_source.Refused):
+                self.source(release_source.rehearsal)
 
     def test_lightweight_and_annotated_tags_name_the_commit(self):
         self.assertEqual(self.source(), self.expected)

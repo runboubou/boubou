@@ -16,7 +16,7 @@ package = runpy.run_path(str(ROOT / "packaging/build-macos.py"))
 def build_number(version):
     """Order releases within Apple's limit of four, two and two digits.
 
-    0.1.0-beta.22 becomes 1.0.22 and its final release 1.0.99.
+    The last component reserves 99 for the final build of each release.
     """
     match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?", version)
     if not match:

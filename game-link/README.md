@@ -4,7 +4,7 @@ Use local transcription, dialogue and speech independently or together in a
 macOS or Windows game. Start with the [Lua client](lua/README.md) and
 [four playable examples](lua/examples). BouBou Desktop handles models,
 scheduling and devices. The mod chooses the controls, context, presentation,
-permissions and effects. Use Game Link v3 on both sides.
+permissions and effects. Game Link ships with BouBou and shares its version.
 
 Project Zomboid supplies each mod's storage folder. BouBou discovers it.
 For another app, create `~/.boubou/apps/<id>/` and use the same ID for
@@ -102,6 +102,8 @@ questions queue and a press overlapping playback fails with `busy` on
 New sound waits until capture ends.
 
 ## File protocol
+
+The `v` field identifies the file format. Both sides use format 3.
 
 The app writes `to_boubou.txt` (4 MiB) and reads `to_game.json` (128 KiB).
 Use one newline-terminated ASCII JSON line per file, including escapes and

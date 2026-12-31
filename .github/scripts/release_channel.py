@@ -50,12 +50,14 @@ def read_back(key, expected, size):
     require(size == 0 and sha.hexdigest() == expected, f"Public bytes differ for {key}")
 
 
-def operation():
+def operation(task):
     if os.environ["GITHUB_EVENT_NAME"] == "release":
         return "release"
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["GITHUB_REPOSITORY"] == REPO
             and os.environ["GITHUB_REF"] == "refs/heads/main" and os.environ["GITHUB_REF_PROTECTED"] == "true",
             "Channel operations require protected main")
+    if task == "check" and os.environ.get("OPERATION") == "rehearse":
+        return "rehearse"
     require(os.environ.get("OPERATION") == "withdraw", "Explicit withdrawal required")
     return "withdraw"
 
@@ -195,7 +197,7 @@ def publish(folder, public, action, *, promote):
 
 
 def main(task):
-    action = operation()
+    action = operation(task)
     if task == "live":
         sha = os.environ["CANDIDATE"]
         release_checks.main("live", sha)

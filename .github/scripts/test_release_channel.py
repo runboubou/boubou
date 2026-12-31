@@ -228,6 +228,15 @@ class ReleaseChannel(unittest.TestCase):
         self.assertEqual((fixed["sequence"], fixed["version"]), (3, "1.2.4"))
         self.assertEqual(fixed["withdrawn"], withdrawn["withdrawn"])
 
+    def test_a_rehearsal_can_check_the_key_but_cannot_use_the_channel(self):
+        env = dict(self.base, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
+                   OPERATION="rehearse", BOUBOU_RELEASE_KEY=self.public)
+        self.step(env, *CHECK, BOUBOU_SIGNING_KEY=self.private.decode())
+        for task in ("prepare", "fetch", "upload", "promote", "live"):
+            with self.subTest(task):
+                self.refuses("Explicit withdrawal required", self.step, env, "release_channel", task)
+        self.assertFalse(self.writes)
+
     def test_only_explicit_withdrawal_of_the_current_offer_is_allowed(self):
         self.tag("1.2.3")
         self.publish(self.start(1))

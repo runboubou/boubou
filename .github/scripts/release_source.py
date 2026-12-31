@@ -1,4 +1,4 @@
-"""Prove that this checkout is the source of a published stable GitHub Release.
+"""Verify the source of a published GitHub Release or a private build on protected main.
 
 Run it before staging and again just before promotion, and require equal results. Any exception is a refusal.
 """
@@ -48,11 +48,36 @@ def identity(release, tag):
     return release["id"], hashlib.sha256(notes.encode()).hexdigest()
 
 
-def source():
+def checkout():
     commit = os.environ["GITHUB_SHA"]
     require(SHA.fullmatch(commit) and git("rev-parse", "HEAD").strip() == commit, "The checkout is not GITHUB_SHA")
     version = tomllib.loads(git("show", "HEAD:Cargo.toml"))["workspace"]["package"]["version"]
     require(VERSION.fullmatch(version), "The workspace version is not a stable X.Y.Z")
+    return commit, version
+
+
+def quality(commit):
+    runs = api(f"actions/workflows/quality.yml/runs?event=push&branch=main&head_sha={commit}&status=success")
+    passed = {"event": "push", "head_branch": "main", "head_sha": commit,
+              "status": "completed", "conclusion": "success"}
+    require(any(passed.items() <= run.items() and official(run["head_repository"]) for run in runs["workflow_runs"]),
+            "Quality has not passed for this commit on main")
+
+
+def rehearsal():
+    commit, version = checkout()
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and official(event["repository"])
+            and os.environ["GITHUB_REF"] == "refs/heads/main" and os.environ["GITHUB_REF_PROTECTED"] == "true"
+            and event["inputs"]["operation"] == "rehearse" and event["inputs"]["expected"] == commit,
+            "Rehearsal requires the exact commit on protected main")
+    quality(commit)
+    require(api("git/ref/heads/main")["object"]["sha"] == commit, "main changed before rehearsal")
+    return {"version": version, "commit": commit}
+
+
+def source():
+    commit, version = checkout()
     tag = f"v{version}"
     require(os.environ["GITHUB_REF"] == f"refs/tags/{tag}", "The workflow ref is not the version's tag")
     require(os.environ["GITHUB_REF_PROTECTED"] == "true", "The version's tag is not protected")
@@ -62,11 +87,7 @@ def source():
             and official(event["repository"]), "The event is not a release published here")
     published = identity(event["release"], tag)
 
-    runs = api(f"actions/workflows/quality.yml/runs?event=push&branch=main&head_sha={commit}&status=success")
-    passed = {"event": "push", "head_branch": "main", "head_sha": commit,
-              "status": "completed", "conclusion": "success"}
-    require(any(passed.items() <= run.items() and official(run["head_repository"]) for run in runs["workflow_runs"]),
-            "Quality has not passed for this commit on main")
+    quality(commit)
     main = api("git/ref/heads/main")["object"]["sha"]
     require(SHA.fullmatch(main), "main has no valid commit")
     # main is "identical" to or "ahead" of a commit it contains.
@@ -94,6 +115,7 @@ def current(tag, commit, published):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(source(), sort_keys=True, separators=(",", ":")))
+        result = rehearsal() if sys.argv[1:] == ["--rehearse"] else source()
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     except Refused as error:
         sys.exit(f"Release refused: {error}")

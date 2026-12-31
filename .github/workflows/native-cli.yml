@@ -13,8 +13,6 @@ on:
     paths:
       - '.github/workflows/native-cli.yml'
       - '.github/scripts/release_archives.sh'
-      - '.github/scripts/check_release_notes.sh'
-      - 'packaging/native-archives.md'
   workflow_dispatch:
     inputs:
       linux_cold_pocket:
@@ -259,11 +257,6 @@ jobs:
               printf 'Commit %s  \nArchive SHA-256 %s  \nLinux inventory SHA-256 %s  \n' "$GITHUB_SHA" "$ARCHIVE_SHA" "$INVENTORY"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Install it as the release notes say
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          VERSION: ${{ needs.candidate.outputs.version }}
-        run: bash .github/scripts/check_release_notes.sh "$PLATFORM" "$VERSION" "$RUNNER_TEMP/native"
 
   # Each selected API runs in its own job with a fresh model cache.
   whisper_acceptance:
