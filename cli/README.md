@@ -10,7 +10,7 @@ boubou run earshot:1.2 speech-16k.wav --offline
 
 `boubou run MODEL [INPUT] [--backend ID] [--voice NAME] [--offline] [-o PATH]`
 
-The [app installer](../desktop/README.md) includes the CLI and its workers. For a source build, [keep them together](../engines/README.md#build-the-workers). Choose a model from `boubou list` or try a compatible Hub export. The model determines the task. Use `--backend` to require a specific backend. Use `--cache-dir PATH` or set `BOUBOU_HOME` to choose the cache. The first run can download files. Pass `--offline` to require a local copy.
+[Install BouBou](../desktop/README.md) or [build the CLI and workers together](../engines/README.md#build-the-workers). Choose a listed model, a short name like `qwen3.5:2b` or a [Hugging Face export](#try-a-hugging-face-model). The model selects the task. Use `--backend` to require a backend and `--offline` to prevent downloads.
 
 | Task | Input | Standard output |
 | --- | --- | --- |
@@ -19,13 +19,11 @@ The [app installer](../desktop/README.md) includes the CLI and its workers. For 
 | Speech | Up to 4,096 characters of UTF-8 text | Absolute path to a mono 24 kHz PCM16 WAV |
 | Detection | Mono 16 kHz PCM16 WAV file | JSON with `model` and either `segments` with `start_ms` and `end_ms`, or turn completion `probability` |
 
-Audio inputs can be up to 25 MiB and 600 seconds long. Quote text and paths containing spaces. Put `--` before input beginning with a hyphen. Use `-` for standard input, or omit the input when piping. Explicit input takes precedence. For sensitive text, a pipe avoids putting it in shell history or process arguments.
+Audio files can be up to 25 MiB and 600 seconds. Quote paths and text with spaces. Use `--` before input starting with a hyphen. For long or sensitive text, pipe stdin and omit the input or pass `-`. Explicit input takes precedence.
 
-In a terminal, omit the chat prompt to start a conversation. Each line starts a turn. The session retains history within the model’s context budget. An oversized turn or an answer cut short by the output limit returns to the prompt. Partial answers stay out of history. Inference errors end the session, including a GGUF reply that ends inside a reasoning block. End input to leave, or press Ctrl-C to interrupt.
+**Chat.** Omit the prompt in a terminal for a conversation. Each line starts a turn. If a prompt is too long, try a shorter one. A truncated reply leaves your question in the chat and omits the partial answer. Inference errors end the session. Press Ctrl-C to interrupt.
 
-Pipe long prompts to avoid terminal line limits. A single question supplied as an argument or through stdin can use all the tokens left after counting the prompt.
-
-Only speech runs accept `--voice` and `-o`. Use the default voice or name a built-in one. For a reference recording, use the [speech API](../server/README.md#voice-cloning). BouBou saves `boubou.wav` in the working directory, then `boubou-2.wav` and so on. Supply a new path with `-o`. On Windows, choose a volume that supports private access control lists (ACLs). BouBou never replaces an existing file or plays the audio. With redirected stdout, `-o -` emits the complete WAV alone. Prefer a path if your shell converts binary output to text.
+**Speech only.** Keep the default voice or choose a speaker with `--voice`. For a reference recording, use the [speech API](../server/README.md#voice-cloning). Output defaults to `boubou.wav`, then `boubou-2.wav` and so on. Use `-o PATH` for a new file or `-o -` for binary output to redirected stdout. Choose a path if your shell converts output to text. Windows requires a volume with private ACLs. BouBou never overwrites a file or plays it.
 
 ## Try a Hugging Face model
 
@@ -35,24 +33,22 @@ boubou run hf.co/unsloth/gemma-3-1b-it-GGUF:Q5_K_M "What makes rainbows?"
 boubou run https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny-q8_0.bin sample.wav
 ```
 
-For text chat, try a single-file GGUF with a built-in chat template. The family can be absent from `boubou list`. BouBou checks the selected file with the installed llama.cpp worker. No model settings are required. After an online `pull`, check the reported chat capabilities. An update can change them. Use `boubou doctor @writer.json` to check an exact version locally.
-
-Use a public repo, file or folder on Hugging Face. Paste its HTTPS page or type `hf.co/owner/repo[@commit][/path]`. For a fixed revision, use the full 40-character commit.
+Use a public Hugging Face page or `hf.co/owner/repo[@commit][/path]`. Pin revisions with a full 40-character commit. For chat, choose a single-file GGUF with a built-in template. The installed llama.cpp worker checks compatibility, including for unlisted models. Check the reported chat capabilities again after an update.
 
 A single candidate runs directly. For several quantizations of the same GGUF, BouBou prefers a unique standard `Q4_K_M`. An explicit file, quantization, backend or voice must match exactly. When several choices remain, use the terminal menu or copy one of the commands printed to stderr. Scripts never have to answer a prompt. Only the selected files download.
 
 If discovery skips a complete GGUF in an adapter or projector folder, paste the file's page URL. BouBou checks the file itself. Adapters, projectors and individual shards cannot run on their own.
 
-After the first successful setup, repeat the same command offline. Even online, BouBou skips the Hub and shows the saved file and revision on stderr. Equivalent links share a name in this cache. A bare repository, an explicit file or quantization and a different `--voice` each have their own selection.
+Repeat the same command to reuse the saved revision, even offline. Equivalent links share a name. A repository, an explicit file or quantization and a different `--voice` each have separate selections.
 
 ```sh
 boubou doctor hf.co/unsloth/SmolLM3-3B-GGUF
 boubou pull hf.co/unsloth/SmolLM3-3B-GGUF
 ```
 
-`doctor` checks the local copy. `pull` checks for an update to the selected file and speaker. If the update fails, the previous version stays available. Use `pull --offline` to verify it locally or `pull ID` to repair that exact version online. Only files and records in the selected store are available offline.
+`doctor` checks the local copy. `pull` updates the selected file and speaker, keeping the previous version if the update fails. Use `pull --offline` for local verification or `pull ID` to repair an exact version online.
 
-The [reader and device requirements](../runtime/models/README.md) cover Apple silicon and x86-64 Linux with worker isolation. A matching filename alone cannot guarantee compatibility. A trial prints its selection and a command to reproduce it even if the repository changes.
+See [reader and device requirements](../runtime/models/README.md) for Apple silicon and x86-64 Linux with worker isolation.
 
 ## Save an exact version
 
@@ -93,17 +89,15 @@ Desktop, `run` and `serve` share one data root per OS account.
 | macOS and Linux | `~/.boubou/models` |
 | Windows | `%LOCALAPPDATA%\BouBou\models` |
 
-Paste the path in Finder’s Go to Folder or the File Explorer address bar. Back up only `models`. It holds every model family, saved names, IDs and partial downloads. Keep [service credentials](../server/README.md#connect-from-the-same-account) in `serve` private. BouBou verifies files before use. Use `boubou list --pins` and `boubou forget ID` to manage selections.
+Back up `models` for all files, saved names, IDs and partial downloads. Keep [service credentials](../server/README.md#connect-from-the-same-account) in `serve` private.
 
-For a separate CLI or service root, set `BOUBOU_HOME` or pass `--cache-dir PATH`. The flag takes precedence. Use the same root for `pull`, `run` and `serve`. Each root has its own `models` and `serve` directories. Desktop uses the account default. Worker memory reservations apply across roots.
-
-On Linux a different `XDG_DATA_HOME` at login never changes the store. Use a local account with a writable data directory for service credentials and worker reservations.
+Desktop uses the account default. For another CLI or service root, pass `--cache-dir PATH` or set `BOUBOU_HOME`. The flag takes precedence. Use the same root for `pull`, `run` and `serve`. Each needs a writable local directory. Worker memory reservations span all roots.
 
 ## Run alongside apps
 
-`run` uses its own workers. It needs no Desktop app, listener or API key. An existing service can keep running. Even with shared model files, separate workers need memory. If capacity is unavailable, wait for other work to finish or choose a smaller model. For the local API, use [`boubou serve`](../server/README.md#start-a-local-server).
+`run` needs no server or API key. It shares model files with [`boubou serve`](../server/README.md#start-a-local-server) but starts its own workers, which need separate memory.
 
-Prompts, progress and errors go to stderr. Check the exit code before using output. An interrupted or failed answer can leave partial text on stdout.
+Prompts, progress and errors go to stderr. Check the exit code before using stdout. A failed answer can leave partial text.
 
 | Exit | Meaning |
 | --- | --- |

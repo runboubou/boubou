@@ -67,6 +67,9 @@ fn register_on(
     path: &OsStr,
 ) -> io::Result<PathBuf> {
     check_home(home)?;
+    if mac {
+        follow_move(home, Path::new("/Applications"), target)?;
+    }
     let on_path = |bin: &Path| env::split_paths(path).any(|entry| entry == bin);
     let default = home.join(DEFAULT_BIN);
     // A Desktop launch has a shorter PATH than a terminal, so an earlier link comes first.
@@ -129,6 +132,33 @@ fn unregister_on(mac: bool, home: &Path, target: &Path) -> io::Result<()> {
         result = result.and(edit(home, name, false));
     }
     result
+}
+
+/// Updates links left dangling when `BouBou.app` moves between `~/Applications` and `shared`.
+fn follow_move(home: &Path, shared: &Path, target: &Path) -> io::Result<()> {
+    let cli = "BouBou.app/Contents/MacOS/boubou-cli";
+    let local = home.join("Applications").join(cli);
+    let system = shared.join(cli);
+    let old = if target == local {
+        system
+    } else if target == system {
+        local
+    } else {
+        return Ok(());
+    };
+    if !matches!(old.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound) {
+        return Ok(());
+    }
+    for bin in bins(true, home) {
+        let link = bin.join("boubou");
+        if links_to(&link, &old) && check_bin(home, &bin).is_ok() {
+            let temp = tempfile::tempdir_in(bin)?;
+            let next = temp.path().join("boubou");
+            symlink(target, &next)?;
+            fs::rename(next, link)?;
+        }
+    }
+    Ok(())
 }
 
 /// `~/bin` is a common choice on a Mac, used only when already on `PATH`.
@@ -372,6 +402,47 @@ mod tests {
         assert!(!home.join(".zprofile").exists());
         unregister_on(true, &home, &target).unwrap();
         assert!(!bin.join("boubou").is_symlink());
+    }
+
+    #[test]
+    fn mac_links_follow_a_moved_app() {
+        let (root, home, _) = home();
+        let shared = root.path().join("shared");
+        let cli = "BouBou.app/Contents/MacOS/boubou-cli";
+        let local = home.join("Applications").join(cli);
+        let system = shared.join(cli);
+        for bin in bins(true, &home) {
+            let link = bin.join("boubou");
+            fs::create_dir_all(&bin).unwrap();
+            for (old, new) in [(&local, &system), (&system, &local)] {
+                fs::create_dir_all(old.parent().unwrap()).unwrap();
+                fs::write(old, "").unwrap();
+                symlink(old, &link).unwrap();
+                follow_move(&home, &shared, new).unwrap();
+                assert_eq!(fs::read_link(&link).unwrap(), *old);
+
+                fs::create_dir_all(new.parent().unwrap()).unwrap();
+                fs::rename(old, new).unwrap();
+                follow_move(&home, &shared, new).unwrap();
+                assert_eq!(fs::read_link(&link).unwrap(), *new);
+                assert!(link.is_file());
+                let found = register_on(true, &home, new, false, OsStr::new("/bin")).unwrap();
+                assert_eq!(found, link);
+                fs::remove_file(&link).unwrap();
+            }
+            // Exercise the normal registration path. Only the link in this temp home changes.
+            fs::remove_file(&local).unwrap();
+            symlink(&local, &link).unwrap();
+            let destination = Path::new("/Applications").join(cli);
+            let found = register_on(true, &home, &destination, false, OsStr::new("/bin")).unwrap();
+            assert_eq!(found, link);
+            assert_eq!(fs::read_link(&link).unwrap(), destination);
+            fs::remove_file(&link).unwrap();
+            symlink("/missing/boubou", &link).unwrap();
+            follow_move(&home, &shared, &local).unwrap();
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new("/missing/boubou"));
+            fs::remove_file(&link).unwrap();
+        }
     }
 
     #[test]

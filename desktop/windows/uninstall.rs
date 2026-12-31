@@ -47,6 +47,7 @@ enum Ended {
     /// A command runs, or the owner declined to quit or is still closing.
     Busy,
     Elevated,
+    Unrecognized,
 }
 
 impl From<Taken> for Ended {
@@ -123,6 +124,9 @@ pub(super) fn run(request: Result<Request, ()>) -> ExitCode {
             let text = match ended {
                 Ended::Busy => Some(super::owner::IN_USE),
                 Ended::Elevated => Some(super::owner::REGULAR),
+                Ended::Unrecognized => Some(
+                    r"Check %LOCALAPPDATA%\BouBouApp. Move any files you added out of that folder, then try again. If needed, run Setup to repair BouBou.",
+                ),
                 Ended::Game => Some(
                     "A game is using BouBou. Close the game, then uninstall BouBou again.\n\nNothing was changed.",
                 ),
@@ -157,7 +161,8 @@ fn uninstall(request: Request) -> Result<(), Ended> {
     if reserved.metadata().map_err(|_| Ended::Unchanged)?.len() != 0 {
         return Err(Ended::Busy);
     }
-    super::package::check(&root, env!("CARGO_PKG_VERSION"), true).map_err(|_| Ended::Unchanged)?;
+    super::package::check(&root, env!("CARGO_PKG_VERSION"), true)
+        .map_err(|_| Ended::Unrecognized)?;
     let removal = crate::Removal::reserve(&data, keep_models).map_err(|error| {
         if crate::Removal::busy(&error) {
             Ended::Busy

@@ -16,6 +16,7 @@ use crate::{
     },
     startup,
 };
+use boubou_desktop::install;
 use boubou_runtime::platform::files::{is_folder, ordinary};
 use semver::Version;
 use std::{
@@ -65,6 +66,8 @@ enum Trouble {
     Unfinished,
     Verify,
     Elevated,
+    Unrecognized,
+    Unavailable,
 }
 
 impl Trouble {
@@ -78,6 +81,10 @@ impl Trouble {
                 "BouBou could not verify this version. Connect to the internet and try again."
             }
             Self::Elevated => REGULAR,
+            Self::Unrecognized => {
+                r"Setup cannot identify %LOCALAPPDATA%\BouBouApp. Close BouBou, rename that folder to keep its files, then run Setup again."
+            }
+            Self::Unavailable => install::DOWNLOAD,
             Self::Unchanged => {
                 "BouBou could not be installed. Close every BouBou folder and file that is open, or restart Windows. Then open BouBou Setup again.\n\nNothing was changed."
             }
@@ -205,7 +212,7 @@ impl Setup {
             return Err(Trouble::Unchanged);
         }
         if !update && self.app.exists() && !self.is_leftover() {
-            return Err(Trouble::Unchanged);
+            return Err(Trouble::Unrecognized);
         }
         if !replacing_first {
             Self::authorize()?;
@@ -239,10 +246,14 @@ impl Setup {
     }
 
     fn authorize() -> Result<(), Trouble> {
-        env::current_exe()
-            .map_err(anyhow::Error::from)
-            .and_then(|setup| boubou_desktop::install::authorize(&setup))
-            .map_err(|_| Trouble::Verify)
+        let setup = env::current_exe().map_err(|_| Trouble::Verify)?;
+        install::authorize(&setup).map_err(|error| {
+            if error.is::<install::Unavailable>() {
+                Trouble::Unavailable
+            } else {
+                Trouble::Verify
+            }
+        })
     }
 
     fn deploy(&self, reserved: &File, own: &Version) -> bool {

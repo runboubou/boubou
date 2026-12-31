@@ -151,17 +151,6 @@ fn discovery_and_routes_follow_the_local_controls() {
         assert_eq!(offered.get("check").is_some(), !available);
         let prepared = request(link, &message(link, &choice.to_string(), ""));
         let checked = check(link, &choice);
-        if !available {
-            let missing = check(
-                link,
-                &json!({"operation":"transcription","model":"whisper"}),
-            );
-            assert!(missing.starts_with("HTTP/1.1 503 "), "{missing}");
-            assert_eq!(body(&missing)["error"]["code"], "missing_files");
-            assert_eq!(body(&missing)["error"]["param"], "model");
-            assert!(missing.contains("Open BouBou in Applications"));
-            assert!(missing.contains(&format!("boubou pull {RECOGNIZER} --backend whisper.cpp")));
-        }
         let (taken, refused) = if available {
             (prepared, checked)
         } else {
@@ -170,7 +159,33 @@ fn discovery_and_routes_follow_the_local_controls() {
         assert!(taken.starts_with("HTTP/1.1 200 "), "{taken}");
         api_refusal(&refused, 404, "not_found");
     }
-    drop(door);
+
+    activity.set_controls_available(false);
+    let choice = json!({"operation": "transcription", "model": "whisper"});
+    let missing = check(link, &choice);
+    assert!(missing.starts_with("HTTP/1.1 503 "), "{missing}");
+    assert_eq!(body(&missing)["error"]["code"], "missing_files");
+    assert_eq!(body(&missing)["error"]["param"], "model");
+    for advice in [
+        "Open BouBou in Applications",
+        "Read /v1/capabilities again",
+        "advertised prepare route",
+        &format!("boubou pull {RECOGNIZER} --backend whisper.cpp"),
+    ] {
+        assert!(missing.contains(advice), "{missing}");
+    }
+    // Opening the panel replaces the check route on the same listener.
+    activity.set_controls_available(true);
+    api_refusal(&check(link, &choice), 404, "not_found");
+    assert_eq!(capabilities(link)["prepare"], PREPARE);
+    let mut client = records(stream(
+        link,
+        choice,
+        "Accept: application/x-ndjson;approval=1\r\n",
+    ));
+    let consent = json!({"state": "awaiting_approval"});
+    assert!(client.by_ref().take(5).any(|event| event == consent));
+    drop((client, door));
     fs::remove_dir_all(cache).unwrap();
 }
 
@@ -316,6 +331,7 @@ fn a_check_verifies_the_named_files_and_changes_nothing() {
         let pull = format!("boubou pull {RECOGNIZER} --backend whisper.cpp");
         if code == "missing_files" {
             assert!(reply.contains("BOUBOU_HOME or --cache-dir"));
+            assert!(!reply.contains("Open BouBou"));
             assert!(!reply.contains(&cache.display().to_string()));
         }
         let staged = error["message"].as_str().unwrap().contains(&pull);

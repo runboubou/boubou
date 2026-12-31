@@ -28,7 +28,8 @@ kernel32.TerminateJobObject.argtypes = [smoke.wintypes.HANDLE, smoke.wintypes.UI
 
 RECOVERY = "BouBouRecovery"
 # desktop/windows/setup.rs
-DONE, GAME, BUSY, UNCHANGED, WENT_BACK, REMOVED = 0, 1, 2, 3, 4, 5
+DONE, GAME, BUSY, UNCHANGED, WENT_BACK, REMOVED, UNRECOGNIZED = 0, 1, 2, 3, 4, 5, 9
+UNINSTALL_UNRECOGNIZED = 8  # desktop/windows/uninstall.rs
 BROKEN = "0.0.12-boubouproof"
 # Existing files must survive an update or rollback.
 PLAYER = ["models/proof", "reports/game-link-1766600000.txt", "cuda-cache/index", *MODELS]
@@ -150,6 +151,18 @@ def check(machine, a, b, broken, scratch):
         proof.parent.mkdir(parents=True, exist_ok=True)
         proof.write_bytes(name.encode())
     smoke.restore(*USER_PATH, FOREIGN_PATH)
+
+    # A lone updater without a pending install is not ours to delete.
+    machine.root.mkdir()
+    (machine.root / "Update.exe").write_bytes(b"keep")
+    saved = scratch / "unrecognized"
+    try:
+        machine.setup(a, UNRECOGNIZED)
+    finally:
+        shutil.move(machine.root, saved)
+    require(not (machine.data / "command.lock").read_bytes() and smoke.value(smoke.RUN, RECOVERY) is None,
+            "Refusal started a recovery")
+    require((saved / "Update.exe").read_bytes() == b"keep", "Setup changed an unrecognized installation")
 
     machine.setup(broken, REMOVED)
     require(machine.installed() is None and smoke.value(UNINSTALL, "DisplayVersion") is None,
@@ -274,7 +287,7 @@ def check(machine, a, b, broken, scratch):
     foreign = machine.root / "personal"
     foreign.write_bytes(b"keep")
     refused = subprocess.run([machine.exe, "--uninstall", "--silent"], env=machine.env, timeout=30)
-    require(refused.returncode and machine.owner() == window and foreign.read_bytes() == b"keep",
+    require(refused.returncode == UNINSTALL_UNRECOGNIZED and machine.owner() == window and foreign.read_bytes() == b"keep",
             "Uninstall ignored an unknown file or stopped BouBou before checking")
     foreign.unlink()
     machine.quit()

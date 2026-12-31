@@ -97,7 +97,9 @@ fn content_and_checks_accept_only_ids_and_report_a_missing_record_before_use() {
     assert!(missing.starts_with("HTTP/1.1 503 "), "{missing}");
     assert_eq!(body(&missing)["error"]["code"], "missing_files");
     assert_eq!(body(&missing)["error"]["param"], "model");
-    assert!(missing.contains("Open BouBou in Applications"));
+    assert!(missing.contains("Read /v1/capabilities again"));
+    assert!(missing.contains("original pin to the advertised prepare route"));
+    assert!(missing.contains("@file"));
     activity.set_controls_available(true);
     for model in [id.as_str(), "bb1.e30", "@file", "hf.co/owner/model"] {
         let setup = json!({"operation":"transcription","model":model});

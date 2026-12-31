@@ -38,13 +38,10 @@ pub(super) fn main() -> ExitCode {
             let busy = e.is::<unix::Busy>();
             eprintln!("BouBou: {e:#}");
             if graphical || clicked.get() {
-                let error = if clicked.get()
-                    || busy
-                    || [unix::VERIFY, unix::REGULAR].contains(&e.to_string().as_str())
-                {
+                let error = if clicked.get() {
                     e.to_string()
                 } else {
-                    format!("{} {e:#}", unix::FAILED)
+                    unix::message(&e)
                 };
                 let _ = panel::show(false, move |event| {
                     Ok(match event {

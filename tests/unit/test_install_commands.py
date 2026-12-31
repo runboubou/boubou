@@ -105,11 +105,12 @@ function Get-AuthenticodeSignature($LiteralPath) {
 function Start-Process($FilePath, $ArgumentList, [switch]$PassThru) {
     if ($ArgumentList -ne '--silent' -or !$PassThru) { throw 'Unexpected Setup arguments' }
     $global:started++
-    $probe = [pscustomobject]@{ ExitCode = 0 }
+    $probe = [pscustomobject]@{ ExitCode = $setupExit }
     Add-Member -InputObject $probe -MemberType ScriptMethod -Name WaitForExit -Value { $global:waited++ }
     $probe
 }
 $global:started = $global:waited = 0
+$setupExit = 0
 $offer = '@CHANNEL@'
 @LINE@
 if ($LASTEXITCODE -ne 0 -or $started -ne 1 -or $waited -ne 1 -or ($env:Path -split ';') -contains $binFolder -or
@@ -119,9 +120,13 @@ Copy-Item -LiteralPath $launcher -Destination $conflict -Force
 if ($LASTEXITCODE -ne 0 -or $started -ne 2 -or $waited -ne 2 -or ($env:Path -split ';') -notcontains $binFolder) {
     throw 'The invoking shell cannot find the installed command'
 }
+foreach ($setupExit in 9,10) {
+    @LINE@
+    if ($LASTEXITCODE -eq 0) { throw "Ignored Setup failure $setupExit" }
+}
 $offer = 'withdrawn'
 @LINE@
-if ($LASTEXITCODE -eq 0 -or $started -ne 2 -or (Get-ChildItem $env:LOCALAPPDATA -Filter BouBou-Setup-* )) {
+if ($LASTEXITCODE -eq 0 -or $started -ne 4 -or (Get-ChildItem $env:LOCALAPPDATA -Filter BouBou-Setup-* )) {
     throw 'Ran a withdrawn installer or left staging'
 }
 exit 0
@@ -335,7 +340,8 @@ class InstallCommands(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("current\\boubou-cli.exe", run.stdout)
         self.assertIn("Local service: running.", run.stdout)
-        self.assertIn("Copy a fresh command", run.stdout + run.stderr)
+        self.assertIn("rename that folder", run.stdout + run.stderr)
+        self.assertEqual((run.stdout + run.stderr).count("Copy a fresh command"), 2)
 
     def test_only_a_plain_immutable_offer_becomes_a_command(self):
         target = "windows-x64"

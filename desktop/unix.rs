@@ -1,6 +1,7 @@
 //! Shared startup and installation guards. Nothing starts a worker until its
 //! release is selected and pinned, except the installer's isolated trial.
 use anyhow::{Context, Result, ensure};
+use boubou_desktop::install;
 use std::{
     env, fmt,
     fs::File,
@@ -14,10 +15,29 @@ use std::{
 
 pub const BUSY: &str =
     "BouBou is in use. Finish active tasks or stop boubou serve, then try again.";
-pub const REGULAR: &str = "Open BouBou as a regular user and try again.";
-pub const VERIFY: &str =
-    "BouBou could not verify this version. Connect to the internet and try again.";
-pub const FAILED: &str = "BouBou could not finish installing.";
+const REGULAR: &str = "Open BouBou as a regular user and try again.";
+const VERIFY: &str = "BouBou could not verify this version. Connect to the internet and try again.";
+
+pub fn authorize(payload: &Path) -> Result<()> {
+    install::authorize(payload).map_err(|error| {
+        if error.is::<install::Unavailable>() {
+            error
+        } else {
+            error.context(VERIFY)
+        }
+    })
+}
+
+pub fn message(error: &anyhow::Error) -> String {
+    if error.is::<Busy>()
+        || error.is::<install::Unavailable>()
+        || [REGULAR, VERIFY].contains(&error.to_string().as_str())
+    {
+        error.to_string()
+    } else {
+        format!("BouBou could not finish installing. {error:#}")
+    }
+}
 
 #[derive(Debug)]
 pub struct Busy;
@@ -111,5 +131,17 @@ pub fn wait(program: &Path) -> Result<File> {
             }
             result => return result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_superseded_installer_needs_a_new_download() {
+        let error = anyhow::anyhow!(install::Unavailable);
+        assert_eq!(message(&error), install::DOWNLOAD);
+        assert_eq!(message(&anyhow::anyhow!("offline").context(VERIFY)), VERIFY);
     }
 }

@@ -18,46 +18,26 @@
   <img src="assets/boubou-runtime.svg" width="1040" alt="Dictation apps, audiobook readers, games and robots can use BouBou for speech recognition, language models and speech synthesis." />
 </p>
 
-BouBou downloads and runs speech and language models on your computer. Apps can use the same local runtime without bundling their own models.
-
-## What you can build
-
-- **Dictation.** Turn a recording into editable text and insert it at the cursor.
-- **Audiobooks.** Narrate a chapter in the reader’s chosen voice and resume from a bookmark.
-- **Games.** Let players talk to characters who know what just happened in the game.
-- **Robots.** Run the models on a nearby computer so a small robot can hold a conversation.
+BouBou runs speech and language models on your computer. [Install it once](desktop/README.md) to share the local API and model files across apps in your OS account.
 
 ## Try a model in the terminal
 
 ```sh
+boubou run pocket-tts:english_2026-10 "The ferry is here." -o ferry.wav
+boubou run whisper-tiny ferry.wav
 boubou run qwen3.5:2b "What is 2 + 2?"
-boubou run hf.co/unsloth/SmolLM3-3B-GGUF "Explain gravity"
-boubou run whisper-tiny sample.wav
-boubou run kitten-tts:nano-0.8-int8 "Hello"
-boubou run silero-vad:5 speech-16k.wav
 ```
 
-Use the command bundled with [BouBou](desktop/README.md) or [build the CLI and workers](engines/README.md#build-the-workers) together. The command downloads missing files and runs the model directly. Speech saves a WAV and prints its path. Use `--offline` to stay local. On Apple silicon and supported x86-64 Linux hosts, [try a compatible Hugging Face export and save the exact version](cli/README.md#try-a-hugging-face-model).
+On Windows, text generation requires a supported NVIDIA GPU. Run `boubou list` for available models. See the [CLI guide](cli/README.md) for offline use, [Hugging Face models](cli/README.md#try-a-hugging-face-model) and exact versions.
 
 ## Connect your app
 
-Open BouBou from the Mac menu bar, the Windows tray or Applications on Linux. For a standalone service, run `boubou serve`. Apps in the same OS account share the [local API](server/README.md) and model files.
+Open BouBou or run [`boubou serve`](server/README.md#start-a-local-server). Choose a model for each task.
 
-Try the [example client](server/examples/README.md) from the repository root with Node 22.18 or later. It reads the local credentials and checks that the model is ready before sending your prompt.
-
-```sh
-node server/examples/client.mjs generate qwen3.5:2b "Explain gravity"
-```
-
-| Task | Local API | Result |
-| --- | --- | --- |
-| Generate a single reply | [`POST /api/generate`](server/README.md#plain-generation) | Text, streamed by default |
-| Transcribe a recording | `POST /v1/audio/transcriptions` | Text |
-| Read text in a built-in or [reference voice](server/README.md#voice-cloning) | `POST /v1/audio/speech` | WAV or PCM audio |
-| Find speech in a recording | `POST /v1/audio/detections` | Speech intervals |
-| Ask a text question, use tools or talk by voice | [`WebSocket /v1/realtime`](server/realtime/README.md) | Text, proposed calls or audio |
-
-Choose models independently for each operation. See [curl examples](server/README.md#call-the-local-api-with-curl) for direct requests and [Game Link](game-link/README.md) for the local mod interface.
+- [Local API](server/README.md#choose-a-route) — generate text, transcribe recordings, synthesize speech or detect voice activity.
+- [Example client](server/examples/README.md) — send a prompt or recording from Node.js.
+- [Realtime](server/realtime/README.md) — stream a conversation with optional tool calls.
+- [Game Link](game-link/README.md) — connect a game mod.
 
 ## Voice as an interface
 
@@ -65,9 +45,7 @@ Choose models independently for each operation. See [curl examples](server/READM
 
 An audiobook player can save a **bookmark**, a game can drop a **map pin**, and a robot can record a **waypoint**.
 
-1. **Context.** Your app chooses what information to share and which tools to offer.
-2. **Conversation.** BouBou interprets speech locally. It can answer directly or propose a tool call.
-3. **Action.** Your app checks permissions and runs approved actions. It decides what to remember and what to share with the next request.
+Your app chooses the context and tools. BouBou can answer or propose an action. Your app decides what to run and remember.
 
 ## Contributors
 

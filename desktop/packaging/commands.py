@@ -233,6 +233,8 @@ switch ($process.ExitCode) {
 6 { throw 'BouBou could not finish. Restart Windows. It then brings back the version from before.' }
 7 { throw 'BouBou could not verify this version. Connect to the internet and try again.' }
 8 { throw 'Open BouBou as a regular user and try again.' }
+9 { throw 'Setup cannot identify %LOCALAPPDATA%\BouBouApp. Close BouBou, rename that folder to keep its files, then run Setup again.' }
+10 { throw '@STALE@' }
 default { throw "Installation did not finish (code $($process.ExitCode))." }
 };
 $bin = Join-Path $env:LOCALAPPDATA 'BouBou\bin'; $cli = Join-Path $bin 'boubou.exe';

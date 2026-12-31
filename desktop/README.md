@@ -1,37 +1,30 @@
 # Install BouBou
 
-The graphical installer and terminal command install the same app, CLI, local API and inference workers. Use one OS account. Models download only when needed. [Game Link](../game-link/README.md) runs on Apple silicon and Windows.
+For a [signed release](https://runboubou.com/download), choose the graphical installer or the terminal command. Both install Desktop, the `boubou` command, the local API and matching inference workers. Models download on demand.
 
-| System | Graphical installation | Terminal |
+| System | Graphical install | Terminal |
 | --- | --- | --- |
-| macOS 15 or later on Apple silicon | Open BouBou on the disk image. For a first install you can also drag it to Applications. | The zsh command mounts the same disk image. |
-| Windows 11 x64 | Open `BouBou-Setup.exe` as your usual user. | The PowerShell command runs the same Setup silently. |
-| Linux x86-64 with glibc (tested from 2.35) | Extract the archive and open BouBou. With a native package, open **BouBou Installer** from Applications. | The Bash command needs curl or wget, GNU tar, gzip and sha256sum. Use a writable local home with executable storage and file locks. Run it without sudo. |
+| macOS 15+ on Apple silicon | Open BouBou on the disk image. For a first install, you can also drag it to Applications. | zsh mounts the same image. |
+| Windows 11 x64 | Run `BouBou-Setup.exe` as your regular user. | PowerShell runs Setup silently. |
+| Linux x86-64 with glibc (tested from 2.35) | Extract the archive and open BouBou, or open **BouBou Installer** after installing the deb or rpm. | Run Bash without sudo. Install curl or wget, GNU tar, gzip and sha256sum. |
 
-Use only commands generated for a signed release. Each command checks the exact download and rechecks the offer before opening it. If the offer changes or expires, get a fresh command. This repository contains the [command generator](packaging/commands.py). The [release channel](https://github.com/runboubou/boubou/issues/1284) must authorize an installation before it can start. A local package check does not authorize a release.
+A new install or update needs internet access. If the installer is out of date, get a fresh download or command. An installed copy can start offline.
 
 ## First use
 
-Open BouBou to approve an app’s request. Review the app name and download size. For direct use, try `boubou list` or [run a model](../cli/README.md). A direct run can download the selected files without starting a server. Use [`boubou serve`](../server/README.md#start-a-local-server) to host the API yourself.
+Run `boubou list` or [try a model](../cli/README.md). To approve an app’s download, open BouBou from the Mac menu bar, Windows tray or Linux Applications menu. [Game Link](../game-link/README.md) supports Mac and Windows.
 
-- **Mac.** Look for BouBou in the menu bar. The installer reuses the installed copy in `/Applications` or `~/Applications`. If the installed copy is read-only, it can still launch. Ask the administrator who manages that copy to run the installer for repairs. If the command is missing from a new zsh login shell, choose **More → Add boubou to PATH…**. This adds `~/.local/bin` to `~/.zprofile`.
-- **Windows.** Look in the system tray. Setup puts the programs in `%LOCALAPPDATA%\BouBouApp\current`. Only the launcher directory `%LOCALAPPDATA%\BouBou\bin` goes on the user PATH.
-- **Linux.** Open BouBou from Applications. The GTK 3 panel can close while the service keeps working. Without a panel the API can check existing files. Use `boubou pull` to stage missing files. The command and user service point to `~/.local/opt/boubou/boubou`. The installer can add `~/.local/bin` to Bash startup files. Without a systemd user manager, start the API with `boubou serve` or open the panel.
+- **Mac.** BouBou uses `~/Applications` or `/Applications`. If zsh cannot find the command, choose **More → Add boubou to PATH…** and open a new terminal.
+- **Windows.** Setup adds `%LOCALAPPDATA%\BouBou\bin` to your user PATH. Text generation needs a supported NVIDIA GPU.
+- **Linux.** Use a writable local home that supports execution and file locks. Desktop needs GTK 3. The CLI and service work without a display. Without a systemd user session, open BouBou or run [`boubou serve`](../server/README.md#start-a-local-server).
 
-The pasted command updates the current terminal too. If another command has the same name, use the full path printed by the installer. BouBou leaves existing aliases and other programs in place.
+On Mac and Linux, the installer can add `~/.local/bin` to your shell profile. If another command takes precedence, use the full path printed by the installer.
 
 ## Repair or remove
 
-Open the installer again to repair or change versions. Finish active work and stop any manual server using the installation before trying again. A working installation can start offline. Keep [models and service credentials](../cli/README.md#model-storage) separate when making a backup.
+Finish active tasks and stop any manual server using the installation. Run the latest installer to repair or update. An administrator must change a protected Mac copy.
 
-Use **More → Uninstall BouBou…** on Mac or Linux, or **Installed apps** on Windows. On Linux you can also run `boubou --uninstall`. Models stay by default. Use `boubou --uninstall --remove-models` to remove managed models too. Removing the separate Linux **BouBou Installer** package only removes the installer.
+Uninstall from **More** on Mac or Linux, or **Installed apps** on Windows. [Models](../cli/README.md#model-storage) stay by default.
 
-Keep personal files outside the program folder. Windows refuses removal if it cannot identify the contents. Move any files you added out of `%LOCALAPPDATA%\BouBouApp` and retry. If the installation is damaged, run Setup again. When replacing an unrecognized tree, Setup saves it in `%LOCALAPPDATA%\BouBou\incomplete-*`. Linux leaves unverified files in `~/.local/opt/boubou/releases`.
-
-## Check a package
-
-Build the [Mac app](packaging/macos/stage.py), [Windows Setup](packaging/windows/release.py) or [Linux archive](packaging/linux/stage.py) with the workspace version. Distributable builds need `BOUBOU_RELEASE_KEY`, the unpadded Base64url encoding of the 32-byte Ed25519 public key. Keep signing keys outside the build.
-
-On Mac, [sign the staged app](packaging/macos/package.py) before testing it. For a local packaging check, build without `BOUBOU_RELEASE_KEY` and use `--ad-hoc`. A distribution build requires Developer ID signing and notarization.
-
-Run `BouBou --setup-check` from the Mac bundle’s `Contents/MacOS` or the extracted Linux directory. On Windows, Setup runs `boubou-desktop.exe --setup-check VERSION` and checks the matching CLI. These checks start a temporary API and probe the workers without downloading models. For Linux, inspect `linux-x64.json` for the loader, libraries and symbol versions used by each program. [Native wrappers](packaging/linux/wrappers.py) take that same extracted directory.
+- **Windows.** Move personal files out of `%LOCALAPPDATA%\BouBouApp` before removal. If Setup cannot identify this folder, close BouBou, rename the folder and retry. If an update finds extra files, check `%LOCALAPPDATA%\BouBou\incomplete-*` for the saved copy.
+- **Linux.** Run `boubou --uninstall` to remove the app. Add `--remove-models` to delete managed models too. Removing the deb or rpm removes only the installer.

@@ -4,10 +4,7 @@
 use super::bundle::{self, cli, executable, programs};
 use crate::{unix, unix_data, unix_path};
 use anyhow::{Context, Result, ensure};
-use boubou_desktop::{
-    Action, Menu, Page, Row,
-    install::{VERSION, authorize},
-};
+use boubou_desktop::{Action, Menu, Page, Row, install::VERSION};
 use boubou_runtime::{activity::Activity, installation, models::cache::account_root, sha256};
 use std::{
     env,
@@ -28,13 +25,7 @@ unsafe extern "C" {
 pub(super) fn report(error: &anyhow::Error, silent: bool) {
     eprintln!("BouBou: {error:#}");
     if !silent {
-        let text = if error.is::<unix::Busy>()
-            || [unix::REGULAR, unix::VERIFY].contains(&error.to_string().as_str())
-        {
-            error.to_string()
-        } else {
-            format!("{} {error:#}", unix::FAILED)
-        };
+        let text = unix::message(error);
         // SAFETY: shown from the main thread, outside the active menu callbacks.
         unsafe { bou_error(CString::new(text).unwrap_or_default().as_ptr()) };
     }
@@ -107,7 +98,7 @@ fn open(bundle: &Path, silent: bool) -> Result<()> {
 
 fn check(app: &Path) -> Result<String> {
     let program = executable(app);
-    authorize(&program).context(unix::VERIFY)?;
+    unix::authorize(&program)?;
     unix::run(&program, "--setup-check")?;
     sha256(File::open(program)?)
 }
@@ -159,7 +150,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
                             version == own,
                             "Open the installed BouBou to verify this newer version."
                         );
-                        authorize(&executable(app)).context(unix::VERIFY)?;
+                        unix::authorize(&executable(app))?;
                         remember(data, app, &hash, None)?;
                     }
                     return launch(true);
@@ -191,7 +182,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
             "BouBou changed during installation."
         );
     }
-    authorize(&executable(&staged)).context(unix::VERIFY)?;
+    unix::authorize(&executable(&staged))?;
     let mut stopped = false;
     let owner = if exists {
         Some(match unix::reserve(&executable(app)) {

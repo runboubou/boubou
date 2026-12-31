@@ -14,6 +14,18 @@ use std::{
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DOWNLOAD: &str =
+    "This installer is out of date. Download the latest version at runboubou.com/download.";
+
+/// A valid release offer excludes this installer. Retrying the same file won't help.
+#[derive(Debug)]
+pub struct Unavailable;
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DOWNLOAD)
+    }
+}
 
 /// A debug-only Velopack recovery test deliberately has no workers or signing
 /// service. Neither an installed setting nor an invocation can select it.
@@ -144,7 +156,7 @@ fn verify(bytes: &[u8], key: &[u8], hash: &str, now: u64, data: &Path) -> Result
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => remember(&record, &current)?,
         Err(e) => return Err(e.into()),
     }
-    let artifact = offer.artifacts.get(TARGET).context("Download withdrawn")?;
+    let artifact = offer.artifacts.get(TARGET).context(Unavailable)?;
     ensure!(
         offer.version == VERSION
             && artifact.payload_sha256 == hash
@@ -153,7 +165,7 @@ fn verify(bytes: &[u8], key: &[u8], hash: &str, now: u64, data: &Path) -> Result
                 .withdrawn
                 .iter()
                 .any(|h| h == hash || h == &artifact.sha256),
-        "This build is not available for installation"
+        Unavailable
     );
     Ok(())
 }
@@ -179,9 +191,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let key = Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
         let hash = "ab".repeat(32);
-        let sign = |sequence: u64, withdrawn: bool| {
+        let sign = |sequence: u64, version: &str, withdrawn: bool| {
             let offer = json!({
-                "version": VERSION, "expires": 100, "sequence": sequence,
+                "version": version, "expires": 100, "sequence": sequence,
                 "artifacts": { (TARGET): { "sha256": hash, "payload_sha256": hash } },
                 "withdrawn": if withdrawn { vec![&hash] } else { vec![] }
             })
@@ -197,15 +209,23 @@ mod tests {
                 dir.path(),
             )
         };
-        let original = sign(1, false);
-        assert!(verify(original.as_bytes(), &[0; 32], &hash, 1, dir.path()).is_err());
-        assert!(check(&original, &hash, 100).is_err());
-        assert!(check(&original, "different", 1).is_err());
+        let unavailable = |result: Result<()>| result.unwrap_err().is::<Unavailable>();
+        let original = sign(1, VERSION, false);
+        assert!(!unavailable(verify(
+            original.as_bytes(),
+            &[0; 32],
+            &hash,
+            1,
+            dir.path()
+        )));
+        assert!(!unavailable(check(&original, &hash, 100)));
+        assert!(unavailable(check(&original, "different", 1)));
         check(&original, &hash, 1)?;
         check(&original, &hash, 2)?;
-        assert!(check(&sign(2, true), &hash, 3).is_err());
-        assert!(check(&original, &hash, 4).is_err());
-        assert!(check(&sign(2, false), &hash, 4).is_err());
-        check(&sign(3, false), &hash, 5)
+        assert!(unavailable(check(&sign(2, VERSION, true), &hash, 3)));
+        assert!(!unavailable(check(&original, &hash, 4)));
+        assert!(!unavailable(check(&sign(2, VERSION, false), &hash, 4)));
+        assert!(unavailable(check(&sign(3, "99.0.0", false), &hash, 5)));
+        check(&sign(4, VERSION, false), &hash, 6)
     }
 }

@@ -1,15 +1,7 @@
 # Security
 
-Please report vulnerabilities privately through
-[GitHub's private reporting](https://github.com/runboubou/boubou/security/advisories/new),
-not in a public issue.
+[Report vulnerabilities privately on GitHub](https://github.com/runboubou/boubou/security/advisories/new). Scope includes download verification, cached files, native binaries, bundled runtimes and audio helpers.
 
-Boubou downloads and runs model servers and native binaries, so issues in
-download verification, cache handling, the bundled runtimes or the audio helper
-are in scope.
+Include the BouBou version or commit, OS version, relevant model ID, impact and minimal reproduction steps. Omit recordings, transcripts and personal data.
 
-Include the Boubou version or commit, your macOS version, the model ID, the
-impact and the smallest steps that reproduce it. Leave out recordings,
-transcripts and personal data.
-
-Fixes go into `main` and the next release. Older versions are not patched.
+Fixes go into `main` and the next release. Older versions receive no patches.

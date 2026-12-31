@@ -156,16 +156,17 @@ impl Request<'_, '_> {
                         command += &format!(" --voice \"{}\"", binding.voice());
                     }
                 }
-                let panel = if self.runtime().is_desktop()
-                    && !self.runtime().activity.controls_available()
-                {
-                    "Open BouBou in Applications to approve downloads, then check again. Or use the terminal. "
+                // The panel can connect during this check and replace the check route.
+                let message = if self.runtime().is_desktop() {
+                    format!(
+                        "Open BouBou in Applications. Read /v1/capabilities again and send the model name or original pin to the advertised prepare route. Or run `{command}`{voice}."
+                    )
                 } else {
-                    ""
+                    format!(
+                        "Use the service account and its BOUBOU_HOME or --cache-dir. Run `{command}`{voice}. Check again."
+                    )
                 };
-                cause["message"] = format!(
-                    "{panel}Use the service account and its BOUBOU_HOME or --cache-dir. Run `{command}`{voice}. Check again."
-                ).into();
+                cause["message"] = message.into();
             }
             return self.send(client, status, json!({"error": cause}));
         }

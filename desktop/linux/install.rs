@@ -3,7 +3,7 @@
 use super::{control, integration, inventory::Inventory};
 use crate::{unix, unix_data, unix_path};
 use anyhow::{Context, Result, ensure};
-use boubou_desktop::install::{VERSION, authorize};
+use boubou_desktop::install::VERSION;
 use boubou_runtime::models::cache::account_root;
 use std::{
     env,
@@ -147,13 +147,13 @@ pub(super) fn activate(home: &Path, source: &Path, graphical: bool) -> Result<bo
     // their executables disappears. A trial takes the same host lock.
     unix::reserve(stage.path())?;
     let inventory = stage.path().join("inventory.json");
-    authorize(&inventory).context(unix::VERIFY)?;
+    unix::authorize(&inventory)?;
     unix::run(&stage.path().join("BouBou"), "--setup-check")?;
     // Do not overwrite a foreign previous entry or drop a working backup.
     selected(&base, "previous", None)?;
     let mut pins = vec![unix::reserve(&releases)?];
     // All fallible staging is complete before the old API is asked to stop.
-    authorize(&inventory).context(unix::VERIFY)?;
+    unix::authorize(&inventory)?;
     let mut restart = false;
     let mut backup = false;
     if let Some((folder, active)) = &installed {
