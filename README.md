@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://runboubou.com/"><img src="assets/toucan-download.webp" width="120" alt="The BouBou toucan in headphones perched on a computer" /></a>
+  <a href="https://runboubou.com/"><img src="assets/boubou-logo.png" width="96" height="96" alt="BouBou toucan" /></a>
 </p>
 
 <h1 align="center">BouBou</h1>
