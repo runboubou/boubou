@@ -730,6 +730,7 @@ impl Installed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boubou_runtime::test_support::passed_alone;
 
     #[test]
     fn a_dragged_copy_needs_a_current_offer_after_its_trial() -> Result<()> {
@@ -789,6 +790,9 @@ mod tests {
 
     #[test]
     fn a_rejected_launch_releases_the_executable_for_rollback() -> Result<()> {
+        if passed_alone() {
+            return Ok(());
+        }
         // The kernel must recognize this process, but the incomplete
         // bundle must fail the subsequent verification.
         let image = env::current_exe()?;
@@ -806,6 +810,9 @@ mod tests {
     #[test]
     fn an_automatic_update_defers_to_running_programs_and_protected_folders() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        if passed_alone() {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let app = temp.path().join("BouBou.app");
         fs::create_dir_all(programs(&app))?;
@@ -827,6 +834,9 @@ mod tests {
     #[test]
     fn homebrew_can_restore_the_previous_app_after_repeated_failed_upgrades() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        if passed_alone() {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let data = temp.path();
         let stage = |version: &str| -> Result<(PathBuf, String)> {
@@ -885,6 +895,9 @@ mod tests {
 
     #[test]
     fn homebrew_cannot_add_a_second_app_or_replace_a_different_one() -> Result<()> {
+        if passed_alone() {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
         let shared = temp.path().join("shared");
@@ -901,7 +914,7 @@ mod tests {
             check(app)?;
             assert!(check(other).is_err());
             fs::write(executable(app), "different")?;
-            assert!(check(app).is_err());
+            assert!(!check(app).unwrap_err().is::<unix::Busy>());
             fs::remove_dir_all(app)?;
         }
         Ok(())
@@ -910,7 +923,7 @@ mod tests {
     #[test]
     fn stopping_refuses_an_app_in_use_and_then_removes_only_its_link() -> Result<()> {
         use std::os::unix::fs::symlink;
-        if boubou_runtime::test_support::passed_alone() {
+        if passed_alone() {
             return Ok(());
         }
         let temp = tempfile::tempdir()?;

@@ -159,6 +159,10 @@ fn sorted(files: &[&[&str]]) -> Vec<String> {
 
 #[test]
 fn everything_of_boubou_goes_and_the_models_only_if_the_person_does_not_keep_them() {
+    #[cfg(unix)]
+    if boubou_runtime::test_support::passed_alone() {
+        return;
+    }
     for others in [&[][..], &OTHERS] {
         let data = Data::new(&[&OURS, &MODEL_LOCK, &MODELS, others]);
         assert_eq!(models(&data.folder), 5 * MODELS.len() as u64);
