@@ -15,6 +15,7 @@ on:
     secrets:
       STAGE_ACCESS_KEY_ID: {required: true}
       STAGE_SECRET_ACCESS_KEY: {required: true}
+      CUDA_CACHE_KEY: {required: true}
       AZURE_CLIENT_ID: {required: true}
       AZURE_TENANT_ID: {required: true}
       AZURE_SUBSCRIPTION_ID: {required: true}
@@ -319,7 +320,11 @@ jobs:
     needs: tag
     environment: release-build
     runs-on: windows-2025
-    timeout-minutes: 120
+    # A new CUDA toolkit or MSVC build still needs a complete compile.
+    timeout-minutes: 240
+    env:
+      CCACHE_DIR: ${{ github.workspace }}\cuda-cache
+      CCACHE_MAXSIZE: 1G
     outputs:
       transfer: ${{ steps.send.outputs.digest }}
     steps:
@@ -330,6 +335,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - name: Restore authenticated CUDA objects
+        continue-on-error: true
+        timeout-minutes: 3
+        env: &cuda-cache
+          AWS_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: ${{ vars.R2_ENDPOINT }}
+          STAGE_BUCKET: ${{ vars.STAGE_BUCKET }}
+          CUDA_CACHE_KEY: ${{ secrets.CUDA_CACHE_KEY }}
+        run: python -B .github/scripts/windows_cuda_cache.py restore
       - name: Build the native workers against the pinned CUDA toolkit
         shell: pwsh
         run: |
@@ -340,6 +355,11 @@ jobs:
         id: send
         env: *stage
         run: python -B .github/scripts/release_store.py put plan tree policy.json sign.txt
+      - name: Save CUDA objects for subsequent releases
+        continue-on-error: true
+        timeout-minutes: 3
+        env: *cuda-cache
+        run: python -B .github/scripts/windows_cuda_cache.py save
 
   sign-runtime:
     needs: runtime

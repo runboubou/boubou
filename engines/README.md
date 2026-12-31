@@ -66,8 +66,9 @@ Copy-Item target/x86_64-pc-windows-msvc/release/boubou.exe workers/tree/
 ./workers/tree/boubou.exe list
 ```
 
-Use a new output directory. The build fetches pinned NVIDIA CUDA 12.8.1 components into a
-temporary directory. It does not change the system toolkit or install a driver. For CPU,
+Use a new output directory. The build temporarily extracts pinned NVIDIA CUDA 12.8.1 components
+and ccache under `target`. Repeat builds reuse matching CUDA objects there. The build does not
+change the system toolkit or install a driver. For CPU,
 omit both `--cuda` flags and the Cargo feature. Keep the host and workers from the same build together.
 Run `./workers/tree/boubou.exe pull <model>` for [each requested model](../server/README.md#prepare-models) before using `serve`.
 
