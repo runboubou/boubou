@@ -1,10 +1,25 @@
 name: Windows installer
 
-# Build and verify one signed Setup containing the desktop, CLI, launcher and native workers from an existing v<version> tag.
-# It publishes nothing. Start it with `gh workflow run windows-installer.yml --ref v<version>`.
+# Build and verify one signed Setup containing the desktop, CLI, launcher and native workers for a published release.
+# It publishes nothing. The caller must run on that release's event and grant `id-token: write` for the signing jobs.
 # Only the three signing jobs can reach the certificate, and they build nothing.
+# Jobs hand files over through the private stage, because artifacts of a public repository are public.
 on:
-  workflow_dispatch:
+  workflow_call:
+    inputs:
+      public_key:
+        type: string
+        required: true
+    secrets:
+      STAGE_ACCESS_KEY_ID: {required: true}
+      STAGE_SECRET_ACCESS_KEY: {required: true}
+      AZURE_CLIENT_ID: {required: true}
+      AZURE_TENANT_ID: {required: true}
+      AZURE_SUBSCRIPTION_ID: {required: true}
+    outputs:
+      bundle:
+        description: Digest of the staged archive with only BouBou-Setup.exe and windows-signatures.json
+        value: ${{ jobs.check.outputs.bundle }}
 
 permissions:
   contents: read
@@ -14,6 +29,7 @@ concurrency:
   group: windows-installer-${{ github.ref }}
 
 env:
+  RUSTUP_TOOLCHAIN: "1.101.0"
   TARGET: x86_64-pc-windows-msvc
   # Players get only BouBou-Setup.exe.
   DOWNLOADS: https://dl.runboubou.com/windows
@@ -24,22 +40,18 @@ defaults:
 
 jobs:
   tag:
-    if: github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.repository == 'runboubou/boubou' && github.event_name == 'release' &&
+      github.event.action == 'published' && !github.event.release.prerelease &&
+      github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Require the version's tag and passing Quality on main
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          git merge-base --is-ancestor HEAD origin/main
-          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$(git rev-parse HEAD)&status=success" --jq '.total_count' | grep -Eq '^[1-9]'
       - name: Require the real Windows models to have passed on these files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -76,45 +88,38 @@ jobs:
   # Bind both hosts to this run's verified, signed native files, in one build with the same receipt and features.
   desktop:
     needs: check-runtime
+    environment: release-build
     runs-on: windows-2025
     timeout-minutes: 35
     outputs:
-      sha256: ${{ steps.build.outputs.sha256 }}
+      transfer: ${{ steps.send.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - name: Build the desktop, CLI and launcher and collect their license texts
-        id: build
         env:
           BOUBOU_WINDOWS_WORKERS_SHA256: ${{ needs.check-runtime.outputs.receipt }}
         run: |
           set -euo pipefail
           test "${#BOUBOU_WINDOWS_WORKERS_SHA256}" -eq 64
-          rustup toolchain install stable --profile minimal --target "$TARGET"
-          rustup default stable
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
           cargo build --locked --release --target "$TARGET" --features boubou-runtime/cuda \
             --bin boubou-desktop --bin boubou --bin boubou-launcher
           mv "target/$TARGET/release/"{boubou-desktop,boubou,boubou-launcher}.exe .
-          python -B desktop/packaging/windows/licenses.py build licenses
-          tar -cf licenses.tar licenses
-          sha256sum boubou-desktop.exe boubou.exe boubou-launcher.exe licenses.tar > SHA256SUMS
-          echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-desktop
-          path: |
-            boubou-desktop.exe
-            boubou.exe
-            boubou-launcher.exe
-            licenses.tar
-            SHA256SUMS
-          retention-days: 3
-          if-no-files-found: error
-          overwrite: true
+          python -B desktop/packaging/windows/licenses.py licenses
+      - name: Send the programs and their license texts
+        id: send
+        env: &stage
+          AWS_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: ${{ vars.R2_ENDPOINT }}
+          STAGE_BUCKET: ${{ vars.STAGE_BUCKET }}
+        run: python -B .github/scripts/release_store.py put . boubou-desktop.exe boubou.exe boubou-launcher.exe licenses
 
   # Velopack signs our three programs, the updater and its launcher stub before it packs them, and then its own Setup.
   pack:
@@ -126,47 +131,33 @@ jobs:
       contents: read
       id-token: write # Azure sign-in
     outputs:
-      setup: ${{ steps.pack.outputs.setup }}
-      package: ${{ steps.pack.outputs.package }}
+      transfer: ${{ steps.send.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-desktop
-          path: input
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-runtime
+      - name: Receive the programs and the signed workers
+        env: *stage
+        run: |
+          python -B .github/scripts/release_store.py get "${{ needs.desktop.outputs.transfer }}" input
+          python -B .github/scripts/release_store.py get "${{ needs.sign-runtime.outputs.transfer }}" .
       - name: Verify the signed workers against the receipt of both hosts
         env:
-          SIGNED: ${{ needs.sign-runtime.outputs.sha256 }}
           RECEIPT: ${{ needs.check-runtime.outputs.receipt }}
         run: |
           set -euo pipefail
-          echo "$SIGNED  runtime-signed.tar" | sha256sum -c -
-          tar -xf runtime-signed.tar
           python -B desktop/packaging/windows/runtime.py receipt tree --cuda
           echo "$RECEIPT  tree/BUILD.json" | sha256sum -c -
-      - name: Check that this run built the programs and their license texts
-        env:
-          SHA256: ${{ needs.desktop.outputs.sha256 }}
-        run: |
-          set -euo pipefail
-          echo "$SHA256  input/SHA256SUMS" | sha256sum -c -
-          (cd input && sha256sum -c SHA256SUMS)
-          python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Sign and pack the programs
-        id: pack
         env:
           ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
@@ -181,55 +172,47 @@ jobs:
               "SharedTokenCacheCredential", "VisualStudioCredential", "VisualStudioCodeCredential",
               "AzurePowerShellCredential", "AzureDeveloperCliCredential", "InteractiveBrowserCredential"]
           }' > metadata.json
-          python -B desktop/packaging/windows/release.py --workers tree pack input "$RUNNER_TEMP/licenses" packed \
+          python -B desktop/packaging/windows/release.py --workers tree pack input input/licenses packed \
             --azure metadata.json
-          echo "setup=$(sha256sum packed/*-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "package=$(sha256sum packed/*-full.nupkg | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-packed
-          path: packed
-          retention-days: 3
-          if-no-files-found: error
-          overwrite: true
+      - name: Send Velopack's signed Setup and package
+        id: send
+        env: *stage
+        run: python -B .github/scripts/release_store.py put . packed
 
   # BouBou Setup carries Velopack's signed Setup, so it can only be compiled now.
   setup:
     needs: pack
+    environment: release-build
     runs-on: windows-2025
     timeout-minutes: 25
     outputs:
-      sha256: ${{ steps.build.outputs.sha256 }}
+      transfer: ${{ steps.send.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          name: windows-packed
-          path: packed
+          python-version: '3.11'
+      - name: Receive Velopack's signed Setup and package
+        env: *stage
+        run: python -B .github/scripts/release_store.py get "${{ needs.pack.outputs.transfer }}" .
       - name: Build BouBou Setup
-        id: build
         env:
-          SHA256: ${{ needs.pack.outputs.setup }}
-          BOUBOU_RELEASE_KEY: ${{ vars.BOUBOU_RELEASE_KEY }}
+          BOUBOU_RELEASE_KEY: ${{ inputs.public_key }}
         run: |
           set -euo pipefail
+          : "${BOUBOU_RELEASE_KEY:?}"
           velopack=$(echo packed/*-Setup.exe)
-          echo "$SHA256  $velopack" | sha256sum -c -
-          rustup toolchain install stable --profile minimal --target "$TARGET"
-          rustup default stable
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
           BOUBOU_VELOPACK_SETUP=$(cygpath -w "$PWD/$velopack") \
             cargo build --locked --release --target "$TARGET" --bin boubou-setup
           mv "target/$TARGET/release/boubou-setup.exe" BouBou-Setup.exe
-          echo "sha256=$(sha256sum BouBou-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-setup-unsigned
-          path: BouBou-Setup.exe
-          retention-days: 3
-          if-no-files-found: error
-          overwrite: true
+      - name: Send the unsigned BouBou Setup
+        id: send
+        env: *stage
+        run: python -B .github/scripts/release_store.py put . BouBou-Setup.exe
 
   sign:
     needs: setup
@@ -237,17 +220,24 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     permissions:
+      contents: read
       id-token: write # Azure sign-in
     outputs:
       sha256: ${{ steps.digest.outputs.sha256 }}
+      transfer: ${{ steps.send.outputs.digest }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: windows-setup-unsigned
-      - name: Check that this run built BouBou Setup
-        env:
-          SHA256: ${{ needs.setup.outputs.sha256 }}
-        run: echo "$SHA256  BouBou-Setup.exe" | sha256sum -c -
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release_store.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Receive the unsigned BouBou Setup
+        env: *stage
+        run: python -B .github/scripts/release_store.py get "${{ needs.setup.outputs.transfer }}" .
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -264,85 +254,73 @@ jobs:
       - name: Record the signed digest
         id: digest
         run: echo "sha256=$(sha256sum BouBou-Setup.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-setup
-          path: BouBou-Setup.exe
-          if-no-files-found: error
-          overwrite: true
+      - name: Send the signed BouBou Setup
+        id: send
+        env: *stage
+        run: python -B .github/scripts/release_store.py put . --reserve BouBou-Setup.exe
 
   check:
     needs: [desktop, pack, sign, sign-runtime, check-runtime]
+    environment: release-build
     runs-on: windows-2025
     timeout-minutes: 15
+    outputs:
+      bundle: ${{ steps.send.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-packed
-          path: packed
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-setup
-          path: setup
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-desktop
-          path: input
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-runtime
+      - name: Receive everything that was signed and its inputs
+        env: *stage
+        run: |
+          python -B .github/scripts/release_store.py get "${{ needs.pack.outputs.transfer }}" .
+          python -B .github/scripts/release_store.py get "${{ needs.sign.outputs.transfer }}" setup
+          python -B .github/scripts/release_store.py get "${{ needs.desktop.outputs.transfer }}" input
+          python -B .github/scripts/release_store.py get "${{ needs.sign-runtime.outputs.transfer }}" .
       - name: Verify the signed workers against the receipt of both hosts
         env:
-          SIGNED: ${{ needs.sign-runtime.outputs.sha256 }}
           RECEIPT: ${{ needs.check-runtime.outputs.receipt }}
         run: |
           set -euo pipefail
-          echo "$SIGNED  runtime-signed.tar" | sha256sum -c -
-          tar -xf runtime-signed.tar
           python -B desktop/packaging/windows/runtime.py receipt tree --cuda
           echo "$RECEIPT  tree/BUILD.json" | sha256sum -c -
       - name: Verify every signed file on a machine that cannot sign
         env:
           SETUP: ${{ needs.sign.outputs.sha256 }}
-          VELOPACK: ${{ needs.pack.outputs.setup }}
-          PACKAGE: ${{ needs.pack.outputs.package }}
-          INPUT: ${{ needs.desktop.outputs.sha256 }}
         run: |
           set -euo pipefail
-          echo "$INPUT  input/SHA256SUMS" | sha256sum -c -
-          (cd input && sha256sum -c SHA256SUMS)
-          python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
           echo "$SETUP  setup/BouBou-Setup.exe" | sha256sum -c -
-          echo "$VELOPACK  $(echo packed/*-Setup.exe)" | sha256sum -c -
-          echo "$PACKAGE  $(echo packed/*-full.nupkg)" | sha256sum -c -
           python -B desktop/packaging/windows/release.py --workers tree lay-out setup/BouBou-Setup.exe packed input \
-            "$RUNNER_TEMP/licenses" layout
+            input/licenses layout
           python -B desktop/packaging/windows/verify_signatures.py --root layout/tree --policy layout/policy.json \
             --source-commit "$(git rev-parse HEAD)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --output windows-signatures.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-signatures
-          path: windows-signatures.json
-          if-no-files-found: error
-          overwrite: true
+          python -B desktop/packaging/windows/public_files.py setup \
+            --target "$DOWNLOADS/${GITHUB_REF_NAME#v}/BouBou-Setup.exe" \
+            --signatures windows-signatures.json --approved "BouBou-Setup.exe=$SETUP" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Send only the verified outer Setup and its inventory
+        id: send
+        env: *stage
+        run: |
+          mv windows-signatures.json setup/
+          python -B .github/scripts/release_store.py put setup BouBou-Setup.exe windows-signatures.json
 
   # The signing job receives only the declared native programs and libraries.
   runtime:
     needs: tag
+    environment: release-build
     runs-on: windows-2025
     timeout-minutes: 120
     outputs:
-      sha256: ${{ steps.plan.outputs.sha256 }}
+      transfer: ${{ steps.send.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -351,22 +329,12 @@ jobs:
         shell: pwsh
         run: |
           . ./.github/scripts/windows_toolchain.ps1
-          rustup toolchain install stable --profile minimal --target $env:TARGET
-          rustup default stable
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:TARGET
           python -B desktop/packaging/windows/runtime.py build plan --release --cuda
-      - name: Record the signing inputs
-        id: plan
-        run: |
-          set -euo pipefail
-          tar -cf runtime.tar -C plan .
-          echo "sha256=$(sha256sum runtime.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-runtime-unsigned
-          path: runtime.tar
-          retention-days: 3
-          if-no-files-found: error
-          overwrite: true
+      - name: Send the signing inputs
+        id: send
+        env: *stage
+        run: python -B .github/scripts/release_store.py put plan tree policy.json sign.txt
 
   sign-runtime:
     needs: runtime
@@ -374,21 +342,23 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 45
     permissions:
+      contents: read
       id-token: write # Azure sign-in
     outputs:
-      sha256: ${{ steps.digest.outputs.sha256 }}
+      transfer: ${{ steps.send.outputs.digest }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: windows-runtime-unsigned
-      - name: Check that this run built the runtime
-        env:
-          SHA256: ${{ needs.runtime.outputs.sha256 }}
-        run: |
-          set -euo pipefail
-          echo "$SHA256  runtime.tar" | sha256sum -c -
-          mkdir runtime
-          tar -xf runtime.tar -C runtime
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release_store.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Receive the signing inputs
+        env: *stage
+        run: python -B .github/scripts/release_store.py get "${{ needs.runtime.outputs.transfer }}" runtime
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -403,21 +373,14 @@ jobs:
           description: BouBou
           exclude-environment-credential: true
           timeout: 1800
-      - name: Record the signed digest
-        id: digest
-        run: |
-          set -euo pipefail
-          tar -cf runtime-signed.tar -C runtime tree
-          echo "sha256=$(sha256sum runtime-signed.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-runtime
-          path: runtime-signed.tar
-          if-no-files-found: error
-          overwrite: true
+      - name: Send the signed workers
+        id: send
+        env: *stage
+        run: python -B .github/scripts/release_store.py put runtime tree
 
   check-runtime:
     needs: [runtime, sign-runtime]
+    environment: release-build
     runs-on: windows-2025
     timeout-minutes: 30
     outputs:
@@ -425,68 +388,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-runtime-unsigned
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-runtime
+      - name: Receive the unsigned and signed workers
+        env: *stage
+        run: |
+          python -B .github/scripts/release_store.py get "${{ needs.runtime.outputs.transfer }}" plan
+          python -B .github/scripts/release_store.py get "${{ needs.sign-runtime.outputs.transfer }}" signed
       - name: Verify every file against the unsigned build
         id: check
-        env:
-          UNSIGNED: ${{ needs.runtime.outputs.sha256 }}
-          SIGNED: ${{ needs.sign-runtime.outputs.sha256 }}
         run: |
           set -euo pipefail
-          echo "$UNSIGNED  runtime.tar" | sha256sum -c -
-          echo "$SIGNED  runtime-signed.tar" | sha256sum -c -
-          mkdir plan signed
-          tar -xf runtime.tar -C plan
-          tar -xf runtime-signed.tar -C signed
           python -B desktop/packaging/windows/runtime.py compare plan signed/tree --cuda
           python -B desktop/packaging/windows/verify_signatures.py --root signed/tree --policy plan/policy.json \
             --source-commit "$(git rev-parse HEAD)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --output windows-runtime-signatures.json
           python -B desktop/packaging/windows/runtime.py receipt signed/tree --cuda
           echo "receipt=$(sha256sum signed/tree/BUILD.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-runtime-signatures
-          path: windows-runtime-signatures.json
-          if-no-files-found: error
-          overwrite: true
-
-  # Rehearses the choice of public files with the exact bytes of this run. A job that publishes must run this check
-  # on everything that the version's folder will hold, and on the address that the player's page is about to use.
-  public:
-    needs: [sign, check]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-setup
-          path: public
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-signatures
-          path: evidence
-      - name: Check that players would get only the verified BouBou Setup
-        env:
-          SETUP: ${{ needs.sign.outputs.sha256 }}
-        run: |
-          set -euo pipefail
-          python -B desktop/packaging/windows/public_files.py public \
-            --target "$DOWNLOADS/${GITHUB_REF_NAME#v}/BouBou-Setup.exe" \
-            --signatures evidence/windows-signatures.json \
-            --approved "BouBou-Setup.exe=$SETUP" | tee -a "$GITHUB_STEP_SUMMARY"

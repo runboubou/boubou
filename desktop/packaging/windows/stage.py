@@ -174,6 +174,7 @@ def verify_candidate(path, version, texts, inputs=None, native=()):
     """`texts` is the folder that licenses.py wrote.
 
     `inputs` has the digests of BouBou's programs. Without it, the executables are signed, so theirs are others."""
+    licenses.verify(texts)
     # Velopack installs `lib/app` as `current`.
     installed_texts = {f"licenses/{path.relative_to(texts).as_posix()}": path
                        for path in texts.rglob("*") if path.is_file()}

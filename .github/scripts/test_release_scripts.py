@@ -1,39 +1,16 @@
-"""The scripts that check a release's files and attach them, with a stand-in for gh."""
+"""Check native CLI archives and the Windows speech prerequisite."""
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 import textwrap
-import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 MAC, LINUX = "boubou-1.2.3-beta.4-darwin-arm64.tar.gz", "boubou-1.2.3-beta.4-linux-x64.tar.gz"
-RECEIPT, INSTALLER = "macos-arm64.json", "BouBou.dmg"
-# It keeps the release in release.json and lists every change in calls.
-GH = f"""#!{sys.executable}
-import hashlib, json, pathlib, sys
-state, calls = pathlib.Path("release.json"), pathlib.Path("calls")
-command, tag, *args = sys.argv[2:]
-files = [a for a in args if a.startswith("release/")]
-assets = [{{"name": pathlib.Path(f).name, "digest": "sha256:" + hashlib.sha256(pathlib.Path(f).read_bytes()).hexdigest()}}
-          for f in files]
-if command == "view":
-    sys.exit(print(state.read_text()) if state.exists() else 1)
-calls.open("a").write(" ".join([command, tag, *args]) + "\\n")
-if command == "create":
-    release = {{"isDraft": "--draft" in args, "assets": assets}}
-else:
-    release = json.loads(state.read_text())
-    release["assets"] += assets
-    release["isDraft"] = release["isDraft"] and "--draft=false" not in args
-state.write_text(json.dumps(release))
-"""
 
 
 def digest(data):
@@ -71,125 +48,6 @@ class Archives(unittest.TestCase):
         self.assertNotEqual(self.check(), 0)
         (self.folder / MAC).unlink()
         self.assertNotEqual(self.check(), 0)
-
-
-class Publish(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.work = Path(temporary.name)
-        for folder in ("bin", "release"):
-            (self.work / folder).mkdir()
-        (self.work / "bin/gh").write_text(GH)
-        (self.work / "bin/gh").chmod(0o755)
-        for name in (RECEIPT, INSTALLER):
-            (self.work / "release" / name).write_bytes(name.encode())
-
-    def publish(self, tag="v1.2.3-beta.4"):
-        """Whether it succeeded, and what it changed."""
-        (self.work / "calls").write_text("")
-        result = subprocess.run(
-            ["bash", ROOT / ".github/scripts/publish_release.sh", f"release/{RECEIPT}", f"release/{INSTALLER}"],
-            cwd=self.work,
-            env={"PATH": f"{self.work}/bin:{os.environ['PATH']}", "GITHUB_REF_NAME": tag, "GITHUB_REPOSITORY": "o/r"},
-            capture_output=True)
-        return result.returncode == 0, [line.split()[0] for line in (self.work / "calls").read_text().splitlines()]
-
-    def existing(self, draft, **assets):
-        (self.work / "release.json").write_text(json.dumps({"isDraft": draft, "assets": [
-            {"name": {"receipt": RECEIPT, "installer": INSTALLER, "mac": MAC}[key], "digest": f"sha256:{digest(data)}"}
-            for key, data in assets.items()]}))
-
-    def release(self):
-        return json.loads((self.work / "release.json").read_text())
-
-    def test_a_new_release_is_a_draft_until_every_file_is_attached(self):
-        self.assertEqual(self.publish(), (True, ["create", "edit"]))
-        create = (self.work / "calls").read_text().splitlines()[0]
-        for flag in ("--draft", "--verify-tag", "--generate-notes", "--prerelease"):
-            self.assertIn(flag, create.split())
-        self.assertFalse(self.release()["isDraft"])
-        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RECEIPT, INSTALLER])
-
-    def test_a_stable_version_is_no_prerelease(self):
-        self.assertEqual(self.publish("v1.2.3"), (True, ["create", "edit"]))
-        self.assertNotIn("--prerelease", (self.work / "calls").read_text())
-
-    def test_a_rerun_keeps_identical_files_and_completes_only_a_draft(self):
-        self.existing(True, receipt=RECEIPT.encode())
-        self.assertEqual(self.publish(), (True, ["upload", "edit"]))
-        self.assertEqual([asset["name"] for asset in self.release()["assets"]], [RECEIPT, INSTALLER])
-        self.assertEqual(self.publish(), (True, ["edit"]))
-        self.existing(False, receipt=RECEIPT.encode())
-        self.assertEqual(self.publish(), (False, []))
-
-    def test_an_old_draft_with_a_native_archive_stays_private(self):
-        self.existing(True, mac=MAC.encode())
-        self.assertEqual(self.publish(), (False, []))
-        self.assertTrue(self.release()["isDraft"])
-
-    def test_a_rerun_never_replaces_a_different_file(self):
-        for draft in (True, False):
-            with self.subTest(draft=draft):
-                self.existing(draft, receipt=RECEIPT.encode(), installer=b"other")
-                before = self.release()
-                self.assertEqual(self.publish(), (False, []))
-                self.assertEqual(self.release(), before)
-
-
-class ReleaseJob(unittest.TestCase):
-    def test_release_can_read_the_voice_check_on_the_tagged_commit(self):
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        verify = re.search(r"\n  verify:\n((?:    .*\n)+)", workflow)[1]
-        self.assertIn("statuses: read", verify)
-
-    def commands(self, step):
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        return textwrap.dedent(re.search(rf"- name: {step}\n.*?run: \|\n(.*?)(?:\n {{2,6}}\S|\Z)", workflow, re.S)[1])
-
-    def test_tag_requires_successful_push_checks_on_the_tagged_commit(self):
-        version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        command = self.commands("Check that the tag names the version on main")
-        stub = """
-        gh() {
-          case "$2" in
-            "repos/o/r/compare/$SHA...main") echo ahead ;;
-            "repos/o/r/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$SHA&status=success") echo "$PASSES" ;;
-            *) return 1 ;;
-          esac
-        }
-        """
-        for count in ("0", "1"):
-            env = dict(os.environ, SHA=sha, PASSES=count, GITHUB_REF_NAME=f"v{version}", GITHUB_REPOSITORY="o/r")
-            result = subprocess.run(["bash", "-ec", stub + command], cwd=ROOT, env=env, capture_output=True)
-            self.assertEqual(result.returncode == 0, count == "1", result.stderr)
-
-    def test_a_release_checks_but_withholds_the_archives(self):
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        with tempfile.TemporaryDirectory() as temporary:
-            temporary = Path(temporary)
-            checkout = temporary / "checkout"
-            subprocess.run(["git", "checkout-index", "--all", f"--prefix={checkout}/"], cwd=ROOT, check=True)
-            (checkout / "release").mkdir()
-            # A download adds its files to whatever the folder already holds.
-            archives = checkout / re.search(r"name: boubou-native-cli\n +path: (\S+)", workflow)[1]
-            archives.mkdir(exist_ok=True)
-            for name in (MAC, LINUX):
-                (archives / name).write_bytes(name.encode())
-                (archives / f"{name}.sha256").write_text(f"{digest(name.encode())}  {name}\n")
-            (temporary / "gh").write_text(GH)
-            (temporary / "gh").chmod(0o755)
-            env = {"PATH": f"{temporary}:{os.environ['PATH']}", "GITHUB_REF_NAME": "v1.2.3-beta.4",
-                   "GITHUB_REPOSITORY": "o/r", "MAC_ARCHIVE": digest(MAC.encode()),
-                   "LINUX_ARCHIVE": digest(LINUX.encode()), "MAC_SHA": ""}
-            for step in ("Check the command-line archives", "Publish the checked release assets"):
-                result = subprocess.run(["bash", "-e", "-c", self.commands(step)], cwd=checkout, env=env,
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            release = json.loads((checkout / "release.json").read_text())
-        self.assertFalse(release["isDraft"])
-        self.assertEqual(release["assets"], [])
 
 
 class WindowsSpeechEvidence(unittest.TestCase):

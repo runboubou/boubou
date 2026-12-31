@@ -1,8 +1,10 @@
 import copy
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -144,6 +146,22 @@ class EvidenceTests(unittest.TestCase):
             for name in steps:
                 with self.subTest(job=job, step=name):
                     self.assertEqual(names.count(name), 1)
+
+        self.assertIn("github.event_name == 'release' ||", jobs['inference'])
+        self.assertIn("github.event_name == 'release'", jobs['summary'].split('steps:', 1)[0])
+        gate = jobs['summary'].partition('- name: Require every native check for a release\n')[2]
+        self.assertIn("        if: github.event_name == 'release'\n", gate)
+        needed = re.search(r'^    needs: \[(.+)\]$', jobs['summary'], re.M)[1].split(', ')
+        required = ('linux', 'candidate', 'native_cli', 'inference')
+        results = {job: {'result': 'success' if job in required else 'skipped'} for job in needed}
+        cases = [(None, 'success')] + [(job, result) for job in required
+                                       for result in ('skipped', 'failure', 'cancelled')]
+        for job, result in cases:
+            needs = dict(results, **({job: {'result': result}} if job else {}))
+            with self.subTest(job=job, result=result):
+                check = subprocess.run(['bash', '-e', '-c', re.search(r'^        run: (.+)$', gate, re.M)[1]],
+                                         env=dict(os.environ, NEEDS=json.dumps(needs)), capture_output=True)
+                self.assertEqual(check.returncode == 0, result == 'success', check.stderr)
 
 
 class AssemblyTests(unittest.TestCase):

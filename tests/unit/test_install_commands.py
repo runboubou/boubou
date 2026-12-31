@@ -1,8 +1,6 @@
 """Paste the generated install commands into real shells, with synthetic downloads and a temporary home."""
 
-import base64
 import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -17,13 +15,20 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging"))
 import commands
 
-VERSION = "1.2.3-beta.4"
+VERSION = "1.2.3"
+CHANNEL = "current"
+STALE = "Check runboubou.com/download for a new command."
 # Plays both the download and the service probe.
 CURL = """#!/bin/sh
 case "$*" in *https://127.0.0.1:2682/) exit "${SERVICE:-7}";; esac
 [ -z "$SLOW" ] || { touch "$HOME/started"; sleep 10; }
 while [ "$1" != -o ]; do shift; done
-case "$3" in */stable.json) printf "%s" "$CHANNEL" > "$2";; *) cp "$DOWNLOAD" "$2";; esac
+case "$3" in
+*/stable.json)
+    [ ! -f "$2" ] || CHANNEL="${AFTER_DOWNLOAD:-$CHANNEL}"
+    printf "%s" "$CHANNEL" > "$2";;
+*) cp "$DOWNLOAD" "$2";;
+esac
 """
 # Links the command as the real installer does, unless something else already has the name.
 INSTALLER = """#!/bin/sh
@@ -40,19 +45,12 @@ chmod +x "$HOME/{program}"
 """
 
 
-def offer(target, path=None):
+def command(target, path=None):
     data = path.read_bytes() if path else b"x"
-    digest = hashlib.sha256(data).hexdigest()
-    return {"url": f"https://dl.runboubou.com/{VERSION}/BouBou{commands.SUFFIXES[target]}", "size": len(data),
-            "sha256": digest, "payload_sha256": digest if target == "windows-x64" else "1" * 64}
-
-
-def envelope(target, artifact, version=VERSION, expires=4_000_000_000, withdrawn=(), sequence=1):
-    signed = json.dumps(dict(sequence=sequence, expires=expires, version=version,
-                             artifacts={target: artifact}, withdrawn=withdrawn))
-    # The release authority validates the signature before command generation.
-    return json.dumps({"signed": base64.urlsafe_b64encode(signed.encode()).decode().rstrip("="),
-                       "signature": "fixture"}).encode()
+    name = path.name if path else "BouBou-Setup.exe"
+    url = f"https://dl.runboubou.com/{target.split('-')[0]}/{VERSION}/{name}"
+    artifact = dict(url=url, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    return commands.command(target, VERSION, artifact, hashlib.sha256(CHANNEL.encode()).hexdigest())
 
 
 def program(path, text):
@@ -63,9 +61,8 @@ def program(path, text):
 
 # An isolated PowerShell process with a local transport and publisher fixture, no registry or network.
 def paste_powershell():
-    line = commands.command("windows-x64", envelope("windows-x64", offer("windows-x64")))
+    line = command("windows-x64")
     line = line.replace(r'& "$env:SystemRoot\System32\curl.exe"', "& $download")
-    channel = envelope("windows-x64", offer("windows-x64")).decode()
     return r"""
 $ErrorActionPreference = 'Stop'
 $env:LOCALAPPDATA = (New-Item -ItemType Directory ('Test Home ' + [char]0x5BB6)).FullName
@@ -94,7 +91,11 @@ $download = {
         $global:LASTEXITCODE = 0
         return
     }
-    $body = if ($name -eq "stable.json") { $offer } else { "x" }
+    $body = if ($name -eq "stable.json") { $offer } else {
+        $global:downloads++
+        if ($withdrawDuringDownload) { $global:offer = 'withdrawn' }
+        "x"
+    }
     [IO.File]::WriteAllBytes((Join-Path $PWD $name), [Text.Encoding]::ASCII.GetBytes($body))
     $global:LASTEXITCODE = 0
 }
@@ -109,7 +110,7 @@ function Start-Process($FilePath, $ArgumentList, [switch]$PassThru) {
     Add-Member -InputObject $probe -MemberType ScriptMethod -Name WaitForExit -Value { $global:waited++ }
     $probe
 }
-$global:started = $global:waited = 0
+$global:downloads = $global:started = $global:waited = 0
 $setupExit = 0
 $offer = '@CHANNEL@'
 @LINE@
@@ -120,18 +121,20 @@ Copy-Item -LiteralPath $launcher -Destination $conflict -Force
 if ($LASTEXITCODE -ne 0 -or $started -ne 2 -or $waited -ne 2 -or ($env:Path -split ';') -notcontains $binFolder) {
     throw 'The invoking shell cannot find the installed command'
 }
-foreach ($setupExit in 9,10) {
+foreach ($setupExit in 7,9,10) {
     @LINE@
     if ($LASTEXITCODE -eq 0) { throw "Ignored Setup failure $setupExit" }
 }
-$offer = 'withdrawn'
+$withdrawDuringDownload = $true
 @LINE@
-if ($LASTEXITCODE -eq 0 -or $started -ne 4 -or (Get-ChildItem $env:LOCALAPPDATA -Filter BouBou-Setup-* )) {
+if ($LASTEXITCODE -eq 0) { throw 'Ignored withdrawal during download' }
+@LINE@
+if ($LASTEXITCODE -eq 0 -or $downloads -ne 6 -or $started -ne 5 -or (Get-ChildItem $env:LOCALAPPDATA -Filter BouBou-Setup-* )) {
     throw 'Ran a withdrawn installer or left staging'
 }
 exit 0
 """.replace("@PUBLISHER@", commands.SIGNER["publisher"]).replace("@VERSION@", VERSION).replace(
-        "@CHANNEL@", channel).replace("@LINE@", line)
+        "@CHANNEL@", CHANNEL).replace("@LINE@", line)
 
 
 class InstallCommands(unittest.TestCase):
@@ -142,12 +145,7 @@ class InstallCommands(unittest.TestCase):
         self.home, self.tools = self.root / "hömé dir", self.root / "tools"
         self.home.mkdir()
         program(self.tools / "curl", CURL)
-        self.env = {"HOME": str(self.home), "PATH": f"{self.tools}:/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "dumb"}
-
-    def line(self, target, path=None, **kwargs):
-        channel = envelope(target, offer(target, path), **kwargs)
-        self.env["CHANNEL"] = channel.decode()
-        return commands.command(target, channel)
+        self.env = {"CHANNEL": CHANNEL, "HOME": str(self.home), "PATH": f"{self.tools}:/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "dumb"}
 
     def linux(self):
         program(self.tools / "uname", "#!/bin/sh\necho Linux x86_64\n")
@@ -155,11 +153,11 @@ class InstallCommands(unittest.TestCase):
         program(self.root / "BouBou",
                 INSTALLER.format(program=".local/opt/boubou/current/BouBou", command=".local/opt/boubou/boubou",
                                  version=VERSION))
-        archive = self.root / "BouBou.tar.gz"
+        archive = self.root / "BouBou-linux-x64.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(self.root / "BouBou", "BouBou/BouBou")
         self.env["DOWNLOAD"] = str(archive)
-        return self.line("linux-x64", archive)
+        return command("linux-x64", archive)
 
     def paste(self, line, before="", after="", shell=("/bin/bash", "--norc", "--noediting", "-i"), **env):
         """Type the line into an interactive shell, as a paste without bracketing does."""
@@ -243,12 +241,10 @@ class InstallCommands(unittest.TestCase):
         program(self.tools / "uname", "#!/bin/sh\necho Linux aarch64\n")
         self.assertIn("needs Linux on x86-64 with glibc", self.paste(line))
 
-    def test_offer_must_still_be_current_before_running_the_installer(self):
-        self.assertIn("Copy a fresh command", self.paste(self.linux(), CHANNEL="newer"))
-        expired = self.line("linux-x64", Path(self.env["DOWNLOAD"]), expires=1)
-        self.assertIn("Copy a fresh command", self.paste(expired))
-        with self.assertRaises(ValueError):
-            self.line("linux-x64", withdrawn=["1" * 64])
+    def test_stale_commands_stop_before_download_or_if_replaced_during_download(self):
+        line = self.linux()
+        self.assertIn(STALE, self.paste(line, CHANNEL="newer", DOWNLOAD="missing"))
+        self.assertIn(STALE, self.paste(line, AFTER_DOWNLOAD="withdrawn"))
         self.assertFalse((self.home / "installer-ran").exists())
         self.assert_clean()
 
@@ -272,7 +268,7 @@ class InstallCommands(unittest.TestCase):
         image = self.root / "BouBou.dmg"
         subprocess.run(["hdiutil", "create", "-quiet", "-fs", "HFS+", "-srcfolder", source, image], check=True)
         self.env["DOWNLOAD"] = str(image)
-        line = self.line("macos-arm64", image)
+        line = command("macos-arm64", image)
         line = line.replace("/usr/bin/curl", str(self.tools / "curl"))
         zsh = ("/bin/zsh", "-fi")
         output = self.paste(line, shell=zsh)
@@ -319,7 +315,7 @@ class InstallCommands(unittest.TestCase):
         self.assertFalse((self.root / "ran").exists())
 
     def test_powershell_command(self):
-        line = self.line("windows-x64")
+        line = command("windows-x64")
         self.assertIn(f"-ceq '{commands.SIGNER['publisher']}'", line)
         self.assertNotIn("\n", line)
         shell = shutil.which("powershell") or shutil.which("pwsh")
@@ -340,31 +336,9 @@ class InstallCommands(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("current\\boubou-cli.exe", run.stdout)
         self.assertIn("Local service: running.", run.stdout)
+        self.assertIn("Check your connection or get a new installer", run.stdout + run.stderr)
         self.assertIn("rename that folder", run.stdout + run.stderr)
-        self.assertEqual((run.stdout + run.stderr).count("Copy a fresh command"), 2)
-
-    def test_only_a_plain_immutable_offer_becomes_a_command(self):
-        target = "windows-x64"
-        setup = offer(target)
-        signed = envelope(target, setup)
-        for invalid in (envelope(target, setup, sequence=0), signed + b" " * 65536,
-                        envelope(target, setup | {"payload_sha256": "0" * 64}),
-                        json.dumps({"signed": json.loads(signed)["signed"]}).encode()):
-            with self.assertRaises(ValueError):
-                commands.command(target, invalid)
-        good = offer("linux-x64")
-        base = "https://dl.runboubou.com"
-        for version, change in (("1.2", {}), ("01.2.3", {}), (f"{VERSION}\n", {}), ("1.2.3-$(id)", {}),
-                                (VERSION, {"url": good["url"].replace("https", "http")}),
-                                (VERSION, {"url": good["url"].replace(".com", ".com.example")}),
-                                (VERSION, {"url": f"{base}/latest/BouBou.tar.gz"}),
-                                (VERSION, {"url": f"{base}/{VERSION}/../BouBou.tar.gz"}),
-                                (VERSION, {"url": f"{base}/{VERSION}/$(id).tar.gz"}),
-                                (VERSION, {"url": f"{base}/{VERSION}/BouBou.dmg"}),
-                                (VERSION, {"size": 0}), (VERSION, {"size": "1"}),
-                                (VERSION, {"sha256": "A" * 64})):
-            with self.subTest(version=version, change=change), self.assertRaises(ValueError):
-                commands.command("linux-x64", envelope("linux-x64", good | change, version))
+        self.assertEqual((run.stdout + run.stderr).count(STALE), 3)
 
 
 if __name__ == "__main__":

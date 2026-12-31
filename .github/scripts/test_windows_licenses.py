@@ -167,34 +167,9 @@ class LicensesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "name of a license"):
             self.collect([self.crate("one", {"LICENSE": b"a", "license.exe": b"b"})], OTHERS)
 
-    def test_the_signing_job_unpacks_only_license_texts(self):
+    def test_the_signing_job_accepts_only_license_texts(self):
         texts = self.collect([self.crate("one", {"LICENSE": b"a", "third_party/x/LICENSE": b"b"})], OTHERS)
         licenses.verify(texts)
-
-        def archive(*extra):
-            path = self.root / "licenses.tar"
-            with tarfile.open(path, "w") as file:
-                file.add(texts, "licenses")
-                for name, kind in extra:
-                    member = tarfile.TarInfo(name)
-                    member.type, member.linkname, member.size = kind, "LICENSE", 1 if kind == tarfile.REGTYPE else 0
-                    file.addfile(member, io.BytesIO(b"x"))
-            return path
-
-        output = self.root / "good"
-        licenses.unpack(archive(), output)
-        read = lambda folder: {path.relative_to(folder): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
-        self.assertEqual(read(output), read(texts))
-        for index, extra in enumerate([
-                ("desktop/packaging/windows/release.py", tarfile.REGTYPE), ("licenses/../LICENSE", tarfile.REGTYPE),
-                ("licenses/../../a/LICENSE", tarfile.REGTYPE), ("/licenses/a/LICENSE", tarfile.REGTYPE),
-                ("licenses/a/tool.exe", tarfile.REGTYPE), ("licenses/a/LICENSE", tarfile.SYMTYPE),
-                ("licenses/a/LICENSE", tarfile.LNKTYPE)]):
-            with self.subTest(extra=extra), self.assertRaises(ValueError):
-                licenses.unpack(archive(extra), self.root / f"bad{index}")
-        with self.assertRaises(FileExistsError):
-            licenses.unpack(archive(("licenses/one-1.0.0/LICENSE", tarfile.REGTYPE)), self.root / "twice")
-        self.assertFalse((self.root / "a").exists())
 
         (texts / "one-1.0.0/tool.exe").write_bytes(b"MZ")
         with self.assertRaisesRegex(ValueError, "name of a license"):

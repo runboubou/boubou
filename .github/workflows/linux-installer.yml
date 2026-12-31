@@ -1,0 +1,125 @@
+name: Linux installer
+
+# Build the unsigned Linux archive, .deb and .rpm for the release that started this run, then check the same bytes on a
+# clean runner. It publishes nothing. The caller checks Quality and signs the files.
+on:
+  workflow_call:
+    inputs:
+      public_key:
+        type: string
+        required: true
+    secrets:
+      STAGE_ACCESS_KEY_ID: {required: true}
+      STAGE_SECRET_ACCESS_KEY: {required: true}
+    outputs:
+      bundle:
+        description: Digest of the checked handoff holding the archive, .deb, .rpm and linux-x64.json
+        value: ${{ jobs.check.outputs.bundle }}
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.101.0"
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'runboubou/boubou' && github.event_name == 'release' &&
+      github.event.action == 'published' && !github.event.release.prerelease &&
+      github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
+    environment: release-build
+    # Build on glibc 2.35 and check the actual requirements of every bundled program and library.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    outputs:
+      transfer: ${{ steps.send.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Build the archive and wrap its extracted payload
+        env:
+          BOUBOU_RELEASE_KEY: ${{ inputs.public_key }}
+        run: |
+          set -euo pipefail
+          : "${BOUBOU_RELEASE_KEY:?}"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev rpm
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked
+          python3 -B desktop/packaging/linux/stage.py "$RUNNER_TEMP/linux"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP/linux/BouBou-linux-x64.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          python3 -B desktop/packaging/linux/wrappers.py "$RUNNER_TEMP/unpacked/BouBou" "$RUNNER_TEMP/linux"
+          cd "$RUNNER_TEMP/linux"
+          sha256sum BouBou-linux-x64.deb BouBou-linux-x64.rpm > linux-wrappers.sha256
+      - name: Send the unsigned files
+        id: send
+        env: &stage
+          AWS_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: ${{ vars.R2_ENDPOINT }}
+          STAGE_BUCKET: ${{ vars.STAGE_BUCKET }}
+        run: |
+          python3 -B .github/scripts/release_store.py put "$RUNNER_TEMP/linux" \
+            linux-x64.json linux-wrappers.sha256 --reserve BouBou-linux-x64.tar.gz BouBou-linux-x64.deb BouBou-linux-x64.rpm
+
+  check:
+    needs: build
+    environment: release-build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      bundle: ${{ steps.check.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            desktop/packaging/linux
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Receive the unsigned files
+        env: *stage
+        run: python3 -B .github/scripts/release_store.py get "${{ needs.build.outputs.transfer }}" "$RUNNER_TEMP/linux"
+      - name: Compare the three payloads and run one away from its build
+        id: check
+        env:
+          BUNDLE: ${{ needs.build.outputs.transfer }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cpio rpm rpm2cpio
+          cd "$RUNNER_TEMP/linux"
+          mkdir ../archive ../deb ../rpm
+          tar -xzf BouBou-linux-x64.tar.gz -C ../archive
+          echo "$(jq -er .inventory_sha256 linux-x64.json)  ../archive/BouBou/inventory.json" | sha256sum -c -
+          sha256sum -c linux-wrappers.sha256
+          python3 -I -B - "$GITHUB_WORKSPACE" <<'PY'
+          from pathlib import Path
+          import runpy, sys
+          wrappers = runpy.run_path(str(Path(sys.argv[1]) / "desktop/packaging/linux/wrappers.py"))
+          wrappers["lay_out"](Path("../archive/BouBou"), Path("../expected"))
+          PY
+          dpkg-deb --control BouBou-linux-x64.deb ../control
+          test "$(ls -A ../control)" = control
+          dpkg-deb --extract BouBou-linux-x64.deb ../deb
+          scripts=$(rpm -qp --scripts --triggers BouBou-linux-x64.rpm)
+          test -z "$scripts"
+          rpm2cpio BouBou-linux-x64.rpm | (cd ../rpm && cpio --extract --make-directories --quiet)
+          list() { (cd "$1" && find . -printf '%y %m %p\n' | LC_ALL=C sort); }
+          for wrapper in ../deb ../rpm; do
+            diff <(list ../expected) <(list "$wrapper")
+            diff -r --no-dereference ../expected "$wrapper"
+          done
+          ../archive/BouBou/BouBou --setup-check
+          test "$(../archive/BouBou/boubou-cli --version)" = "boubou $(jq -r .version linux-x64.json)"
+          echo "bundle=$BUNDLE" >> "$GITHUB_OUTPUT"

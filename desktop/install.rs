@@ -10,12 +10,13 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DOWNLOAD: &str =
-    "This installer is out of date. Download the latest version at runboubou.com/download.";
+    "This installer is no longer valid. Check runboubou.com/download for a new version.";
+pub const VERIFY: &str = "BouBou could not verify this version. Check your connection or get a new installer at runboubou.com/download.";
 
 /// A valid release offer excludes this installer. Retrying the same file won't help.
 #[derive(Debug)]
@@ -53,7 +54,6 @@ struct Envelope {
 #[derive(Deserialize)]
 struct Offer {
     sequence: u64,
-    expires: u64,
     version: String,
     artifacts: BTreeMap<String, Artifact>,
     withdrawn: Vec<String>,
@@ -85,8 +85,7 @@ pub fn authorize(payload: &Path) -> Result<()> {
     let hash = sha256(File::open(payload)?)?;
     let bytes = offer()?;
     ensure!(bytes.len() <= 65536, "Invalid release metadata");
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    verify(&bytes, &B64.decode(key)?, &hash, now, &account_root()?)
+    verify(&bytes, &B64.decode(key)?, &hash, VERSION, &account_root()?)
 }
 
 fn offer() -> Result<Vec<u8>> {
@@ -113,17 +112,14 @@ fn offer() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn verify(bytes: &[u8], key: &[u8], hash: &str, now: u64, data: &Path) -> Result<()> {
+fn verify(bytes: &[u8], key: &[u8], hash: &str, version: &str, data: &Path) -> Result<()> {
     let envelope: Envelope = serde_json::from_slice(bytes)?;
     let signed = B64.decode(envelope.signed)?;
     UnparsedPublicKey::new(&ED25519, key)
         .verify(&signed, &B64.decode(envelope.signature)?)
         .map_err(|_| anyhow::anyhow!("Invalid BouBou release signature"))?;
     let offer: Offer = serde_json::from_slice(&signed)?;
-    ensure!(
-        offer.expires > now && offer.sequence > 0,
-        "Expired release offer"
-    );
+    ensure!(offer.sequence > 0, "Invalid release sequence");
     // Remember even a withdrawal. A previous offer must not become valid
     // again just because the new one has no download for this platform.
     let mut root = fs::DirBuilder::new();
@@ -158,7 +154,7 @@ fn verify(bytes: &[u8], key: &[u8], hash: &str, now: u64, data: &Path) -> Result
     }
     let artifact = offer.artifacts.get(TARGET).context(Unavailable)?;
     ensure!(
-        offer.version == VERSION
+        offer.version == version
             && artifact.payload_sha256 == hash
             && (!cfg!(windows) || artifact.sha256 == hash)
             && !offer
@@ -191,41 +187,61 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let key = Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
         let hash = "ab".repeat(32);
-        let sign = |sequence: u64, version: &str, withdrawn: bool| {
+        let files = json!({ (TARGET): { "sha256": hash, "payload_sha256": hash } });
+        let sign = |sequence: u64,
+                    version: &str,
+                    artifacts: &serde_json::Value,
+                    withdrawn: &[&str]| {
             let offer = json!({
-                "version": version, "expires": 100, "sequence": sequence,
-                "artifacts": { (TARGET): { "sha256": hash, "payload_sha256": hash } },
-                "withdrawn": if withdrawn { vec![&hash] } else { vec![] }
+                "version": version, "sequence": sequence, "artifacts": artifacts, "withdrawn": withdrawn
             })
             .to_string();
             json!({"signed": B64.encode(&offer), "signature": B64.encode(key.sign(offer.as_bytes()))}).to_string()
         };
-        let check = |offer: &str, payload: &str, now| {
+        let available = |sequence, version| sign(sequence, version, &files, &[]);
+        let check = |offer: &str, payload: &str| {
             verify(
                 offer.as_bytes(),
                 key.public_key().as_ref(),
                 payload,
-                now,
+                VERSION,
                 dir.path(),
             )
         };
         let unavailable = |result: Result<()>| result.unwrap_err().is::<Unavailable>();
-        let original = sign(1, VERSION, false);
+        let original = available(1, VERSION);
         assert!(!unavailable(verify(
             original.as_bytes(),
             &[0; 32],
             &hash,
-            1,
+            VERSION,
             dir.path()
         )));
-        assert!(!unavailable(check(&original, &hash, 100)));
-        assert!(unavailable(check(&original, "different", 1)));
-        check(&original, &hash, 1)?;
-        check(&original, &hash, 2)?;
-        assert!(unavailable(check(&sign(2, VERSION, true), &hash, 3)));
-        assert!(!unavailable(check(&original, &hash, 4)));
-        assert!(!unavailable(check(&sign(2, VERSION, false), &hash, 4)));
-        assert!(unavailable(check(&sign(3, "99.0.0", false), &hash, 5)));
-        check(&sign(4, VERSION, false), &hash, 6)
+        assert!(!unavailable(check(&available(0, VERSION), &hash)));
+        assert!(unavailable(check(&original, "different")));
+        check(&original, &hash)?;
+        let withdrawal = sign(2, VERSION, &json!({}), &[&hash]);
+        assert!(unavailable(check(&withdrawal, &hash)));
+        assert!(!unavailable(check(&original, &hash)));
+        assert!(!unavailable(check(&available(2, VERSION), &hash)));
+        let revoked = sign(3, VERSION, &files, &[&hash]);
+        assert!(unavailable(check(&revoked, &hash)));
+        assert!(unavailable(check(&available(4, "99.0.0"), &hash)));
+        Ok(())
+    }
+
+    /// The fixture is sealed by `.github/scripts/release_offer.py`.
+    #[test]
+    fn a_published_offer_authorizes_only_its_payload_and_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bytes = include_bytes!("../.github/fixtures/stable.json");
+        let key = B64.decode(include_str!("../.github/fixtures/release-key.txt").trim())?;
+        let envelope: Envelope = serde_json::from_slice(bytes)?;
+        let offer: Offer = serde_json::from_slice(&B64.decode(envelope.signed)?)?;
+        let hash = &offer.artifacts[TARGET].payload_sha256;
+        let check = |hash: &str, version: &str| verify(bytes, &key, hash, version, dir.path());
+        assert!(check(&"0".repeat(64), "1.2.3").is_err());
+        assert!(check(hash, "1.2.4").is_err());
+        check(hash, "1.2.3")
     }
 }

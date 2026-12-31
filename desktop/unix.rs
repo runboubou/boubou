@@ -1,7 +1,7 @@
 //! Shared startup and installation guards. Nothing starts a worker until its
 //! release is selected and pinned, except the installer's isolated trial.
 use anyhow::{Context, Result, ensure};
-use boubou_desktop::install;
+use boubou_desktop::install::{self, VERIFY};
 use std::{
     env, fmt,
     fs::File,
@@ -16,7 +16,6 @@ use std::{
 pub const BUSY: &str =
     "BouBou is in use. Finish active tasks or stop boubou serve, then try again.";
 const REGULAR: &str = "Open BouBou as a regular user and try again.";
-const VERIFY: &str = "BouBou could not verify this version. Connect to the internet and try again.";
 
 pub fn authorize(payload: &Path) -> Result<()> {
     install::authorize(payload).map_err(|error| {
