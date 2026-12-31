@@ -350,11 +350,18 @@ mod menu {
         } else {
             install::Mode::Open
         };
-        if args == ["--setup-check"] {
-            return match install::trial() {
+        // The installer runs the first check. Homebrew runs the other two.
+        let check = match args.as_slice() {
+            [option] if option == "--setup-check" => Some(install::trial()),
+            [option, app] if option == "--activate" => Some(install::activate(app.as_ref())),
+            [option] if option == "--stop" => Some(install::stop()),
+            _ => None,
+        };
+        if let Some(result) = check {
+            return match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    eprintln!("BouBou: {e:#}");
+                    install::report(&e, true);
                     ExitCode::FAILURE
                 }
             };

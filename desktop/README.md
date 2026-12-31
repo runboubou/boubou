@@ -6,15 +6,15 @@ For a [signed release](https://runboubou.com/download), choose the graphical ins
 | --- | --- | --- |
 | macOS 15+ on Apple silicon | Open BouBou on the disk image. For a first install, you can also drag it to Applications. | zsh mounts the same image. |
 | Windows 11 x64 | Run `BouBou-Setup.exe` as your regular user. | PowerShell runs Setup silently. |
-| Linux x86-64 with glibc (tested from 2.35) | Extract the archive and open BouBou, or open **BouBou Installer** after installing the deb or rpm. | Run Bash without sudo. Install curl or wget, GNU tar, gzip and sha256sum. |
+| Linux x86-64 with glibc (tested from 2.35) | Extract the archive and open BouBou, or open **BouBou Installer** after installing the deb or rpm. | Run Bash without sudo. Use curl, GNU tar, gzip and sha256sum. |
 
 A new install or update needs internet access. If the installer is out of date, get a fresh download or command. An installed copy can start offline.
 
 ## First use
 
-Run `boubou list` or [try a model](../cli/README.md). To approve an app’s download, open BouBou from the Mac menu bar, Windows tray or Linux Applications menu. [Game Link](../game-link/README.md) supports Mac and Windows.
+After a terminal install, run `boubou list` or [try a model](../cli/README.md) in the same window. To approve an app’s download, open BouBou from the Mac menu bar, Windows tray or Linux Applications menu. [Game Link](../game-link/README.md) supports Mac and Windows.
 
-- **Mac.** BouBou uses `~/Applications` or `/Applications`. If zsh cannot find the command, choose **More → Add boubou to PATH…** and open a new terminal.
+- **Mac.** BouBou uses `~/Applications` or `/Applications`. After a graphical install, if zsh cannot find the command, choose **More → Add boubou to PATH…** and open a new terminal.
 - **Windows.** Setup adds `%LOCALAPPDATA%\BouBou\bin` to your user PATH. Text generation needs a supported NVIDIA GPU.
 - **Linux.** Use a writable local home that supports execution and file locks. Desktop needs GTK 3. The CLI and service work without a display. Without a systemd user session, open BouBou or run [`boubou serve`](../server/README.md#start-a-local-server).
 
@@ -30,6 +30,6 @@ Finish active tasks and stop any manual server using the installation. Run the l
 
 [Models](../cli/README.md#model-storage) stay by default. Third-party licenses are in the application's `licenses` folder, under `Contents/Resources` on Mac.
 
-- **Mac.** Quit BouBou and move BouBou.app to the Trash in Finder. This leaves local data, settings and shell configuration in your account.
+- **Mac.** For a Homebrew install, run `brew uninstall boubou` to remove Desktop and the command. For a direct install, quit BouBou and move BouBou.app to the Trash in Finder. Both preserve your models and settings.
 - **Windows.** Use **Installed apps**. Move personal files out of `%LOCALAPPDATA%\BouBouApp` before removal. If Setup cannot identify this folder, close BouBou, rename the folder and retry. If an update finds extra files, check `%LOCALAPPDATA%\BouBou\incomplete-*` for the saved copy.
 - **Linux.** Run `boubou --uninstall` to remove the app. Add `--remove-models` to delete managed models too. Removing the deb or rpm removes only the installer.

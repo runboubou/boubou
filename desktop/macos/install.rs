@@ -91,6 +91,13 @@ fn accepted(data: &Path, digest: &str) -> bool {
     installation::accepted_cli(data, digest).is_some()
 }
 
+/// With `stop`, sends a normal AppKit termination request, which a busy app refuses.
+fn running(app: &Path, stop: bool) -> Result<bool> {
+    let path = CString::new(app.canonicalize()?.as_os_str().as_bytes())?;
+    // SAFETY: the absolute path is valid for this call.
+    Ok(unsafe { bou_running(path.as_ptr(), stop) })
+}
+
 /// With `new`, a process that is still leaving cannot stand in for the new version.
 fn open(bundle: &Path, silent: bool, new: bool) -> Result<()> {
     let mut command = Command::new("/usr/bin/open");
@@ -98,9 +105,7 @@ fn open(bundle: &Path, silent: bool, new: bool) -> Result<()> {
     if silent {
         command.args(["-g", "-j"]);
     }
-    let path = CString::new(bundle.canonicalize()?.as_os_str().as_bytes())?;
-    // SAFETY: the absolute path is valid for this call.
-    if !new && unsafe { bou_running(path.as_ptr(), false) } {
+    if !new && running(bundle, false)? {
         if silent {
             return Ok(());
         }
@@ -175,6 +180,10 @@ fn install(source: &Path, app: &Path, data: &Path, mode: Mode, gate: File) -> Re
     let home = unix::home()?;
     let parent = app.parent().unwrap();
     let exists = app.try_exists()?;
+    ensure!(
+        exists || !matches!(mode, Mode::Update { .. }),
+        "BouBou is no longer installed."
+    );
     let own = semver::Version::parse(VERSION)?;
     let launch = |installed: bool| {
         if matches!(mode, Mode::Silent) && installed {
@@ -268,10 +277,7 @@ fn install(source: &Path, app: &Path, data: &Path, mode: Mode, gate: File) -> Re
         Some(match unix::reserve(&executable(app)) {
             Ok(pin) => pin,
             Err(e) if e.is::<unix::Busy>() && may_stop => {
-                let path = CString::new(app.canonicalize()?.as_os_str().as_bytes())?;
-                // SAFETY: the verified installed app receives a normal AppKit
-                // termination request. Its owner decides whether it can leave.
-                if !unsafe { bou_running(path.as_ptr(), true) } {
+                if !running(app, true)? {
                     return Err(e);
                 }
                 stopped = true;
@@ -440,6 +446,167 @@ exit $status"#;
     Ok(true)
 }
 
+fn lock_account() -> Result<(PathBuf, File)> {
+    let data = account_root()?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&data)?;
+    ensure!(
+        data.symlink_metadata()?.is_dir(),
+        "Invalid BouBou data folder."
+    );
+    let gate = File::open(&data)?;
+    gate.try_lock().map_err(|_| unix::Busy)?;
+    Ok((data, gate))
+}
+
+/// Homebrew can adopt the same app. `--force` must not replace another one,
+/// and a copy in the other Applications folder would be a duplicate.
+fn check_destination(home: &Path, shared: &Path, app: &Path, digest: &str) -> Result<()> {
+    let local = home.join("Applications/BouBou.app");
+    let system = shared.join("BouBou.app");
+    let other = if app == system {
+        local
+    } else if app == local {
+        system
+    } else {
+        anyhow::bail!("Install BouBou in Applications or your own Applications folder.");
+    };
+    ensure!(
+        !other.try_exists()?,
+        "BouBou is already installed at {}. Uninstall that copy first.",
+        other.display()
+    );
+    // An upgrade can leave an empty bundle folder here.
+    let program = executable(app);
+    if program.try_exists()? {
+        let _commands = unix::reserve(&programs(app))?;
+        let owner = unix::reserve(&program)?;
+        ensure!(
+            sha256(&owner)? == digest,
+            "A different BouBou is already installed at {}. Uninstall that copy first.",
+            app.display()
+        );
+    }
+    Ok(())
+}
+
+/// Homebrew replays the old cask's installer when it rolls back an upgrade.
+/// Its version directory survives rollback but not uninstall or reinstall.
+fn approve(
+    data: &Path,
+    app: &Path,
+    destination: &Path,
+    digest: &str,
+    authorize: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let marker = app
+        .parent()
+        .context("Missing cask directory.")?
+        .join(".boubou-activated");
+    if marker.symlink_metadata().is_ok_and(|entry| entry.is_file())
+        && !executable(destination).try_exists()?
+        && installation::accepted_cli(data, digest) == Some(sha256(File::open(cli(app))?)?)
+    {
+        return Ok(());
+    }
+    let program = executable(app);
+    authorize(&program)?;
+    unix::run(&program, "--setup-check")?;
+    ensure!(
+        sha256(File::open(&program)?)? == digest,
+        "BouBou changed during startup."
+    );
+    authorize(&program)?;
+    File::create_new(marker)?;
+    remember_cask(data, app, digest)
+}
+
+// Homebrew can stop the newly installed app as part of a late rollback.
+// Keep the other accepted pair until the next version is admitted.
+fn remember_cask(data: &Path, app: &Path, digest: &str) -> Result<()> {
+    let receipt = data.join("installed-mac");
+    let previous = if receipt
+        .symlink_metadata()
+        .is_ok_and(|entry| entry.is_file())
+    {
+        fs::read_to_string(receipt)?
+    } else {
+        String::new()
+    };
+    let old = previous
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(host, _)| host)
+        .find(|host| *host != digest);
+    remember(data, app, digest, old)
+}
+
+/// Homebrew moves this staged app to `app` next. The receipt covers the same
+/// bytes there, so the command works before the first launch.
+pub(super) fn activate(app: &Path) -> Result<()> {
+    let exe = env::current_exe()?.canonicalize()?;
+    let source = exe.ancestors().nth(3).context("Missing BouBou.app.")?;
+    ensure!(
+        exe == executable(source) && bundle::verified(source)?.to_string() == VERSION,
+        "Unexpected application bundle."
+    );
+    let home = unix::home()?;
+    let (data, _gate) = lock_account()?;
+    let digest = sha256(File::open(&exe)?)?;
+    check_destination(&home, Path::new("/Applications"), app, &digest)?;
+    approve(&data, source, app, &digest, unix::authorize).inspect_err(|_| {
+        // A failed reinstall can leave Homebrew's empty placeholder in the
+        // way of a retry. rmdir never removes a nonempty bundle.
+        let _ = fs::remove_dir(app);
+    })
+}
+
+/// Homebrew runs this in the installed app before an uninstall, upgrade or
+/// reinstall, without saying which. Keep everything a launch cannot restore.
+pub(super) fn stop() -> Result<()> {
+    let exe = env::current_exe()?.canonicalize()?;
+    let app = exe.ancestors().nth(3).context("Missing BouBou.app.")?;
+    ensure!(exe == executable(app), "Unexpected application bundle.");
+    let home = unix::home()?;
+    let (data, gate) = lock_account()?;
+    release(&home, &data, app, gate)
+}
+
+fn release(home: &Path, data: &Path, app: &Path, gate: File) -> Result<()> {
+    let program = executable(app);
+    let mut stopped = false;
+    let result = (|| {
+        let _commands = unix::reserve(&programs(app))?;
+        let _owner = match unix::reserve(&program) {
+            Err(e) if e.is::<unix::Busy>() && running(app, true)? => {
+                stopped = true;
+                unix::wait(&program)?
+            }
+            owner => owner?,
+        };
+        // The running host may hold this lock for a background download.
+        let _update = crate::updates::reserve(data)?;
+        discard_backup(app)?;
+        // A rollback may have restored the second entry. Pin the actual app
+        // as the next rollback target without approving any new bytes.
+        let digest = sha256(File::open(&program)?)?;
+        if let Some(command) = installation::accepted_cli(data, &digest)
+            && sha256(File::open(cli(app))?)? == command
+        {
+            remember_cask(data, app, &digest)?;
+        }
+        unix_path::unlink(home, &cli(app))?;
+        Ok(())
+    })();
+    drop(gate);
+    if result.is_err() && stopped {
+        let _ = open(app, true, false);
+    }
+    result
+}
+
 pub(super) fn trial() -> Result<()> {
     let exe = env::current_exe()?.canonicalize()?;
     let app = exe.ancestors().nth(3).context("Missing BouBou.app.")?;
@@ -495,17 +662,7 @@ impl Installed {
             .context("Missing application bundle.")?;
         ensure!(exe == executable(source), "Open BouBou.app.");
         let home = unix::home()?;
-        let data = account_root()?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&data)?;
-        ensure!(
-            data.symlink_metadata()?.is_dir(),
-            "Invalid BouBou data folder."
-        );
-        let mut gate = File::open(&data)?;
-        gate.try_lock().map_err(|_| unix::Busy)?;
+        let (data, mut gate) = lock_account()?;
         let app = destination(&home, Path::new("/Applications"))?;
         if !app.canonicalize().is_ok_and(|p| p == source) {
             // If Launch Services redirected the installed app to a temporary
@@ -664,6 +821,129 @@ mod tests {
         let protected = unattended(&app);
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
         assert!(!protected?);
+        Ok(())
+    }
+
+    #[test]
+    fn homebrew_can_restore_the_previous_app_after_repeated_failed_upgrades() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let data = temp.path();
+        let stage = |version: &str| -> Result<(PathBuf, String)> {
+            let app = data.join(version).join("BouBou.app");
+            fs::create_dir_all(programs(&app))?;
+            fs::write(cli(&app), version)?;
+            let program = executable(&app);
+            fs::write(&program, format!("#!/bin/sh\n# {version}\n"))?;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+            Ok((app, sha256(File::open(program)?)?))
+        };
+        let offline = |_: &Path| anyhow::bail!("offline");
+        let (old, digest) = stage("1")?;
+        let target = data.join("BouBou.app");
+        approve(data, &old, &target, &digest, |_| Ok(()))?;
+        // A fresh staging of the same version still checks for withdrawal.
+        let fresh = data.join("fresh/BouBou.app");
+        fs::create_dir_all(programs(&fresh))?;
+        fs::copy(executable(&old), executable(&fresh))?;
+        fs::copy(cli(&old), cli(&fresh))?;
+        assert!(approve(data, &fresh, &target, &digest, offline).is_err());
+        fs::write(cli(&old), "different")?;
+        assert!(approve(data, &old, &target, &digest, offline).is_err());
+        fs::write(cli(&old), "1")?;
+        for version in ["2", "3"] {
+            let (new, next) = stage(version)?;
+            assert!(approve(data, &new, &target, &next, offline).is_err());
+            assert!(!accepted(data, &next) && accepted(data, &digest));
+            // Homebrew can also fail after a successful activation.
+            approve(data, &new, &target, &next, |_| Ok(()))?;
+            assert!(accepted(data, &next));
+            assert!(accepted(data, &digest));
+            // Homebrew may stop the new app before replaying the old cask.
+            release(data, data, &new, File::open(data)?)?;
+            approve(data, &old, &target, &digest, offline)?;
+            // The next upgrade stops the restored app first.
+            release(data, data, &old, File::open(data)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_cannot_recreate_an_uninstalled_app() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let target = root.join("BouBou.app");
+        let mode = Mode::Update {
+            stop: false,
+            background: true,
+        };
+        let error = install(root, &target, root, mode, File::open(root)?).unwrap_err();
+        assert_eq!(error.to_string(), "BouBou is no longer installed.");
+        assert!(!target.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn homebrew_cannot_add_a_second_app_or_replace_a_different_one() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let shared = temp.path().join("shared");
+        let local = home.join("Applications/BouBou.app");
+        let system = shared.join("BouBou.app");
+        let digest = sha256(&b"same"[..])?;
+        let check = |app: &Path| check_destination(&home, &shared, app, &digest);
+        assert!(check(&temp.path().join("BouBou.app")).is_err());
+        for (app, other) in [(&local, &system), (&system, &local)] {
+            check(app)?;
+            fs::create_dir_all(programs(app))?;
+            check(app)?;
+            fs::write(executable(app), "same")?;
+            check(app)?;
+            assert!(check(other).is_err());
+            fs::write(executable(app), "different")?;
+            assert!(check(app).is_err());
+            fs::remove_dir_all(app)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_refuses_an_app_in_use_and_then_removes_only_its_link() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        if boubou_runtime::test_support::passed_alone() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let app = home.join("Applications/BouBou.app");
+        fs::create_dir_all(programs(&app))?;
+        fs::write(executable(&app), "host")?;
+        fs::write(cli(&app), "cli")?;
+        let link = unix_path::register(home, &cli(&app), false)?;
+        let other = home.join("bin/boubou");
+        fs::create_dir(home.join("bin"))?;
+        symlink("/elsewhere/boubou", &other)?;
+        fs::write(home.join(".zprofile"), "profile")?;
+        for pinned in [programs(&app), executable(&app)] {
+            let pin = File::open(pinned)?;
+            pin.try_lock_shared()?;
+            let error = release(home, home, &app, File::open(home)?).unwrap_err();
+            assert!(error.is::<unix::Busy>());
+            assert!(link.is_symlink());
+        }
+        let updating = crate::updates::reserve(home)?;
+        let error = release(home, home, &app, File::open(home)?).unwrap_err();
+        assert!(error.is::<unix::Busy>() && link.is_symlink());
+        drop(updating);
+        // Do not trash an unrelated folder at the backup path.
+        fs::create_dir(previous(&app))?;
+        assert!(release(home, home, &app, File::open(home)?).is_err());
+        assert!(link.is_symlink() && previous(&app).is_dir());
+        fs::remove_dir(previous(&app))?;
+        release(home, home, &app, File::open(home)?)?;
+        assert!(!link.is_symlink());
+        assert!(other.is_symlink() && cli(&app).is_file());
+        assert_eq!(fs::read(home.join(".zprofile"))?, b"profile");
         Ok(())
     }
 

@@ -17,7 +17,7 @@ import commands
 
 VERSION = "1.2.3"
 CHANNEL = "current"
-STALE = "Check runboubou.com/download for a new command."
+STALE = "Run the command again or check runboubou.com/download."
 # Plays both the download and the service probe.
 CURL = """#!/bin/sh
 case "$*" in *https://127.0.0.1:2682/) exit "${SERVICE:-7}";; esac
@@ -61,7 +61,11 @@ def program(path, text):
 
 # An isolated PowerShell process with a local transport and publisher fixture, no registry or network.
 def paste_powershell():
-    line = command("windows-x64")
+    item = dict(url="https://dl.runboubou.com/windows/1.2.3/BouBou-Setup.exe", size=1, sha256=hashlib.sha256(b"x").hexdigest())
+    offer = dict(version=VERSION, artifacts={key: item for key in ("linux-x64", "macos-arm64", "windows-x64")})
+    hosted = commands.downloads(offer, hashlib.sha256(CHANNEL.encode()).hexdigest())
+    fetch = hosted["commands"]["windows-x64"].replace("irm ", "Get-Fixture ", 1)
+    line = hosted["scripts"]["install.ps1"].rstrip()
     line = line.replace(r'& "$env:SystemRoot\System32\curl.exe"', "& $download")
     return r"""
 $ErrorActionPreference = 'Stop'
@@ -110,6 +114,12 @@ function Start-Process($FilePath, $ArgumentList, [switch]$PassThru) {
     Add-Member -InputObject $probe -MemberType ScriptMethod -Name WaitForExit -Value { $global:waited++ }
     $probe
 }
+function Get-Fixture($url) {
+    if ($url -ne 'https://runboubou.com/install.ps1') { throw 'Unexpected script URL' }
+    @'
+@SCRIPT@
+'@
+}
 $global:downloads = $global:started = $global:waited = 0
 $setupExit = 0
 $offer = '@CHANNEL@'
@@ -134,7 +144,7 @@ if ($LASTEXITCODE -eq 0 -or $downloads -ne 6 -or $started -ne 5 -or (Get-ChildIt
 }
 exit 0
 """.replace("@PUBLISHER@", commands.SIGNER["publisher"]).replace("@VERSION@", VERSION).replace(
-        "@CHANNEL@", CHANNEL).replace("@LINE@", line)
+        "@CHANNEL@", CHANNEL).replace("@SCRIPT@", line).replace("@LINE@", fetch)
 
 
 class InstallCommands(unittest.TestCase):
@@ -176,7 +186,8 @@ class InstallCommands(unittest.TestCase):
         output = self.paste(line, before="set -u; alias curl=false tar=false rm=false",
                             after="boubou --version; echo left=${dir-}${file-}${status-}${cli-}${found-}", SERVICE="0")
         self.assertEqual((self.home / "installer-ran").read_text(), "--install --silent\n")
-        for text in (f"BouBou {VERSION} is installed.", "Local service: running.", 'Try it: boubou run qwen3.5:2b "Hello"',
+        for text in (f"BouBou {VERSION} is installed.", "Local service: running.",
+                     'Try it: boubou run pocket-tts:english_2026-10 "The first boat leaves at sunrise."',
                      "status=0", f"boubou {VERSION}\n", "left=\n"):
             self.assertIn(text, output)
         self.assertNotIn("Another boubou", output)
@@ -185,6 +196,52 @@ class InstallCommands(unittest.TestCase):
         output = self.paste(line, after="echo path=$PATH", PATH=f"{self.env['PATH']}:{self.home}/.local/bin")
         self.assertIn("Local service: not running.", output)
         self.assertEqual(output.rpartition("path=")[2].count(".local/bin"), 1)
+
+    def test_hosted_script_selects_the_package_and_rechecks_after_download(self):
+        self.linux()
+        program(self.tools / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; *) echo Linux x86_64;; esac\n')
+        file = Path(self.env["DOWNLOAD"])
+        item = dict(url="https://dl.runboubou.com/linux/1.2.3/" + file.name,
+                    size=file.stat().st_size, sha256=hashlib.sha256(file.read_bytes()).hexdigest())
+        offer = dict(version=VERSION, artifacts={key: item for key in ("linux-x64", "macos-arm64", "windows-x64")})
+        release = commands.downloads(offer, hashlib.sha256(CHANNEL.encode()).hexdigest())
+        line = release["commands"]["linux-x64"]
+        shell = release["scripts"]["install.sh"]
+        script = self.home / "install.sh"
+        program(self.tools / "curl", '#!/bin/sh\ncase "$*" in *https://runboubou.com/install.sh) '
+                'cat "$HOME/install.sh"; exit "${FETCH_STATUS:-0}";; esac\n' + CURL)
+        ran = self.home / "installer-ran"
+        shells = [("/bin/bash", "--norc", "--noediting", "-i")]
+        if shutil.which("zsh"):
+            shells.append(("zsh", "-fi"))
+        for body, status in [("", "22"), ("", "0"), (shell, "18")]:
+            script.write_text(body)
+            for caller in shells:
+                with self.subTest(shell=caller[0], fetch_status=status):
+                    output = self.paste(line + " && bb=continued", before="bb=keep", after='echo "left=$bb"',
+                                        shell=caller, FETCH_STATUS=status)
+                    self.assertIn("status=1", output)
+                    self.assertIn("left=keep\n", output)
+                    self.assertFalse(ran.exists())
+        script.write_text(shell.rsplit("esac", 1)[0])
+        self.assertNotIn("status=0", self.paste(line))
+        self.assertFalse(ran.exists())
+        script.write_text(shell)
+        self.assertIn(STALE, self.paste(line, AFTER_DOWNLOAD="withdrawn"))
+        self.assertFalse(ran.exists())
+        result = self.paste(line, after="boubou --version")
+        self.assertIn("status=0", result)
+        self.assertIn("Try it: boubou run", result)
+        self.assertIn(f"boubou {VERSION}\n", result.rpartition("status=0")[2])
+        self.assertEqual(ran.read_text(), "--install --silent\n")
+        result = self.paste(line, PATH=f"{self.env['PATH']}:{self.home}/.local/bin", after="boubou --version")
+        self.assertIn(f"boubou {VERSION}\n", result.rpartition("status=0")[2])
+        if shutil.which("zsh"):
+            result = self.paste(line, shell=("zsh", "-fi"), after="boubou --version")
+            self.assertIn(f"boubou {VERSION}\n", result.rpartition("status=0")[2])
+        program(self.tools / "uname", "#!/bin/sh\necho Other\n")
+        self.assertIn("status=1", self.paste(line))
+        self.assert_clean()
 
     def test_another_boubou_is_reported_and_never_run(self):
         line = self.linux()

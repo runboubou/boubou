@@ -1,8 +1,6 @@
-"""Generate the one-paste install command for a verified release offer.
+"""Render install scripts bound to one signed release and the commands that fetch them.
 
-Each command is a single line for the user's interactive shell. It leaves no variables behind and changes only that
-shell's PATH. Refuse a stale paste before executing downloaded code. The installer independently
-verifies the current signature, sequence and payload before activation.
+The native installer independently verifies the current signature, sequence and payload before activation.
 """
 
 import shlex
@@ -35,7 +33,7 @@ current;
 fetch "$file" @SIZE@ "@URL@" || fail "@FAILED@";
 [ "$(wc -c <"$file")" -eq @SIZE@ ] || fail "The download is incomplete. Try again. Nothing was changed.";
 [ "$(@SHA256SUM@ <"$file")" = "@SHA256@  -" ] ||
-fail "The download does not match this release. Copy a new command from runboubou.com/download. Nothing was changed.";
+fail "The download does not match this release. Run the command again. Nothing was changed.";
 @OPEN@
 current;
 echo "Installing BouBou";
@@ -53,8 +51,6 @@ version=${version#boubou };
 echo "BouBou $version is installed.";
 [ "$version" = "@VERSION@" ] || echo "This command offered @VERSION@.";
 cert=$HOME/.boubou/serve/127.0.0.1/certificate.pem;
-if ! command -v @CURL@ >/dev/null; then echo "Local service: not checked, because curl is missing.";
-else
 service="not running";
 for delay in 0 .2 .4 .6; do
 sleep "$delay";
@@ -62,7 +58,7 @@ if [ -f "$cert" ] &&
 @CURL@ -qs -o /dev/null --noproxy "*" --max-time 1 --cacert "$cert" https://127.0.0.1:2682/;
 then service=running; break; fi;
 done;
-echo "Local service: $service."; fi;
+echo "Local service: $service.";
 fix=;
 if [ "$bin" ]; then
 fix="export PATH=\\"$bin:\\$PATH\\"";
@@ -83,7 +79,7 @@ if [ "$found" ]; then echo "Another boubou comes first and was left unchanged: $
 else echo "boubou is not on your PATH. Use the full path below."; fi;
 fi;
 echo "Command: $cli";
-echo "Try it: $run run qwen3.5:2b \\"Hello\\"";
+echo "Try it: $run run pocket-tts:english_2026-10 \\"The first boat leaves at sunrise.\\"";
 """
 
 # After success only. It never puts someone else's `boubou` on the PATH.
@@ -107,16 +103,11 @@ LINUX = {
     "REQUIRE": """
 [ "$(uname -sm)" = "Linux x86_64" ] && getconf GNU_LIBC_VERSION >/dev/null 2>&1 ||
 fail "This download needs Linux on x86-64 with glibc. Nothing was changed.";
-for tool in tar gzip sha256sum; do
+for tool in curl tar gzip sha256sum; do
 command -v $tool >/dev/null || fail "Install $tool, then try again. Nothing was changed.";
 done;
-command -v curl >/dev/null || command -v wget >/dev/null ||
-fail "Install curl or wget, then try again. Nothing was changed.";
 """,
-    "DOWNLOAD": f"""
-if command -v curl >/dev/null; then curl {CURL} "$2" "${{@:4}}" -o "$1" "$3";
-else wget --no-config ${{4:+-q}} --no-cache --max-redirect=0 --timeout=30 --tries=3 -O "$1" "$3"; fi
-""",
+    "DOWNLOAD": f'curl {CURL} "$2" "${{@:4}}" -o "$1" "$3"',
     "SHA256SUM": "sha256sum",
     "OPEN": """
 tar -xzf "$file" -C "$dir" || fail "Cannot unpack BouBou. Check free space, then try again. Nothing was changed.";
@@ -212,7 +203,7 @@ Write-Host 'Downloading BouBou @VERSION@ (@MB@ MB)';
 if ((Get-Item -LiteralPath $setup).Length -ne @SIZE@) {
 throw 'The download is incomplete. Try again. Nothing was changed.' };
 if ((& $digest $setup) -ne '@SHA256@') {
-throw 'The download does not match this release. Copy a new command from runboubou.com/download. Nothing was changed.' };
+throw 'The download does not match this release. Run the command again. Nothing was changed.' };
 if (-not (& $signed $setup)) { throw 'Windows could not verify the publisher of BouBou Setup. Nothing was changed.' };
 & $checkOffer;
 Write-Host 'Installing BouBou';
@@ -262,7 +253,7 @@ $run = "& $quoted";
 Write-Host 'Another boubou comes first and was left unchanged.';
 Write-Host "To use BouBou in this window instead: Set-Alias boubou $quoted -Scope Global -Force" };
 Write-Host "Command: $cli";
-Write-Host "Try it: $run run pocket-tts:english_2026-10 `"Hello`"";
+Write-Host "Try it: $run run pocket-tts:english_2026-10 `"The first boat leaves at sunrise.`"";
 $stopped = $null
 } catch {
 $stopped = $null; $global:LASTEXITCODE = 1; $host.UI.WriteErrorLine('BouBou: ' + $_.Exception.Message)
@@ -286,9 +277,34 @@ def command(target, version, artifact, offer_sha256):
     values.update(CHANNEL="https://dl.runboubou.com/stable.json",
                   FAILED="The download failed. Check your connection and free space, then try again. Nothing was changed.",
                   OFFER=offer_sha256,
-                  STALE="Cannot confirm this release. Check runboubou.com/download for a new command.")
+                  STALE="Cannot confirm this release. Run the command again or check runboubou.com/download.")
     if target == "windows-x64":
         return fill(WINDOWS, {"CURL_OPTIONS": CURL, "PUBLISHER": SIGNER["publisher"].replace("'", "''"), **values})
     platform = LINUX if target == "linux-x64" else MAC
     script = fill(UNIX, {**platform, **values})
     return fill(UNIX_CALLER, {"EXPORT": platform["EXPORT"], "SCRIPT": shlex.quote(script)})
+
+
+def downloads(offer, digest):
+    def render(target):
+        return command(target, offer["version"], offer["artifacts"][target], digest)
+
+    # Evaluate the PATH update in the pasting shell. Keep all installation work in the child.
+    # Bash 3.2 returns the last completed command's status on a truncated eval. Start with a
+    # failure that also works under errexit, then parse the entire case before doing any work.
+    shell = f"""! :
+case "$(uname -s)" in
+  Darwin) {render("macos-arm64")} ;;
+  Linux) {render("linux-x64")} ;;
+  *) echo "BouBou requires macOS or Linux." >&2; false ;;
+esac
+"""
+    # Keep the response in the subshell. Even a failed transfer can produce
+    # a complete script, and evaluating an empty string would report success.
+    unix = 'eval "$(bb=$(curl -qfsS https://runboubou.com/install.sh) || bb=; printf %s "${bb:-false}")"'
+    return {
+        "offer_sha256": digest,
+        "commands": {"macos-arm64": unix, "linux-x64": unix,
+                     "windows-x64": "irm https://runboubou.com/install.ps1 | iex"},
+        "scripts": {"install.sh": shell, "install.ps1": render("windows-x64") + "\r\n"},
+    }

@@ -319,7 +319,9 @@ class ReleaseChannel(unittest.TestCase):
             links = {key: item["url"] for key, item in offer["artifacts"].items() if key.startswith(target)}
             installed = {key: dict(version="boubou 1.2.3", release=release, certificate_sha256=sha256(key.encode()))
                          for key in links}
-            observed.update(copied=lines["commands"][target], links=links, installed=installed)
+            script = "install.ps1" if platform == "windows" else "install.sh"
+            observed.update(copied=lines["commands"][target], script=lines["scripts"][script],
+                            links=links, installed=installed)
             self.refuses("installation path", release_checks.verify, request, platform, observed, self.public)
             installed["terminal"] = installed[target].copy()
             self.refuses("reused", release_checks.verify, request, platform, observed, self.public)
@@ -338,6 +340,7 @@ class ReleaseChannel(unittest.TestCase):
         release_checks.verify(request, platform, observed, self.public)
         for message, changed in (("another check", dict(request=dict(request, attempt=1))),
                                  ("Unexpected record", dict(record=record.decode() + " ")),
+                                 ("Wrong hosted install script", dict(script="old")),
                                  ("Wrong install command", dict(copied="stale")), ("Wrong download links", dict(links={}))):
             self.refuses(message, release_checks.verify, request, platform, observed | changed, self.public)
 

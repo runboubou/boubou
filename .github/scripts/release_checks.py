@@ -51,6 +51,8 @@ def verify(request, platform, observed, public, previous=None):
     target = PLATFORMS[platform]
     require(commands["offer_sha256"] == request["digest"] and observed["copied"] == commands["commands"][target],
             "Wrong install command on the download page")
+    script = "install.ps1" if platform == "windows" else "install.sh"
+    require(observed.get("script") == commands["scripts"][script], "Wrong hosted install script")
     links = {name: item["url"] for name, item in offer["artifacts"].items()
              if name == target or name.startswith(target + "-")}
     require(observed["links"] == links, "Wrong download links")
