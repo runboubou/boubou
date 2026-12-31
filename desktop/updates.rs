@@ -217,8 +217,9 @@ fn prepare(root: &Path, item: &Update) -> Result<bool> {
         return Ok(true);
     }
     clear(root, &[PACKAGE])?;
+    // stage holds update.lock through verification and rename. A child
+    // may still hold the previous partial file descriptor until exec.
     let mut file = files::managed_file(&part, true)?;
-    file.try_lock()?;
     let bytes = file.metadata()?.len();
     if bytes != item.size {
         let offset = if bytes < item.size { bytes } else { 0 };
