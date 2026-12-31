@@ -288,3 +288,65 @@ fn repeated_refusals_during_detection_share_one_failure() {
         check(&d, VAD.1);
     }
 }
+
+#[test]
+fn merging_rejected_clips_preserves_the_speech_stop_and_final_buffer_state() {
+    for append_first in [true, false] {
+        let d = voice_chat(false);
+        let id = started(&hear(&d, &[1; WINDOW], &[1.])).0;
+        // Hold an input reset and leave too little room for a new chunk.
+        let reset = update(json!({"instructions":"new","audio":{"input":{"turn_detection":null}}}));
+        d.session
+            .send_sized(None, reset, MAX_QUEUED_BYTES - WINDOW)
+            .unwrap();
+        let (count, _) = d.job();
+        for i in 0..100 {
+            assert!(d.send(reply(json!({}))).is_empty());
+            let stale = Command::Commit {
+                after: Some("stale".into()),
+            };
+            let (command, code) = if (i % 2 == 0) == append_first {
+                (Command::Append(vec![2; WINDOW]), "input_too_long")
+            } else {
+                (stale, "stale_position")
+            };
+            assert_eq!(error(&d.send(command)).0, code);
+            assert_eq!(error(&d.cancel()).0, "response_cancelled");
+        }
+        d.session.reject_user_input();
+        let events = d.finish(&count, ResultPart::Failed);
+        let stops = events
+            .iter()
+            .filter(|e| matches!(&e.kind, Output::Stopped{item_id,..} if item_id == &id));
+        assert_eq!(stops.count(), usize::from(append_first));
+        assert_eq!(
+            error(&d.send(reply(json!({})))),
+            ("invalid_conversation_item", "input")
+        );
+        let expected = if append_first {
+            "input_audio_buffer_commit_empty"
+        } else {
+            "invalid_request"
+        };
+        assert_eq!(error(&d.send(Command::Commit { after: None })).0, expected);
+    }
+}
+
+#[test]
+fn applying_edits_ahead_of_an_automatic_reply_releases_queue_slots() {
+    let d = voice_chat(false);
+    d.update(json!({"audio":{"input":{"turn_detection":{"create_response":true}}}}));
+    let (running, _) = d.begin(json!({"user_text":"first"}));
+    committed(&hear(&d, &[1; 2 * WINDOW], &[1., 0.]));
+    let (stt, _) = d.job();
+    transcript(&d.finish(&stt, ResultPart::Transcript("second".into(), None)));
+    d.session.reject_user_input();
+    for _ in 0..100 {
+        let edit = update(json!({"audio":{"input":{"turn_detection":{"threshold":0.5}}}}));
+        d.session.send(None, edit).unwrap();
+        d.session.reject_user_input();
+        updated(&d.take());
+    }
+    assert_eq!(d.session.0.borrow().waiting.len(), 2);
+    assert!(!running.cancelled());
+}

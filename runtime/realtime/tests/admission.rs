@@ -439,6 +439,64 @@ fn a_late_failure_keeps_its_cause() {
 }
 
 #[test]
+fn cancelling_between_failed_inputs_preserves_queue_capacity() {
+    for targeted in [true, false] {
+        let d = Driver::new(all());
+        d.send(record("earlier"));
+        for _ in 0..100 {
+            d.session.reject_user_input();
+            assert!(d.submit("pending", reply(json!({}))).is_empty());
+            d.session.reject_user_input();
+            let events = d.send(Command::Cancel {
+                target: targeted.then(|| Target::Request("pending".into())),
+                stopped: Some(false),
+            });
+            assert_eq!(error(&events), ("response_cancelled", "response"));
+        }
+        assert_eq!(d.session.0.borrow().waiting.len(), 1);
+        assert!(d.session.can_queue(1));
+        assert!(d.send(reply(json!({}))).is_empty());
+        let events = d.count(20);
+        recorded(&events);
+        assert_eq!(error(&events), ("invalid_conversation_item", "input"));
+        d.idle();
+    }
+}
+
+#[test]
+fn cancelling_newest_first_keeps_the_failure_before_each_waiter() {
+    let d = Driver::new(all());
+    d.send(record("earlier"));
+    d.submit("first", reply(json!({"user_text":"first"})));
+    d.session.reject_user_input();
+    d.submit("waiter", reply(json!({})));
+    for n in 0..61 {
+        assert!(
+            d.submit(&n.to_string(), reply(json!({"user_text":"later"})))
+                .is_empty()
+        );
+    }
+    assert!(!d.session.can_queue(1));
+    for id in (0..61).rev().map(|n| n.to_string()).chain(["first".into()]) {
+        let events = d.send(Command::Cancel {
+            target: Some(Target::Request(id.clone())),
+            stopped: Some(false),
+        });
+        assert_eq!(events[0].request.as_ref(), Some(&id));
+        assert_eq!(error(&events).0, "response_cancelled");
+    }
+    assert!(d.send(reply(json!({}))).is_empty());
+    let events = d.count(20);
+    recorded(&events);
+    assert_eq!(events[1].request.as_deref(), Some("waiter"));
+    assert_eq!(error(&events[1..2]), ("invalid_conversation_item", "input"));
+    assert_eq!(error(&events[2..]), ("response_cancelled", "input"));
+    d.idle();
+    let (_, p) = d.begin(json!({"user_text":"fresh"}));
+    assert_eq!(contents(&p), ["earlier", "fresh"]);
+}
+
+#[test]
 fn cancelling_a_queued_question_cannot_redirect_its_follower_to_an_older_question() {
     let d = Driver::new(all());
     d.insert("old");

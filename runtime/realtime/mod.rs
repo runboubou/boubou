@@ -117,10 +117,16 @@ enum Input {
     // Reserve the capture's place while scoring. A later rejection must
     // leave a failure here unless detection produces a complete turn.
     Listening { damaged: bool },
-    Failed(&'static str),
-    Discard(InvalidInput, &'static str),
+    Failed(&'static str, Option<Discard>),
     Capture(Capture),
     Auto(u64),
+}
+
+// The first rejected chunk can stop active speech. The last rejection
+// determines whether the buffer is clear or invalid until the next commit.
+struct Discard {
+    first: InvalidInput,
+    last: Option<InvalidInput>,
 }
 
 #[derive(PartialEq)]
@@ -365,6 +371,9 @@ impl State {
             && let Some(next) = self.waiting.remove(at)
         {
             self.dispatch(next, at)?;
+            if at > 0 {
+                self.coalesce_failures();
+            }
             return Ok(true);
         }
         Ok(false)
@@ -373,12 +382,15 @@ impl State {
     fn dispatch(&mut self, input: Input, at: usize) -> Result<()> {
         let request = match input {
             Input::Listening { .. } => unreachable!("pending capture blocks dispatch"),
-            Input::Discard(kind, code) => {
+            Input::Failed(code, Some(discard)) => {
                 self.barrier(at, code);
-                self.discard_audio(kind);
+                self.discard_audio(discard.first);
+                if let Some(last) = discard.last {
+                    self.discard_audio(last);
+                }
                 return Ok(());
             }
-            Input::Failed(code) => {
+            Input::Failed(code, None) => {
                 self.failed_input = Some(code);
                 return Ok(());
             }
@@ -503,7 +515,7 @@ impl State {
                 let boundary = self.audio.scored(&binding, state, scores);
                 return self.listen(boundary);
             }
-            self.input(Input::Failed("input_audio_transcription_failed"))?;
+            self.input(Input::Failed("input_audio_transcription_failed", None))?;
             self.invalidate_audio();
             self.refuse(
                 None,

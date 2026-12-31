@@ -14,7 +14,7 @@ impl Input {
     }
 
     fn rejects_audio(&self) -> bool {
-        matches!(self, Self::Discard(..))
+        matches!(self, Self::Failed(_, Some(_)))
             || matches!(
                 self.command(),
                 Some(Command::Invalid {
@@ -248,7 +248,7 @@ impl State {
                     return self.dispatch(input, 0);
                 }
                 Some(Command::Clear) => {
-                    self.waiting.retain(|i| !i.audio());
+                    self.take_appends(false);
                     return self.dispatch(input, 0);
                 }
                 _ if input.rejects_audio() && self.settings.detect.is_some() => {
@@ -264,18 +264,7 @@ impl State {
                         return Ok(());
                     }
                     self.stop_listening();
-                    self.waiting.retain_mut(|i| {
-                        let Input::Request(Request {
-                            command: Command::Append(pcm),
-                            ..
-                        }) = i
-                        else {
-                            return true;
-                        };
-                        self.audio
-                            .append(std::mem::take(pcm), &self.settings, &self.models);
-                        false
-                    });
+                    self.take_appends(true);
                     position = self.waiting.len();
                 }
                 _ => (),
@@ -284,7 +273,7 @@ impl State {
         if !self.blocked(&input) && self.waiting.is_empty() {
             return self.dispatch(input, 0);
         }
-        if matches!(input, Input::Capture(_) | Input::Failed(_))
+        if matches!(input, Input::Capture(_) | Input::Failed(..))
             && let Some(at) = self.waiting.iter().position(Input::listening)
         {
             // The detector's own result now guards this position.
@@ -293,6 +282,24 @@ impl State {
         }
         self.enqueue(input, position);
         Ok(())
+    }
+
+    fn take_appends(&mut self, commit: bool) {
+        self.waiting.retain_mut(|i| {
+            let Input::Request(Request {
+                command: Command::Append(pcm),
+                ..
+            }) = i
+            else {
+                return true;
+            };
+            if commit {
+                self.audio
+                    .append(std::mem::take(pcm), &self.settings, &self.models);
+            }
+            false
+        });
+        self.coalesce_failures();
     }
 
     pub(super) fn discard_audio(&mut self, kind: InvalidInput) {
@@ -322,6 +329,7 @@ impl State {
             } else {
                 self.dispatch(input, at)?;
             }
+            self.coalesce_failures();
         }
         Ok(())
     }
@@ -342,16 +350,12 @@ impl State {
                 self.retire_audio(at, true);
             }
         }
+        self.coalesce_failures();
     }
 
     fn retire_audio(&mut self, at: usize, rejected: bool) {
         let removed = self.waiting.remove(at);
-        // Removing a capture can bring two failures together. Reinsert
-        // the later one through barrier so only the latest reason survives.
-        if let Some(&Input::Failed(code)) = self.waiting.get(at) {
-            self.waiting.remove(at);
-            self.barrier(at, code);
-        } else if rejected || matches!(removed, Some(Input::Listening { damaged: true })) {
+        if rejected || matches!(removed, Some(Input::Listening { damaged: true })) {
             self.barrier(at, TRANSCRIPTION_FAILED);
         }
     }
@@ -363,7 +367,7 @@ impl State {
             if self.settings.detect.is_some() {
                 self.fail_pending_audio(matches!(kind, InvalidInput::Append));
             } else {
-                self.waiting.retain(|i| !i.audio());
+                self.take_appends(false);
             }
             if self.checking.is_none() {
                 self.discard_audio(kind);
@@ -371,39 +375,72 @@ impl State {
                 return;
             }
         }
-        if let Some(last @ (Input::Failed(_) | Input::Discard(..))) = self.waiting.back_mut() {
-            *last = Input::Discard(kind, TRANSCRIPTION_FAILED);
-        } else {
-            self.waiting
-                .push_back(Input::Discard(kind, TRANSCRIPTION_FAILED));
-        }
+        self.waiting.push_back(Input::Failed(
+            TRANSCRIPTION_FAILED,
+            Some(Discard {
+                first: kind,
+                last: None,
+            }),
+        ));
+        self.coalesce_failures();
     }
 
     pub(super) fn barrier(&mut self, at: usize, code: &'static str) {
         if at > 0
-            && let Input::Failed(earlier) | Input::Discard(_, earlier) = &mut self.waiting[at - 1]
+            && let Input::Failed(earlier, _) = &mut self.waiting[at - 1]
         {
             *earlier = code;
         } else {
-            self.waiting.insert(at, Input::Failed(code));
+            self.waiting.insert(at, Input::Failed(code, None));
         }
+    }
+
+    // Removing a request, edit or capture can join failures. The later
+    // reason wins, but a rejected text input cannot undo audio cleanup.
+    pub(super) fn coalesce_failures(&mut self) {
+        if self.waiting.len() < 2 {
+            return;
+        }
+        let mut queue = Vec::from(std::mem::take(&mut self.waiting));
+        queue.dedup_by(|later, earlier| {
+            let (Input::Failed(next, after), Input::Failed(code, before)) = (later, earlier) else {
+                return false;
+            };
+            *code = *next;
+            if let Some(discard) = after.take() {
+                if let Some(first) = before {
+                    first.last = Some(discard.last.unwrap_or(discard.first));
+                } else {
+                    *before = Some(discard);
+                }
+            }
+            true
+        });
+        self.waiting = queue.into();
     }
 
     fn queue_room(&self, committing: bool) -> (bool, usize) {
         let mut count = 0;
         let mut bytes = self.preparing.as_ref().map_or(0, |p| p.plan.bytes)
             + self.recognition.as_ref().map_or(0, |r| r.capture.bytes);
+        // A commit absorbs queued samples, joining the failures on either side.
+        let mut previous_failed = false;
         for input in &self.waiting {
-            if !committing || !input.pending_audio() {
-                count += 1;
-                bytes += input.bytes();
+            if committing && input.pending_audio() {
+                continue;
             }
+            let failed = matches!(input, Input::Failed(..));
+            if !previous_failed || !failed {
+                count += 1;
+            }
+            previous_failed = failed;
+            bytes += input.bytes();
         }
         (count < 64, MAX_QUEUED_BYTES.saturating_sub(bytes))
     }
 
     fn enqueue(&mut self, input: Input, at: usize) {
-        if let Input::Failed(code) = input {
+        if let Input::Failed(code, None) = input {
             self.barrier(at, code);
             return;
         }
@@ -507,6 +544,7 @@ impl State {
         self.checking = None;
         if let Some(at) = self.waiting.iter().position(Input::listening) {
             self.retire_audio(at, false);
+            self.coalesce_failures();
         }
     }
 
@@ -577,7 +615,7 @@ impl State {
                     )?;
                 }
                 Boundary::Overflow(at) => {
-                    self.input(Input::Failed("audio_too_long"))?;
+                    self.input(Input::Failed("audio_too_long", None))?;
                     self.stop_speech(at);
                     self.refuse(None, "audio_too_long", "audio");
                 }
@@ -628,7 +666,7 @@ impl State {
             }
             Err(code) => {
                 self.discard_preview();
-                self.waiting.insert(at, Input::Failed(TRANSCRIPTION_FAILED));
+                self.barrier(at, TRANSCRIPTION_FAILED);
                 self.refuse(request, code, "audio");
             }
         }

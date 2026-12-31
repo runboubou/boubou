@@ -54,6 +54,7 @@ impl State {
                 unreachable!()
             };
             self.cancel_pending(req, at);
+            self.coalesce_failures();
         } else {
             self.refuse(request, "response_not_found", "request_id");
         }
@@ -132,6 +133,7 @@ impl State {
                 other => self.waiting.push_back(other),
             }
         }
+        self.coalesce_failures();
         if let Some(active) = self
             .recognition
             .take_if(|r| command.is_some() && r.capture.reply == ReplyMode::Standalone)
