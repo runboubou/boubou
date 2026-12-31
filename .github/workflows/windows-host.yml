@@ -72,7 +72,8 @@ jobs:
       # The hosted desktop build refreshes this cache even when team checks pass.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: windows-portable
+          shared-key: windows-desktop-portable
+          save-if: false
       - name: Clippy
         run: |
           . ./.github/scripts/windows_toolchain.ps1
@@ -97,7 +98,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: windows-portable
+          shared-key: windows-desktop-portable
           save-if: ${{ github.event_name == 'push' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
@@ -142,9 +143,9 @@ jobs:
       - name: Refuse a signature without a timestamp, and verify a Setup signed with a test certificate
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.python.outcome == 'success' }}
         timeout-minutes: 8
-        run: >
-          ./.github/scripts/test_windows_signatures_fixture.ps1
-          -UnsignedDesktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe -Workers workers
+        run: |
+          . ./.github/scripts/windows_toolchain.ps1
+          ./.github/scripts/test_windows_signatures_fixture.ps1 -UnsignedDesktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe -Workers workers
 
   setups:
     runs-on: windows-2025
@@ -157,10 +158,15 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
           rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-crates
+          cache-targets: false
+          save-if: ${{ github.event_name == 'push' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      # The next step builds offline and in its own folder, so of the cache it could use only the crates.
+      # The next step builds offline in its own temp folder, so cache only the downloaded crates.
       - name: Download the crates
         run: cargo fetch --locked --target x86_64-pc-windows-msvc
       - name: Install, update and recover with BouBou Setup

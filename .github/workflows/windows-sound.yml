@@ -74,14 +74,17 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: windows-portable
+          shared-key: windows-desktop-portable
           save-if: false
       - name: Build the tests
-        run: cargo test --locked --target x86_64-pc-windows-msvc -p boubou-game-link --lib --no-run
+        run: |
+          . ./.github/scripts/windows_toolchain.ps1
+          cargo test --locked --target x86_64-pc-windows-msvc -p boubou-game-link --lib --no-run
       # Use a fresh WASAPI client process for each test. Remove the device last.
       - name: Play, stop and lose the output
         timeout-minutes: 5
         run: |
+          . ./.github/scripts/windows_toolchain.ps1
           $cases = @(
             'windows::turn::tests::a_real_output_is_silent_after_a_press'
             'windows::playback::loopback::a_real_output_is_silent_after_a_stop_and_plays_the_next_reply'

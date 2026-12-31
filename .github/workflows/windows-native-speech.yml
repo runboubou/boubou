@@ -45,9 +45,9 @@ jobs:
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.event_name == 'push'
         with:
           shared-key: windows-native-speech
+          save-if: ${{ github.event_name == 'push' }}
       - name: Build the optimized CPU workers and bind the CLI to their receipt
         run: |
           . ./.github/scripts/windows_toolchain.ps1
