@@ -29,8 +29,6 @@ use finder::MailboxKind;
 pub(crate) use finder::Mailboxes;
 use press::Voice;
 use protocol::{APP_BYTES, Frame, HOST_BYTES, Input, MAX, Outbox, Request, refusal};
-#[cfg(windows)]
-pub use report::reports_folder;
 use requests::{Pending, Requests};
 use serde_json::{Value, json};
 use std::{

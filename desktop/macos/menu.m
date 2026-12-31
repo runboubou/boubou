@@ -460,26 +460,11 @@ void bou_path_error(const char *message) {
     dispatch_async(dispatch_get_main_queue(), ^{ bou_error(text.UTF8String); });
 }
 
-// The Finder handles Trash and any system confirmation. Do not remove the
-// account's settings until the application has actually left Applications.
-bool bou_trash(const char *path, bool uninstall) {
+// Login can run before Finder. Leave the previous bundle in place on failure.
+bool bou_trash(const char *path) {
     @autoreleasepool {
         NSURL *url = [NSURL fileURLWithPath:String(path)];
-        __block BOOL done = NO, removed = NO;
-        [NSWorkspace.sharedWorkspace recycleURLs:@[url] completionHandler:^(NSDictionary *items, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                removed = error == nil && items[url] != nil;
-                done = YES;
-            });
-        }];
-        while (!done) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-        if (removed && uninstall) {
-            [SMAppService.mainAppService unregisterAndReturnError:NULL];
-            NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-            [prefs removeObjectForKey:@"OfferedLogin"];
-            [prefs removeObjectForKey:@"Paused"];
-        }
-        return removed;
+        return [NSFileManager.defaultManager trashItemAtURL:url resultingItemURL:NULL error:NULL];
     }
 }
 
@@ -509,16 +494,7 @@ void bou_toggle_login(void) {
 
 
 void bou_open(const char *url) {
-    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
-    if (url) [workspace openURL:[NSURL URLWithString:String(url)]];
-    else [workspace openURL:[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"licenses"]];
-}
-
-void bou_reports(void) {
-    NSURL *root = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
-        inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"boubou/reports"];
-    [NSFileManager.defaultManager createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:nil];
-    [NSWorkspace.sharedWorkspace openURL:root];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:String(url)]];
 }
 
 void bou_prepare(void) {
@@ -526,10 +502,11 @@ void bou_prepare(void) {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
     if (![prefs boolForKey:@"OfferedLogin"]) {
         SMAppService *service = SMAppService.mainAppService;
-        if (service.status == SMAppServiceStatusNotRegistered) {
-            [service registerAndReturnError:NULL];
+        SMAppServiceStatus status = service.status;
+        if (status == SMAppServiceStatusEnabled || status == SMAppServiceStatusRequiresApproval ||
+            [service registerAndReturnError:NULL]) {
+            [prefs setBool:YES forKey:@"OfferedLogin"];
         }
-        [prefs setBool:YES forKey:@"OfferedLogin"];
     }
     // CLI diagnostics can include conversation text.
     freopen("/dev/null", "w", stdout);

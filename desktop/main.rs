@@ -19,10 +19,16 @@ mod linux;
 mod macos;
 #[cfg(unix)]
 mod unix;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod unix_data;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod unix_path;
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod updates;
 #[cfg(all(test, not(windows)))]
 #[path = "windows/view.rs"]
 mod view;
@@ -31,11 +37,13 @@ mod windows;
 
 /// Independent servers and downloads can use the same store without
 /// running an installed command. Claim both before asking Desktop to exit.
+#[cfg(any(windows, target_os = "linux", test))]
 struct Removal {
     manual: Option<std::fs::File>,
     models: Option<boubou_runtime::models::cache::ModelRemoval>,
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 impl Removal {
     fn busy(error: &anyhow::Error) -> bool {
         matches!(

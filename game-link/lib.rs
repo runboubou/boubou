@@ -19,5 +19,3 @@ pub mod windows;
 use boubou_runtime::test_support;
 
 pub const LOG_FILES: [&str; 3] = ["boubou.log", "boubou.1.log", "boubou.2.log"];
-#[cfg(windows)]
-pub use link::reports_folder;

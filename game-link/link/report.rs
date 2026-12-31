@@ -172,7 +172,7 @@ fn without(text: &str, home: &Path) -> String {
     out + &text[from..]
 }
 /// The folder that reports are saved in. It is created if it is missing.
-pub fn reports_folder() -> Result<PathBuf> {
+fn reports_folder() -> Result<PathBuf> {
     let folder = dirs::data_local_dir()
         .context("Cannot find a folder for reports")?
         .join("boubou")

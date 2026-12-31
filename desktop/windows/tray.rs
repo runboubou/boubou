@@ -11,9 +11,8 @@ use super::{
 };
 use crate::activity::Navigation;
 use boubou_desktop::{Action as Choice, Activity, App, DOCS, Kind, Menu, Page, Row};
-use boubou_game_link::{
-    reports_folder,
-    windows::{Action, Approvals, Setup, State, Status, Switch, Trouble, VoiceOff},
+use boubou_game_link::windows::{
+    Action, Approvals, Setup, State, Status, Switch, Trouble, VoiceOff,
 };
 use boubou_runtime::activity::{Activity as Host, Busy, Snapshot};
 use std::{
@@ -500,6 +499,7 @@ impl App for Desktop {
             Choice::ResumeGame => act(SetupAction::Resume),
             Choice::Retry(0) => act(SetupAction::TryAgain),
             Choice::Retry(id) => send(Action::Retry(id)),
+            Choice::Updates => crate::updates::toggle(),
             Choice::Login => {
                 let keys = Keys::user();
                 match startup::state(&keys) {
@@ -571,8 +571,13 @@ unsafe fn track_menu(window: HWND, at: POINT, from: From) {
                     warn(format!("BouBou could not open {DOCS}"));
                 }
             }
-            Some(Choice::Reports) => open_reports(window),
-            Some(Choice::Licenses) => open_licenses(window),
+            Some(Choice::UpdateNow) => {
+                if activity().maintenance().is_err() {
+                    warn(super::owner::IN_USE.into());
+                } else {
+                    crate::updates::now(|message| warn(message.into()), super::owner::IN_USE);
+                }
+            }
             Some(Choice::Voice) => {
                 let current = game();
                 if switch(&current) == menu.voice.as_ref()
@@ -666,31 +671,6 @@ pub(super) fn toggle_startup(window: HWND, keys: &Keys, current: Startup) -> boo
     }
     false
 }
-
-/// Opens the folder that reports are saved in, or says why it can't.
-fn open_reports(window: HWND) {
-    let why = match reports_folder() {
-        Ok(folder) if open(window, folder.as_os_str()) => return,
-        Ok(_) => NOT_SHOWN.into(),
-        Err(error) => error.to_string(),
-    };
-    warn(format!(
-        "BouBou could not open %LOCALAPPDATA%\\BouBou\\reports.\n\n{why}"
-    ));
-}
-
-/// Opens the license texts beside the app.
-fn open_licenses(window: HWND) {
-    let why = match std::env::current_exe().map(|exe| exe.with_file_name("licenses")) {
-        Ok(folder) if !folder.is_dir() => format!("{} is missing.", folder.display()),
-        Ok(folder) if open(window, folder.as_os_str()) => return,
-        Ok(_) => NOT_SHOWN.into(),
-        Err(error) => error.to_string(),
-    };
-    warn(format!("BouBou could not open its licenses.\n\n{why}"));
-}
-
-const NOT_SHOWN: &str = "Windows could not show the folder.";
 
 /// Shows a message on a thread of its own, so the menu and Quit still work.
 fn warn(text: String) {

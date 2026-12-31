@@ -18,7 +18,7 @@ mod window;
 use boubou_game_link::windows::{self as console, Action, Approvals, Options, Trouble, log};
 use boubou_runtime::{Runtime, activity::Listener};
 use clap::Parser;
-use owner::{Owner, data_folder};
+use owner::{AUTOMATIC, Owner, data_folder};
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -83,7 +83,7 @@ pub fn main() -> ExitCode {
     // No console: standard handles may be closed, so failures only set the exit code.
     // With options that don't parse the app still starts, and its menu says how to correct them.
     let mut args: Vec<_> = std::env::args_os().collect();
-    let background = take_background(&mut args);
+    let (background, natural) = take_launch(&mut args);
     let options = Developer::try_parse_from(args);
     let installed = std::env::current_exe()
         .and_then(|p| p.canonicalize())
@@ -137,11 +137,14 @@ pub fn main() -> ExitCode {
             Err(_) => return ExitCode::FAILURE,
         }
     }
+    // Until this works, Windows starts Velopack's uninstall, which leaves the data.
+    let managed = uninstall::register().is_ok() && installed && folder == lock;
+    if managed && natural && crate::updates::on_launch(background) {
+        return ExitCode::SUCCESS;
+    }
     if boubou_runtime::installation::pin_desktop(&owner._lock).is_err() {
         return ExitCode::FAILURE;
     }
-    // Until this works, Windows starts Velopack's uninstall, which leaves the data.
-    let _ = uninstall::register();
     let _log = log::open(&folder.join("logs"));
     // A registry failure must not keep BouBou out of the notification area.
     let keys = startup::Keys::user();
@@ -202,6 +205,9 @@ pub fn main() -> ExitCode {
     if api.is_err() {
         tray::activity().set_listener(Listener::Failed);
     }
+    if managed {
+        crate::updates::start();
+    }
     let result = tray::run(false, background, first);
     let deadline = Instant::now() + QUIT_WAIT;
     stop.store(true, Ordering::Release);
@@ -215,6 +221,40 @@ pub fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => failed(),
+    }
+}
+
+/// Starts a verified Setup. If the person asked, it behaves as when they open it themselves. An
+/// automatic update needs this process to exit now, and Setup reopens BouBou whatever happens.
+/// `false` if this is not the time.
+pub(crate) fn apply_update(file: &Path, automatic: bool, background: bool) -> anyhow::Result<bool> {
+    let data = owner::known_folder()?;
+    let mut setup = Command::new(file);
+    // The Start menu can set ours to the folder that Setup has to move.
+    setup.current_dir(&data);
+    if automatic {
+        // Setup refuses both of these, and then could not reopen BouBou.
+        if !command::ordinary_user()? || data_folder()? != data {
+            return Ok(false);
+        }
+        // Do not close the launching desktop for a known live command.
+        // Setup must independently reserve the real writer lock at handoff.
+        if owner::reserve().is_err() {
+            return Ok(false);
+        }
+        setup.arg(AUTOMATIC);
+        setup
+            .args(background.then_some(startup::BACKGROUND))
+            .spawn()?;
+        return Ok(true);
+    }
+    // We are on the update thread. A refused handoff must put the action
+    // back and permit the next natural launch to try again.
+    match setup.arg("--silent").status()?.code() {
+        Some(0) => Ok(true),
+        Some(1 | 2) => Ok(false),
+        Some(10) => Err(boubou_desktop::install::Unavailable.into()),
+        _ => anyhow::bail!("Update did not complete"),
     }
 }
 
@@ -275,13 +315,18 @@ fn installer_hook(mut args: impl Iterator<Item = OsString>) -> Option<InstallerH
         .then_some(parsed)
 }
 
-/// Whether Windows started BouBou at sign-in. If so, no option is left.
-fn take_background(args: &mut Vec<OsString>) -> bool {
+/// Whether BouBou starts in the background, as at sign-in, and whether an update may go first. Only
+/// developer options are left. Setup could not repeat those, and its own launch must not loop.
+fn take_launch(args: &mut Vec<OsString>) -> (bool, bool) {
+    let reopened = args.get(1).is_some_and(|arg| arg == AUTOMATIC);
+    if reopened {
+        args.remove(1);
+    }
     let background = args.iter().skip(1).eq([startup::BACKGROUND]);
     if background {
         args.truncate(1);
     }
-    background
+    (background, !reopened && args.len() == 1)
 }
 
 /// Give an app a mailbox or per-launch microphone approval. Models come from the app.
@@ -354,14 +399,22 @@ mod tests {
     }
 
     #[test]
-    fn only_the_command_of_start_with_windows_is_a_background_launch() {
-        for (args, background) in [
-            (&["boubou-desktop"][..], false),
-            (&["boubou-desktop", "--background"], true),
-            (&["boubou-desktop", "--background", "--runner=r"], false),
+    fn only_a_launch_that_setup_can_repeat_updates_first_and_only_once() {
+        for (args, launch, left) in [
+            (&[][..], (false, true), 0),
+            (&["--background"], (true, true), 0),
+            (&["--background", "--runner=r"], (false, false), 2),
+            (&["--game-folder=g"], (false, false), 1),
+            (&[AUTOMATIC], (false, false), 0),
+            (&[AUTOMATIC, "--background"], (true, false), 0),
         ] {
-            let mut args = args.iter().map(OsString::from).collect();
-            assert_eq!(take_background(&mut args), background);
+            let mut given = ["boubou-desktop"]
+                .iter()
+                .chain(args)
+                .map(OsString::from)
+                .collect();
+            assert_eq!(take_launch(&mut given), launch, "{args:?}");
+            assert_eq!(given.len(), 1 + left, "{args:?}");
         }
     }
 

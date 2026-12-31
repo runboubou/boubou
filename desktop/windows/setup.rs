@@ -11,8 +11,8 @@
 use crate::{
     command,
     owner::{
-        CHECK, CLAIM_WAIT, IN_USE, INSTALLED, Owner, RECOVER, RECOVERY, REGULAR, RUN, SETUP, Taken,
-        data_folder, reserve,
+        AUTOMATIC, CHECK, CLAIM_WAIT, IN_USE, INSTALLED, Owner, RECOVER, RECOVERY, REGULAR, RUN,
+        SETUP, Taken, data_folder, reserve,
     },
     startup,
 };
@@ -109,17 +109,30 @@ pub(crate) fn main() -> ExitCode {
     // SAFETY: this only sets flags of this process, which the programs it starts inherit.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     let silent = has("--silent");
+    let automatic = has(AUTOMATIC);
     let background = silent || has(startup::BACKGROUND);
-    let result = match Setup::new(background) {
+    let result = match Setup::new(background, automatic) {
         _ if !command::ordinary_user().unwrap_or(false) => Err(Trouble::Elevated),
         Ok(setup) if has(RECOVER) => setup.recover(),
-        Ok(setup) => setup.install(),
+        Ok(setup) => {
+            let result = setup.install();
+            if let Err(trouble) = result {
+                if let Ok(file) = env::current_exe() {
+                    setup.allow_retry(&file, trouble);
+                }
+                // Only an automatic handoff made the launching desktop quit.
+                if automatic {
+                    setup.open();
+                }
+            }
+            result
+        }
         Err(_) => Err(Trouble::Unchanged),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(trouble) => {
-            if !silent {
+            if !silent && !automatic {
                 say(trouble.says());
             }
             ExitCode::from(trouble as u8)
@@ -134,10 +147,12 @@ struct Setup {
     previous: PathBuf,
     /// Whether nobody asked for BouBou, so its window stays closed.
     background: bool,
+    /// Whether a starting desktop handed over to this update and is quitting.
+    automatic: bool,
 }
 
 impl Setup {
-    fn new(background: bool) -> io::Result<Self> {
+    fn new(background: bool, automatic: bool) -> io::Result<Self> {
         let local = dirs::data_local_dir().ok_or(ErrorKind::NotFound)?;
         let data = data_folder()?;
         if !data
@@ -151,11 +166,29 @@ impl Setup {
             previous: data.join(PREVIOUS),
             data,
             background,
+            automatic,
         })
+    }
+
+    // Update Now can also lose connectivity after the desktop verified
+    // the offer. Let the next launch retry, but keep real trial failures
+    // suppressed. A separate installer cannot clear this download's marker.
+    fn allow_retry(&self, file: &Path, trouble: Trouble) {
+        if file
+            .as_os_str()
+            .eq_ignore_ascii_case(self.data.join("update.exe").as_os_str())
+            && matches!(trouble, Trouble::Busy | Trouble::Game | Trouble::Verify)
+        {
+            let _ = fs::remove_file(self.data.join("update.failed"));
+        }
     }
 
     fn install(&self) -> Result<(), Trouble> {
         let own = Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo checks its version");
+        let mut owner = self
+            .automatic
+            .then(|| wait_for_desktop(&self.data))
+            .transpose()?;
         let reserved = match reserve() {
             Ok(writer) => writer,
             Err(Taken::Busy) => {
@@ -175,9 +208,10 @@ impl Setup {
         };
         let change = pending(&reserved).map_err(|_| Trouble::Unchanged)?;
         let replacing_first = change == Some(false);
-        let mut owner = None;
         if let Some(update) = change {
-            owner = Some(Owner::take(&self.data)?);
+            if owner.is_none() {
+                owner = Some(Owner::take(&self.data)?);
+            }
             if update {
                 self.finish(&reserved)?;
             } else {
@@ -235,7 +269,10 @@ impl Setup {
             self.finish(&reserved)?;
         }
         drop((owner, reserved));
-        self.open();
+        // `main` reopens BouBou after any failed automatic update.
+        if result.is_ok() || !self.automatic {
+            self.open();
+        }
         result
     }
 
@@ -408,7 +445,7 @@ impl Setup {
         let path = self.data.join(SETUP);
         // Only the bytes. `fs::copy` would keep the mark of a downloaded file, and Windows would
         // then ask at the next sign-in before it runs the copy.
-        write_program(&path, &fs::read(env::current_exe()?)?)?;
+        write_program(&path, File::open(env::current_exe()?)?)?;
         let command = format!("\"{}\" {RECOVER} {}", path.display(), startup::BACKGROUND);
         if command.encode_utf16().count() > RUN_LIMIT {
             return Err(ErrorKind::InvalidFilename.into());
@@ -529,8 +566,24 @@ impl Setup {
     fn open(&self) {
         let _ = Command::new(self.app.join(APP))
             .current_dir(&self.data)
+            .stdin(Stdio::null())
+            // Setup's own launch must never re-enter the update it just tried.
+            .arg(AUTOMATIC)
             .args(self.background.then_some(startup::BACKGROUND))
             .spawn();
+    }
+}
+
+/// Unlike `Owner::take`, this never asks a running desktop to quit.
+fn wait_for_desktop(data: &Path) -> Result<Owner, Taken> {
+    let deadline = Instant::now() + CLAIM_WAIT;
+    loop {
+        match Owner::claim(data) {
+            Ok(Some(owner)) => return Ok(owner),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
+            Ok(None) => return Err(Taken::Busy),
+            Err(_) => return Err(Taken::Failed),
+        }
     }
 }
 
@@ -561,9 +614,9 @@ fn mark(mut file: &File, pending: Option<bool>) -> io::Result<()> {
 }
 
 // Never truncate a link or leave half a recovery program behind.
-fn write_program(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_program(path: &Path, mut program: impl Read) -> io::Result<()> {
     let mut next = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    next.write_all(bytes)?;
+    io::copy(&mut program, &mut next)?;
     next.as_file().sync_all()?;
     next.persist(path).map_err(|e| e.error)?;
     Ok(())
@@ -670,8 +723,24 @@ mod tests {
             previous: data.join(PREVIOUS),
             data,
             background: true,
+            automatic: false,
         };
         (folder, setup)
+    }
+
+    #[test]
+    fn a_lost_connection_during_update_now_still_allows_the_next_launch_to_retry() {
+        let folder = tempfile::tempdir().unwrap();
+        let (_, mut setup) = setup("retry");
+        setup.data = folder.path().to_owned();
+        let marker = setup.data.join("update.failed");
+        let update = setup.data.join("update.exe");
+        fs::write(&marker, "digest").unwrap();
+        setup.allow_retry(&folder.path().join("other.exe"), Trouble::Verify);
+        setup.allow_retry(&update, Trouble::WentBack);
+        assert!(marker.exists());
+        setup.allow_retry(&setup.data.join("Update.exe"), Trouble::Verify);
+        assert!(!marker.exists());
     }
 
     fn write(root: &Path, id: &str, version: &str) {
@@ -754,6 +823,29 @@ mod tests {
             "{output}"
         );
         reserve(root.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovery_program_is_replaced_whole_and_without_the_mark_of_a_download() -> io::Result<()> {
+        struct Cut;
+        impl Read for Cut {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(ErrorKind::BrokenPipe.into())
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let download = root.path().join("download.exe");
+        fs::write(&download, "new")?;
+        fs::write(root.path().join("download.exe:Zone.Identifier"), "mark")?;
+        let saved = root.path().join(SETUP);
+        fs::write(&saved, "old")?;
+        assert!(write_program(&saved, (&b"half"[..]).chain(Cut)).is_err());
+        assert_eq!(fs::read(&saved)?, b"old");
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
+        write_program(&saved, File::open(&download)?)?;
+        assert_eq!(fs::read(&saved)?, b"new");
+        assert!(fs::read(root.path().join(format!("{SETUP}:Zone.Identifier"))).is_err());
         Ok(())
     }
 

@@ -116,8 +116,8 @@ unsafe extern "C" fn menu_render(context: *mut c_void, view: *mut c_void) {
                         row.action,
                         Some(
                             Action::Docs
-                                | Action::Reports
-                                | Action::Licenses
+                                | Action::UpdateNow
+                                | Action::Updates
                                 | Action::Login
                                 | Action::Microphone
                         )

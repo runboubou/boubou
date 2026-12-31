@@ -13,13 +13,8 @@ const DEFAULT_BIN: &str = ".local/bin";
 /// An exact copy of this line is what BouBou owns in a shell profile. It goes first, where an
 /// unfinished last line cannot absorb it and removing it restores every other byte.
 const LINE: &str = r#"case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$PATH:$HOME/.local/bin" ;; esac # BouBou PATH"#;
-const PROFILES: [&str; 5] = [
-    ".zprofile",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-];
+#[cfg(any(test, target_os = "linux"))]
+const PROFILES: [&str; 4] = [".bashrc", ".bash_profile", ".bash_login", ".profile"];
 
 /// Links `boubou` to `target` and returns the link. Repeating it changes nothing, and another
 /// command of that name is an error. With `allow_profile`, new stock shells also find the link.
@@ -52,11 +47,6 @@ pub(crate) fn needs_path(home: &Path, link: &Path) -> bool {
             text.split(|b| *b == b'\n')
                 .any(|line| line == LINE.as_bytes())
         })
-}
-
-/// Removes only links to `target` and BouBou's own profile line. Empty files and folders stay.
-pub(crate) fn unregister(home: &Path, target: &Path) -> io::Result<()> {
-    unregister_on(cfg!(target_os = "macos"), home, target)
 }
 
 fn register_on(
@@ -118,13 +108,14 @@ fn register_on(
     Ok(link)
 }
 
-fn unregister_on(mac: bool, home: &Path, target: &Path) -> io::Result<()> {
+/// Only Linux removes its own command and Bash profile entries.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn unregister(home: &Path, target: &Path) -> io::Result<()> {
     check_home(home)?;
-    for bin in bins(mac, home) {
-        let link = bin.join("boubou");
-        if check_bin(home, &bin).is_ok() && links_to(&link, target) {
-            fs::remove_file(link)?;
-        }
+    let bin = home.join(DEFAULT_BIN);
+    let link = bin.join("boubou");
+    if check_bin(home, &bin).is_ok() && links_to(&link, target) {
+        fs::remove_file(link)?;
     }
     // One protected profile must not keep the line in the others.
     let mut result = Ok(());
@@ -336,8 +327,11 @@ mod tests {
                 }
                 assert_eq!(fs::read(home.join(".profile")).unwrap(), USER);
             }
+            if mac {
+                continue;
+            }
             for _ in 0..2 {
-                unregister_on(mac, &home, &target).unwrap();
+                unregister(&home, &target).unwrap();
                 assert!(!home.join(".local/bin/boubou").is_symlink());
                 for name in names {
                     assert_eq!(fs::read(home.join(name)).unwrap(), USER);
@@ -381,7 +375,7 @@ mod tests {
         let bin = home.join(DEFAULT_BIN);
         register_on(true, &home, &target, false, OsStr::new("/bin")).unwrap();
         register_on(true, &home, &target, true, bin.as_os_str()).unwrap();
-        assert!(PROFILES.iter().all(|name| !home.join(name).exists()));
+        assert!(!home.join(".zprofile").exists());
     }
 
     #[test]
@@ -392,7 +386,7 @@ mod tests {
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
         let link = register_on(true, &home, &target, false, bin.as_os_str()).unwrap();
         assert_eq!(link, home.join(".local/bin/boubou"));
-        unregister_on(true, &home, &target).unwrap();
+        fs::remove_file(link).unwrap();
 
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         for path in [bin.as_os_str(), OsStr::new("/bin")] {
@@ -400,8 +394,6 @@ mod tests {
             assert_eq!(link, bin.join("boubou"));
         }
         assert!(!home.join(".zprofile").exists());
-        unregister_on(true, &home, &target).unwrap();
-        assert!(!bin.join("boubou").is_symlink());
     }
 
     #[test]
@@ -454,13 +446,13 @@ mod tests {
         fs::write(&link, "foreign").unwrap();
         let error = register_on(false, &home, &target, true, OsStr::new("")).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
-        unregister_on(false, &home, &target).unwrap();
+        unregister(&home, &target).unwrap();
         assert_eq!(fs::read(&link).unwrap(), b"foreign");
 
         fs::remove_file(&link).unwrap();
         symlink("/missing/boubou", &link).unwrap();
         register_on(false, &home, &target, true, OsStr::new("")).unwrap_err();
-        unregister_on(false, &home, &target).unwrap();
+        unregister(&home, &target).unwrap();
         assert_eq!(fs::read_link(&link).unwrap(), Path::new("/missing/boubou"));
         assert!(!home.join(".bashrc").exists());
 
@@ -487,8 +479,9 @@ mod tests {
         // Even an apparently managed line in a linked profile belongs to the user.
         fs::write(&shared, with_line(USER)).unwrap();
         register().unwrap_err();
+        symlink(&shared, home.join(".profile")).unwrap();
         fs::write(home.join(".bashrc"), with_line(USER)).unwrap();
-        unregister_on(true, &home, &target).unwrap();
+        unregister(&home, &target).unwrap();
         assert_eq!(fs::read(&shared).unwrap(), with_line(USER));
         assert_eq!(fs::read(home.join(".bashrc")).unwrap(), USER);
 
@@ -508,12 +501,12 @@ mod tests {
     fn removal_keeps_edited_lines_and_unrelated_files() {
         let (_root, home, target) = home();
         let edited = format!("echo before\n{LINE} mine\n");
-        fs::write(home.join(".zprofile"), &edited).unwrap();
+        fs::write(home.join(".bashrc"), &edited).unwrap();
         fs::write(home.join(".boubou-path-1.tmp"), "partial").unwrap();
         fs::write(home.join(".boubou-path-notes.tmp"), "foreign").unwrap();
         symlink(&target, home.join(".boubou-path-2.tmp")).unwrap();
-        unregister_on(true, &home, &target).unwrap();
-        assert_eq!(fs::read_to_string(home.join(".zprofile")).unwrap(), edited);
+        unregister(&home, &target).unwrap();
+        assert_eq!(fs::read_to_string(home.join(".bashrc")).unwrap(), edited);
         assert!(home.join(".boubou-path-1.tmp").exists());
         assert!(home.join(".boubou-path-notes.tmp").exists());
         assert!(home.join(".boubou-path-2.tmp").is_symlink());

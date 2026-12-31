@@ -12,6 +12,7 @@ use boubou_runtime::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    cell::Cell,
     fs,
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
     mem,
@@ -23,6 +24,7 @@ use std::{
     },
     path::Path,
     process::{Command, Stdio},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -49,6 +51,7 @@ enum EventDef {
 #[derive(Serialize, Deserialize)]
 enum Request {
     Panel(#[serde(with = "EventDef")] Event),
+    RefreshUpdate,
     Stop,
 }
 
@@ -59,7 +62,8 @@ enum Reply {
         /// What the panel opens in the person's own session.
         open: Option<String>,
     },
-    Remove(bool),
+    /// The panel closes and updates BouBou from its own process, which outlives this service.
+    Update,
     Hidden,
     /// Another panel is attached. Opening this one shows that one.
     Attached,
@@ -143,6 +147,7 @@ pub(super) fn serve(root: &Path, admission: fs::File) -> Result<()> {
     ctrlc::set_handler(move || signalled.stopped.store(true, SeqCst))?;
     listen(&name(), host.clone())?;
     drop(admission);
+    crate::updates::start();
     boubou_server::desktop(root, runtime, &host.stopped)
 }
 
@@ -196,6 +201,10 @@ fn attend(host: &Host, stream: UnixStream) -> Result<()> {
                 host.stopped.store(true, SeqCst);
                 // The kernel closes it when this process ends, which is what `stop` waits for.
                 mem::forget(wire);
+                return Ok(());
+            }
+            Request::RefreshUpdate => {
+                crate::updates::refresh();
                 return Ok(());
             }
             Request::Panel(event) => event,
@@ -253,17 +262,7 @@ impl<'a> Panel<'a> {
     fn rows(&mut self) -> Vec<Row> {
         let page = self.navigation.page;
         let login = page == Page::More && super::integration::login();
-        let mut menu = menu(self.host.activity.snapshot(), page, login, None);
-        // Only Game Link writes reports, and Linux does not have it yet.
-        menu.settings
-            .retain(|row| row.action != Some(Action::Reports));
-        menu.settings.push(Row::item(
-            "Uninstall BouBou…",
-            Action::Show(Page::Uninstall {
-                keep: true,
-                shared: false,
-            }),
-        ));
+        let menu = menu(self.host.activity.snapshot(), page, login, None);
         self.navigation.rows(menu, &[])
     }
 
@@ -293,16 +292,11 @@ impl<'a> Panel<'a> {
                                 }
                             }
                             Action::Docs => open = Some(DOCS.into()),
-                            Action::Licenses => {
-                                open = std::env::current_exe().ok().and_then(|exe| {
-                                    let folder = exe.with_file_name("licenses");
-                                    folder.into_os_string().into_string().ok()
-                                });
-                            }
-                            Action::Uninstall(keep) => {
-                                self.navigation.page = Page::Notice(crate::unix::BUSY);
-                                return (Reply::Remove(keep), None);
-                            }
+                            Action::Updates => crate::updates::toggle(),
+                            Action::UpdateNow => match self.host.activity.maintenance() {
+                                Ok(_) => return (Reply::Update, None),
+                                Err(_) => self.navigation.page = Page::Notice(crate::unix::BUSY),
+                            },
                             Action::Quit => match self.host.activity.maintenance() {
                                 Ok(claim) => return (Reply::Stopping, Some(claim)),
                                 Err(_) => self.navigation.page = Page::Notice(crate::unix::BUSY),
@@ -332,16 +326,22 @@ impl Drop for Panel<'_> {
 }
 
 /// The panel's end. Send a `Tick` every second or so, also while the window is hidden.
-pub(super) struct Session(Wire, pub(super) Option<fs::File>);
+/// The flag outlives the session and says that it ended for an update.
+pub(super) struct Session(Wire, pub(super) Rc<Cell<bool>>);
 
 /// Fails with `ConnectionRefused` if no host runs, and `PermissionDenied` if it is not ours.
 pub(super) fn connect() -> io::Result<Session> {
     connect_to(&name())
 }
 
+/// Also if another program answers, or a host of another release.
+pub(crate) fn running() -> bool {
+    !connect().is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+}
+
 fn connect_to(name: &str) -> io::Result<Session> {
     let stream = UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?)?;
-    Wire::new(stream, REPLY).map(|wire| Session(wire, None))
+    Wire::new(stream, REPLY).map(|wire| Session(wire, Rc::default()))
 }
 
 impl Session {
@@ -363,16 +363,9 @@ impl Session {
                 }
                 Ok(Some(rows))
             }
-            Reply::Remove(keep) => {
-                // The host accepts only the confirmation it just displayed.
-                // A refusal leaves this panel attached and shows the reason.
-                match super::install::uninstall(keep, &mut self.1) {
-                    Ok(()) => Ok(None),
-                    Err(e) if e.is::<crate::unix::Busy>() && self.1.is_some() => {
-                        self.exchange(Event::Tick)
-                    }
-                    Err(e) => Err(e),
-                }
+            Reply::Update => {
+                self.1.set(true);
+                Ok(None)
             }
             Reply::Hidden => Ok(Some(Vec::new())),
             Reply::Stopping => Ok(None),
@@ -397,13 +390,20 @@ fn show(target: &str) {
     }
 }
 
+/// The panel ran the installer but the host owns the update timer.
+pub(super) fn refresh_update() {
+    if let Ok(Session(mut wire, _)) = connect() {
+        let _ = wire.send(&Request::RefreshUpdate);
+    }
+}
+
 /// Ends an idle host and waits for its process. A busy one keeps running.
 pub(super) fn stop() -> Result<()> {
     stop_at(&name())
 }
 
 fn stop_at(name: &str) -> Result<()> {
-    let Session(mut wire, _) = match connect_to(name) {
+    let Session(mut wire, ..) = match connect_to(name) {
         Ok(session) => session,
         Err(error) if error.kind() == ErrorKind::ConnectionRefused => return Ok(()),
         Err(error) => return Err(error).context("Cannot verify the running BouBou."),

@@ -450,6 +450,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "dirs",
+ "fs2",
  "libc",
  "libloading 0.9.1",
  "reqwest 0.12.28",

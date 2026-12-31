@@ -87,6 +87,7 @@ class LinuxStage(unittest.TestCase):
         output = self.stage("one")
         archive = output / "BouBou-linux-x64.tar.gz"
         with tarfile.open(archive) as tar:
+            self.assertEqual(next(m.name for m in tar if m.isfile()), "BouBou/inventory.json")
             tar.extractall(self.work / "extracted", filter="data")
         folder = self.work / "extracted/BouBou"
         files = {path.relative_to(folder).as_posix(): path for path in folder.rglob("*") if path.is_file()}

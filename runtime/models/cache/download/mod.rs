@@ -5,6 +5,7 @@ use crate::digest::sha256;
 use crate::{
     activity::{Phase, phase},
     digest::hash,
+    platform::files::managed_file,
 };
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
@@ -15,7 +16,7 @@ use reqwest::{
 use std::{
     cell::Cell,
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Seek, Write},
     ops::Range,
     path::Path,
@@ -111,40 +112,6 @@ fn lock(path: &Path, exclusive: bool, check: &dyn Fn() -> Result<()>) -> Result<
             Err(e) => return Err(e.into()),
         }
     }
-}
-
-// Validate the open handle before truncation, even after waiting for a
-// competing writer or a network response.
-fn managed_file(path: &Path, write: bool) -> Result<File> {
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .mode(0o600);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        crate::platform::files::local(path.parent().context("Missing cache parent")?)?;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options
-        .create(write)
-        .truncate(false)
-        .read(true)
-        .write(write)
-        .open(path)?;
-    #[cfg(windows)]
-    crate::platform::files::validate(&file)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        ensure!(meta.is_file() && meta.nlink() == 1, "Invalid cache entry");
-    }
-    Ok(file)
 }
 
 fn resume(path: &Path, offset: u64) -> Result<File> {

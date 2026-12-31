@@ -38,7 +38,6 @@ MENU_CLASS = "BouBou.Menu"
 DIALOG_CLASS = "#32770"
 IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 
-REPORTS, LICENSES = "Open reports folder", "Licenses"
 
 
 def menu_with(status, *said):
@@ -257,12 +256,8 @@ def choose(exe, env, owner, row):
             press(menu, VK_DOWN, lambda: highlighted(menu) != at, "Down to move the highlight")
         raise AssertionError(f"Down must reach {label} in {rows(menu)}")
 
-    if row in (REPORTS, LICENSES):
-        select("More", lambda: row in rows(menu))
-        select(row, lambda: not menu_of(owner.pid))
-    else:
-        select(row, lambda: row not in rows(menu))
-        dismiss(owner, menu)
+    select(row, lambda: row not in rows(menu))
+    dismiss(owner, menu)
 
 
 def message(owner):
@@ -278,105 +273,6 @@ def message(owner):
         user32.SendMessageW(label, WM_GETTEXT, len(text), ctypes.addressof(text))
         said += text.value
     return (box, said) if said else None
-
-
-def notice(owner):
-    """The text of the owner's message box, if it shows one. Closes it."""
-    if found := message(owner):
-        user32.PostMessageW(found[0], WM_CLOSE, 0, 0)
-        return found[1]
-    return None
-
-
-def folder_windows(folder, close=False):
-    """How many Explorer windows show `folder`. It can also close them, and no others."""
-    script = ("$shown = @((New-Object -ComObject Shell.Application).Windows() |"
-              " Where-Object { $_.Document.Folder.Self.Path -in $env:BOUBOU_FOLDER, $env:BOUBOU_LONG }); "
-              + ("$shown | ForEach-Object { $_.Quit() }; " if close else "") + "$shown.Count")
-    shown = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                           # Explorer can show the long name of a folder that was given by a short one.
-                           env=dict(os.environ, BOUBOU_FOLDER=str(folder), BOUBOU_LONG=str(folder.resolve())),
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, check=True, timeout=60)
-    return int(shown.stdout)
-
-
-def removed(folder):
-    """Remove an empty folder. Only a later call finds it gone, because Windows can
-    keep it until the last program lets go."""
-    try:
-        folder.rmdir()
-    except FileNotFoundError:
-        return True
-    except OSError:
-        pass
-    return False
-
-
-@contextmanager
-def no_reports():
-    """Move this user's own reports away for a while. The app asks Windows where they are and
-    ignores LOCALAPPDATA."""
-    folder = Path(os.environ["LOCALAPPDATA"], "boubou", "reports")
-    kept = folder.with_name("reports-kept-by-check")
-    if os.path.lexists(kept):
-        raise AssertionError(f"An earlier check left reports in {kept}. Move them back to {folder}")
-    if existed := os.path.lexists(folder):
-        folder.rename(kept)
-    try:
-        yield folder
-    finally:
-        wait(lambda: removed(folder), "the check's own reports folder to go."
-             f" Any earlier reports are in {kept}")
-        if existed:
-            kept.rename(folder)
-
-
-def check_reports(exe, env):
-    """The menu creates and opens the reports folder, or says why it can't."""
-    with no_reports() as folder:
-        if folder_windows(folder):
-            raise AssertionError("A window already shows the reports folder")
-        owner, window = launch(exe, env)
-        if os.path.lexists(folder):
-            raise AssertionError("A launch must not create the reports folder")
-        try:
-            choose(exe, env, owner, REPORTS)
-            wait(folder.is_dir, "the menu to create the reports folder")
-            wait(lambda: folder_windows(folder), "a window that shows the reports folder", 60)
-        finally:
-            folder_windows(folder, close=True)
-        wait(lambda: not folder_windows(folder), "the window of the reports folder to close")
-        wait(lambda: removed(folder), "the empty reports folder to go")
-
-        folder.touch()
-        try:
-            choose(exe, env, owner, REPORTS)
-            said = wait(lambda: notice(owner), "the reason why the reports folder stays closed")
-        finally:
-            folder.unlink()
-        # ERROR_ALREADY_EXISTS: a file has the folder's name.
-        if "reports" not in said or "os error 183" not in said:
-            raise AssertionError(f"The message must say why the folder did not open, not {said!r}")
-        quiet(exe, env, owner, "after a folder that did not open")
-        check_licenses(exe, env, owner)
-        close(owner, window)
-
-
-def check_licenses(exe, env, owner):
-    """Open the common texts beside the programs. Explain a missing folder."""
-    app = exe.with_name("licenses")
-    app.mkdir()
-    try:
-        choose(exe, env, owner, LICENSES)
-        wait(lambda: folder_windows(app), "a window that shows the app licenses", 60)
-    finally:
-        folder_windows(app, close=True)
-        wait(lambda: removed(app), "the check's own licenses folder to go")
-    choose(exe, env, owner, LICENSES)
-    said = wait(lambda: notice(owner), "the reason why the licenses stay closed")
-    if f"{app} is missing." not in said:
-        raise AssertionError("The message must say which license folder is missing")
-    quiet(exe, env, owner, "after licenses that did not open")
 
 
 def quiet(exe, env, owner, when):
@@ -599,7 +495,6 @@ def check(exe, data):
         raise AssertionError("A second launch must keep the first owner")
     close(owner, window)
 
-    check_reports(exe, env)
     check_troubles(exe, data, env)
 
     # The claim ends with the process, so the next launch owns BouBou again. Once the person

@@ -108,9 +108,11 @@ jobs:
           python-version: '3.11'
       - name: Build the desktop, CLI and launcher and collect their license texts
         env:
+          BOUBOU_RELEASE_KEY: ${{ inputs.public_key }}
           BOUBOU_WINDOWS_WORKERS_SHA256: ${{ needs.check-runtime.outputs.receipt }}
         run: |
           set -euo pipefail
+          : "${BOUBOU_RELEASE_KEY:?}"
           test "${#BOUBOU_WINDOWS_WORKERS_SHA256}" -eq 64
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
           cargo build --locked --release --target "$TARGET" --features boubou-runtime/cuda \
@@ -308,6 +310,14 @@ jobs:
           python -B desktop/packaging/windows/public_files.py setup \
             --target "$DOWNLOADS/$VERSION/BouBou-Setup.exe" \
             --signatures windows-signatures.json --approved "BouBou-Setup.exe=$SETUP" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Start the signed desktop, CLI and eligible workers without a model
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cp tree/BUILD.json layout/tree/
+          test "$(layout/tree/boubou-cli.exe --setup-check)" = "boubou $VERSION"
+          layout/tree/boubou-desktop.exe --setup-check "$VERSION"
       - name: Send only the verified outer Setup and its inventory
         id: send
         env: *stage

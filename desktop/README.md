@@ -20,11 +20,16 @@ Run `boubou list` or [try a model](../cli/README.md). To approve an app’s down
 
 On Mac and Linux, the installer can add `~/.local/bin` to your shell profile. If another command takes precedence, use the full path printed by the installer.
 
+## Updates
+
+**Open at Login** and **Automatic Updates** start enabled where the system allows them. Change either in **More**. The desktop prepares a complete update in the background and tries to install it at the next start. Once the download is verified, choose **Update Now** to switch sooner. Finish work first, including connected games and independent commands. An unavailable update leaves the installed version usable.
+
 ## Repair or remove
 
 Finish active tasks and stop any manual server using the installation. Run the latest installer to repair or update. An administrator must change a protected Mac copy.
 
-Uninstall from **More** on Mac or Linux, or **Installed apps** on Windows. [Models](../cli/README.md#model-storage) stay by default.
+[Models](../cli/README.md#model-storage) stay by default. Third-party licenses are in the application's `licenses` folder, under `Contents/Resources` on Mac.
 
-- **Windows.** Move personal files out of `%LOCALAPPDATA%\BouBouApp` before removal. If Setup cannot identify this folder, close BouBou, rename the folder and retry. If an update finds extra files, check `%LOCALAPPDATA%\BouBou\incomplete-*` for the saved copy.
+- **Mac.** Quit BouBou and move BouBou.app to the Trash in Finder. This leaves local data, settings and shell configuration in your account.
+- **Windows.** Use **Installed apps**. Move personal files out of `%LOCALAPPDATA%\BouBouApp` before removal. If Setup cannot identify this folder, close BouBou, rename the folder and retry. If an update finds extra files, check `%LOCALAPPDATA%\BouBou\incomplete-*` for the saved copy.
 - **Linux.** Run `boubou --uninstall` to remove the app. Add `--remove-models` to delete managed models too. Removing the deb or rpm removes only the installer.
