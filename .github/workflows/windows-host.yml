@@ -55,6 +55,7 @@ env:
 
 jobs:
   team-windows:
+    if: ${{ !inputs.cuda }}
     permissions:
       contents: read
       statuses: read
@@ -64,7 +65,7 @@ jobs:
 
   checks:
     needs: team-windows
-    if: ${{ !cancelled() && needs.team-windows.outputs.verified != 'true' }}
+    if: ${{ !cancelled() && !inputs.cuda && needs.team-windows.outputs.verified != 'true' }}
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
@@ -92,6 +93,7 @@ jobs:
   # The tray and Setup checks both need boubou-desktop.exe. On one machine they must run one after the other,
   # because both use the user's registry and tray.
   desktop:
+    if: ${{ !inputs.cuda }}
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -156,6 +158,7 @@ jobs:
           ./.github/scripts/test_windows_signatures_fixture.ps1 -UnsignedDesktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe -Workers workers
 
   setups:
+    if: ${{ !inputs.cuda }}
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -204,10 +207,15 @@ jobs:
       - name: Rebuild with only the CUDA compiler cache
         run: |
           . ./.github/scripts/windows_toolchain.ps1
-          cargo clean --target-dir target
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          function Get-CudaObjects {
+            Get-ChildItem target -Recurse -Filter '*.cu.obj' | Get-FileHash | Select-Object -ExpandProperty Hash
+          }
+          $cold = @(Get-CudaObjects)
+          cargo clean
+          if ($LASTEXITCODE -or !$cold.Count -or (Test-Path target)) { throw 'Expected an empty build directory' }
           $env:CCACHE_STATSLOG = "$env:RUNNER_TEMP\warm.log"
           python -B desktop/packaging/windows/runtime.py build warm --release --cuda
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $stats = Get-Content $env:CCACHE_STATSLOG
-          if ($stats -contains 'cache_miss' -or !($stats -match '_cache_hit$')) { throw 'Expected a warm CUDA build' }
+          $hits = @(Get-Content $env:CCACHE_STATSLOG | Select-String '^(direct|preprocessed)_cache_hit$')
+          if ($hits.Count -lt $cold.Count -or (Compare-Object $cold @(Get-CudaObjects))) { throw 'CUDA cache mismatch' }
+          Write-Host "Reused $($cold.Count) identical CUDA objects"

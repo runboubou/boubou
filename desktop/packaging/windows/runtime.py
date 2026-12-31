@@ -155,7 +155,9 @@ def archive(item, target):
 
 def cuda_toolchain(env):
     # CMake retains the compiler path and target list even when Cargo reruns build.rs.
-    inputs = [VENDORS["cuda"], CUDA_ARCHS, CCACHE, env["VCTOOLSVERSION"], env["WINDOWSSDKVERSION"]]
+    compiler = Path(shutil.which("cl.exe"))
+    inputs = [VENDORS["cuda"], CUDA_ARCHS, CCACHE, env["VCTOOLSVERSION"], env["WINDOWSSDKVERSION"],
+              *[digest(compiler.with_name(name)) for name in ("cl.exe", "c1xx.dll", "c2.dll")]]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -187,7 +189,8 @@ def build(output, *, release, cuda):
                     (tree / name).write_bytes(package.read(f"{item['prefix']}/{name}"))
         if cuda:
             # A random path defeats both CMake and nvcc cache hits. Remove only our own extraction.
-            toolkit = target / "cuda"
+            # Leave Cargo to create and mark its own target directory for clean and retry.
+            toolkit = target.with_suffix(".cuda")
             toolkit.mkdir(parents=True)
             cleanup.callback(shutil.rmtree, toolkit)
             for item in VENDORS["cuda"].values():
