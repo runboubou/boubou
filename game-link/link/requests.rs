@@ -123,7 +123,7 @@ impl Deadline {
 struct Background {
     seq: u64,
     response: Response,
-    supplied: bool,
+    kind: Kind,
     deadline: Deadline,
     bytes: usize,
 }
@@ -132,6 +132,7 @@ pub(super) enum Kind {
     Record,
     Clip { grant: String },
     Reply { private: bool },
+    PrivateLine,
 }
 
 pub(super) struct Flight {
@@ -314,7 +315,16 @@ impl Binding {
         // Bound a turn of the event loop so a synchronous stream cannot starve input.
         let until = Instant::now() + Duration::from_millis(5);
         loop {
-            let room = self.out.queued() < HOST_BYTES;
+            // A silent private line finishes synchronously. Drain its single
+            // receipt even if a prior correction filled the outbox, or its
+            // text can crowd out the next playback report during Stop.
+            let active = &self.requests.active;
+            let line =
+                active.len() == 1 && active.values().any(|f| matches!(f.kind, Kind::PrivateLine));
+            if !line && Instant::now() >= until {
+                break;
+            }
+            let room = line || self.out.queued() < HOST_BYTES;
             let blocked = self.requests.deferred.as_ref().is_some_and(|chunk| {
                 held || host.full() || chunk.pcm.len() > crate::playback::AHEAD
             });
@@ -327,9 +337,6 @@ impl Binding {
                 break;
             };
             self.event(host, event, Instant::now(), held)?;
-            if Instant::now() >= until {
-                break;
-            }
         }
         Ok(())
     }
@@ -426,20 +433,12 @@ impl Binding {
             self.requests.submit(
                 host.session(),
                 job.seq,
-                Kind::Reply { private: true },
+                job.kind,
                 Command::Reply(job.response),
                 job.bytes,
                 Some(job.deadline),
             )?;
-            // A supplied idle line is synchronous and text-only. Drain just
-            // that line through Done even if it spans a polling time slice.
-            while job.supplied
-                && self.requests.active.contains_key(&job.seq)
-                && self.out.queued() < HOST_BYTES
-                && let Some(event) = host.session().poll(true)?
-            {
-                self.event(host, event, Instant::now(), held)?;
-            }
+            self.poll(host, held)?;
         }
         Ok(())
     }
@@ -615,6 +614,11 @@ impl Binding {
                         );
                     }
                 };
+                let kind = if private && supplied {
+                    Kind::PrivateLine
+                } else {
+                    Kind::Reply { private }
+                };
                 if background {
                     if !private {
                         return reject(self, refusal("invalid_request", "background"));
@@ -640,7 +644,7 @@ impl Binding {
                         self.requests.background.push_back(Background {
                             seq,
                             response,
-                            supplied,
+                            kind,
                             deadline,
                             bytes,
                         });
@@ -657,7 +661,7 @@ impl Binding {
                 self.requests.submit(
                     host.session(),
                     seq,
-                    Kind::Reply { private },
+                    kind,
                     Command::Reply(response),
                     bytes,
                     None,
