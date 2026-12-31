@@ -203,8 +203,15 @@ class ReleaseOffer(unittest.TestCase):
         self.assertEqual(lines["commands"].keys(), {"macos-arm64", "windows-x64", "linux-x64"})
         for target, line in lines["commands"].items():
             with self.subTest(target):
-                self.assertIn(sha256(envelope), line)
-                self.assertIn(self.artifacts[target]["sha256"], line)
+                name = "install.ps1" if target == "windows-x64" else "install.sh"
+                self.assertIn(f"https://runboubou.com/{name}", line)
+                self.assertNotIn("\n", line)
+                script = lines["scripts"][name]
+                self.assertIn(sha256(envelope), script)
+                self.assertIn(self.artifacts[target]["sha256"], script)
+                self.assertIn(self.artifacts[target]["url"], script)
+        self.assertEqual(lines["commands"]["macos-arm64"], lines["commands"]["linux-x64"])
+        self.assertEqual(release_offer.verified(self.seal(lines), self.public), lines)
 
     def test_versions_only_increase(self):
         def release(version, previous):

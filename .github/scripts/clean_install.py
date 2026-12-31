@@ -131,7 +131,7 @@ def install(package, route, record):
         tray.wait(lambda: tray.icon(window, tray.NIM_MODIFY), "the installed tray icon")
     elif installed.MAC:
         mount = Path.cwd() / "mounted"
-        mount.mkdir()
+        mount.mkdir(exist_ok=True)
         run("hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, package)
         try:
             app = mount / "BouBou.app"
@@ -149,8 +149,12 @@ def install(package, route, record):
         import commands
         artifact = dict(url=f"https://dl.runboubou.com/linux/{VERSION}/{package.name}",
                         size=package.stat().st_size, sha256=digest(package))
-        line = commands.command("linux-x64", VERSION, artifact, digest(record))
-        program(Path.cwd() / "curl", '#!/bin/sh\ncase "$*" in *--cacert*) exec /usr/bin/curl "$@";; esac\n' + CURL)
+        offer = dict(version=VERSION, artifacts={target: artifact for target in ("linux-x64", "macos-arm64", "windows-x64")})
+        hosted = commands.downloads(offer, digest(record))
+        line = hosted["commands"]["linux-x64"]
+        (Path.cwd() / "install.sh").write_text(hosted["scripts"]["install.sh"])
+        program(Path.cwd() / "curl", '#!/bin/sh\ncase "$*" in *--cacert*) exec /usr/bin/curl "$@";; '
+                '*https://runboubou.com/install.sh) cat install.sh; exit;; esac\n' + CURL)
         run("/bin/bash", "-c", line + ' && boubou --version', timeout=180,
             env=dict(os.environ, PATH=f"{Path.cwd()}:{os.environ['PATH']}", CHANNEL=record.read_text(), DOWNLOAD=str(package)))
     else:
@@ -229,6 +233,7 @@ def update(cli, first, release):
     result = installed.observe(installed.command(False), headless=False)
     require(result == dict(first, version=f"boubou {version}", release=expected), "Wrong version, release or identity")
     print(f"{sys.platform} app: updated {EARLIER} to {version} with the same service identity")
+    return result
 
 
 def main(route):
@@ -266,7 +271,22 @@ def main(route):
     require(result["release"] == expected, "Wrong installed release")
     print(f"{sys.platform} {route}: installed {version}, CLI and authenticated HTTPS passed")
     if route == "app":
-        update(cli, result, releases[1])
+        result = update(cli, result, releases[1])
+        package = releases[1][1]  # Repeat with the version now installed.
+
+    # Check the second route in the same account only after the clean installation passed.
+    # The headless Linux terminal job has no display for a subsequent graphical install.
+    if route in ("app", "terminal") and not headless:
+        saved = installed.DATA / "models" / "keep.test"
+        saved.parent.mkdir(exist_ok=True)
+        saved.write_bytes(b"keep")
+        with chdir(download):
+            install(package, "app" if route == "terminal" else "terminal", stable)
+        current = installed.command(True)
+        require(cli.samefile(current) and installed.observe(current, headless=False) == result,
+                "Switching installation methods changed the CLI, release or local service identity")
+        require(saved.read_bytes() == b"keep", "Reinstall removed existing model data")
+        print(f"{sys.platform} {route}: verified the alternate route in the same account")
 
 
 if __name__ == "__main__":

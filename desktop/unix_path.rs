@@ -108,15 +108,22 @@ fn register_on(
     Ok(link)
 }
 
-/// Only Linux removes its own command and Bash profile entries.
+/// Unlink only our own command. Homebrew also calls this on upgrades,
+/// which must leave shell preferences intact.
+pub(crate) fn unlink(home: &Path, target: &Path) -> io::Result<()> {
+    check_home(home)?;
+    for bin in bins(cfg!(target_os = "macos"), home) {
+        let link = bin.join("boubou");
+        if check_bin(home, &bin).is_ok() && links_to(&link, target) {
+            fs::remove_file(link)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn unregister(home: &Path, target: &Path) -> io::Result<()> {
-    check_home(home)?;
-    let bin = home.join(DEFAULT_BIN);
-    let link = bin.join("boubou");
-    if check_bin(home, &bin).is_ok() && links_to(&link, target) {
-        fs::remove_file(link)?;
-    }
+    unlink(home, target)?;
     // One protected profile must not keep the line in the others.
     let mut result = Ok(());
     for name in PROFILES {

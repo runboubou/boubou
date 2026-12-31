@@ -165,7 +165,4 @@ def read(envelope, public):
     check(offer)
     if not offer["artifacts"]:
         return offer, None
-    digest = sha256(envelope)
-    lines = {target: commands.command(target, offer["version"], offer["artifacts"][target], digest)
-             for target in ("macos-arm64", "windows-x64", "linux-x64")}
-    return offer, {"offer_sha256": digest, "commands": lines}
+    return offer, commands.downloads(offer, sha256(envelope))

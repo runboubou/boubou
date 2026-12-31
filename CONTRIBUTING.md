@@ -95,9 +95,12 @@ for that branch in the build and signing environments. Restore their tag-only ru
 The rehearsal checks Apple and Windows signatures and signs the five-file inventory in memory. It cannot
 reserve a version, authorize installations, publish files or replace the signed release checks.
 
-1. In `private`, route the page and downloads on isolated machines to the candidate at `candidates/<run-id>/<sha256>/`. Use the normal URLs and trust roots. Restore a clean image for each graphical, shell and Linux wrapper install. Verify each Linux download against its signed size and SHA-256 before saving it. Check the installed version, authenticated API, default voice and changed models on each platform.
-2. In `public`, repeat with the final immutable download URLs and the privately routed candidate record. After both checks the workflow rechecks the source and replaces `stable.json` only if the previous revision still matches.
-3. In `live`, verify the real download page, links and copied commands. Verify both signatures against the pinned authority key and require `commands/<sha256>.json` to name that offer. Read back the public record after the device checks. The switch has already happened. Retrying this read-only job skips installation and publication.
+In all three phases, capture the exact copied line in `copied` and its HTTPS response body in `script`.
+Preserve line endings. The two observations must match the same signed command record.
+
+1. In `private`, run the website Worker in the isolated test environment. Route its channel reads and the device's downloads to the candidate at `candidates/<run-id>/<sha256>/`. Use the normal URLs and trust roots. Restore a clean image for each graphical, shell and Linux wrapper install. Verify each Linux download against its signed size and SHA-256 before saving it. Check the installed version, authenticated API, default voice and changed models on each platform.
+2. In `public`, keep the isolated Worker and candidate record. Use the final immutable script record and package URLs. After both checks the workflow rechecks the source and replaces `stable.json` only if the previous revision still matches.
+3. In `live`, verify the real download page, links, copied commands and hosted scripts. Verify both signatures against the pinned authority key and require `commands/<sha256>.json` to name that offer. Read back the public record after the device checks. The switch has already happened. Retrying this read-only job skips installation and publication.
 
 Rerun only failed jobs. Each producer pins its final files to the tag before handing them off. Changed bytes require a new version. If the channel advanced during a release, rerun the candidate job and its dependents. For a withdrawal, review the new record before starting another workflow with its digest.
 
