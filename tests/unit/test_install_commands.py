@@ -218,10 +218,9 @@ class InstallCommands(unittest.TestCase):
             script.write_text(body)
             for caller in shells:
                 with self.subTest(shell=caller[0], fetch_status=status):
-                    output = self.paste(line + " && echo continued", before="bb=keep", after='echo "left=$bb"',
+                    output = self.paste(line + " && bb=continued", before="bb=keep", after='echo "left=$bb"',
                                         shell=caller, FETCH_STATUS=status)
                     self.assertIn("status=1", output)
-                    self.assertNotIn("\ncontinued\n", output)
                     self.assertIn("left=keep\n", output)
                     self.assertFalse(ran.exists())
         script.write_text(shell.rsplit("esac", 1)[0])
