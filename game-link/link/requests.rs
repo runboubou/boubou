@@ -205,15 +205,20 @@ impl Requests {
         Ok(())
     }
 
-    // A silent supplied line needs no worker. Finish its bounded receipt
-    // even if a playback or cancellation receipt filled the outbox first.
-    // Leaving its text in the session can crowd out Stop's playback report.
-    fn finishing_line(&self) -> bool {
-        let mut live = self.active.values().filter(|f| f.cancelled_at.is_none());
-        let Some(Kind::Reply { synchronous, .. }) = live.next().map(|f| &f.kind) else {
-            return false;
-        };
-        *synchronous && live.next().is_none()
+    // A later queued record can already have a flight while a supplied
+    // line at the front is still delivering its text.
+    fn first_line(&self) -> Option<u64> {
+        let (&seq, flight) = self
+            .active
+            .iter()
+            .filter(|(_, f)| f.cancelled_at.is_none())
+            .min_by_key(|(seq, _)| **seq)?;
+        match flight.kind {
+            Kind::Reply {
+                synchronous: true, ..
+            } => Some(seq),
+            _ => None,
+        }
     }
 
     fn background_id(&self) -> Option<u64> {
@@ -324,8 +329,9 @@ impl Binding {
     fn poll(&mut self, host: &mut impl Host, held: bool) -> Result<()> {
         // Bound a turn of the event loop so a synchronous stream cannot starve input.
         let until = Instant::now() + Duration::from_millis(5);
+        let room = self.out.queued() < HOST_BYTES;
+        let mut finish = None;
         loop {
-            let room = self.out.queued() < HOST_BYTES || self.requests.finishing_line();
             let blocked = self.requests.deferred.as_ref().is_some_and(|chunk| {
                 held || host.full() || chunk.pcm.len() > crate::playback::AHEAD
             });
@@ -338,8 +344,17 @@ impl Binding {
                 break;
             };
             self.event(host, event, Instant::now(), held)?;
-            if Instant::now() >= until && !self.requests.finishing_line() {
-                break;
+            if let Some(seq) = finish {
+                if !self.requests.active.contains_key(&seq) {
+                    break;
+                }
+            } else if self.out.queued() >= HOST_BYTES || Instant::now() >= until {
+                // A supplied line can leave enough text in the session to
+                // crowd out Stop's playback correction. Finish at most one.
+                finish = self.requests.first_line();
+                if finish.is_none() {
+                    break;
+                }
             }
         }
         Ok(())
