@@ -52,7 +52,7 @@ impl Audio {
     pub(crate) fn play(&mut self, item: &str, pcm: Vec<i16>) {
         if !self.items.open() {
             if self.pending() < 0 {
-                self.lost(0);
+                self.clear(DeliveryStatus::Failed, 0);
             }
             if self.speaker.is_none() {
                 // SAFETY: ownership of a non-null graph passes to Speaker.
@@ -74,7 +74,7 @@ impl Audio {
         // SAFETY: the graph has copied the samples when this returns.
         let gap = unsafe { bou_speaker_play(speaker.0.as_ptr(), pcm.as_ptr(), pcm.len()) };
         if gap < 0 {
-            self.lost(pcm.len());
+            self.clear(DeliveryStatus::Failed, pcm.len());
         } else if continuing && gap > 0 {
             crate::trace("playback.gap", format_args!("samples={gap}"));
         }
@@ -84,17 +84,17 @@ impl Audio {
         self.items.finish();
     }
 
-    fn clear(&mut self) -> usize {
-        self.speaker.as_ref().map_or(0, |speaker| {
+    fn clear(&mut self, status: DeliveryStatus, rejected: usize) {
+        let pending = self.speaker.as_ref().map_or(0, |speaker| {
             // SAFETY: only the owning thread schedules and stops this graph.
             unsafe { bou_speaker_clear(speaker.0.as_ptr()) }
-        })
-    }
-
-    fn lost(&mut self, rejected: usize) {
-        let lost = self.clear() + rejected;
-        self.items.discard(lost, DeliveryStatus::Failed);
-        self.speaker = None;
+        });
+        if status == DeliveryStatus::Failed || self.pending() < 0 {
+            self.items.lose_buffers(pending, rejected, status);
+            self.speaker = None;
+        } else {
+            self.items.discard(pending, status);
+        }
     }
 
     pub(crate) fn check(&mut self) -> Result<Vec<Playback>> {
@@ -102,18 +102,14 @@ impl Audio {
             Ok(pending) => {
                 self.items.drain(pending);
             }
-            Err(_) => self.lost(0),
+            Err(_) => self.clear(DeliveryStatus::Failed, 0),
         }
         Ok(self.items.take())
     }
 
     pub(crate) fn silence(&mut self) -> Result<Vec<Playback>> {
-        let unheard = self.clear();
-        self.items.discard(unheard, DeliveryStatus::Interrupted);
+        self.clear(DeliveryStatus::Interrupted, 0);
         self.items.finish();
-        if self.pending() < 0 {
-            self.speaker = None;
-        }
         Ok(self.items.take())
     }
 }
@@ -138,12 +134,30 @@ mod tests {
     }
 
     #[test]
+    fn only_scheduled_buffers_can_overlap_a_press_on_device_loss() {
+        use std::time::{Duration, Instant};
+
+        for queued in [0, 24_000] {
+            let mut items = Items::default();
+            items.push("a", 24_000);
+            let press = Instant::now();
+            items.lose_buffers(queued, 24_000 - queued, DeliveryStatus::Failed);
+            assert_eq!(items.blocks_capture(press), queued > 0);
+            assert!(!items.blocks_capture(Instant::now() + Duration::from_millis(1)));
+            items.finish();
+            let reports = items.take();
+            assert_eq!(reports[0].samples, 0);
+            assert_eq!(reports[0].status, DeliveryStatus::Failed);
+        }
+    }
+
+    #[test]
     fn device_loss_preserves_drained_items_and_drops_the_active_tail() {
         let mut audio = Audio::default();
         audio.items.push("a", 12_000);
         audio.finish();
         audio.items.push("b", 24_000);
-        audio.lost(12_000);
+        audio.clear(DeliveryStatus::Failed, 12_000);
         let whole = audio.check().unwrap();
         assert_eq!(whole.len(), 1);
         assert_eq!(whole[0].status, DeliveryStatus::Completed);

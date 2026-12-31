@@ -77,6 +77,16 @@ impl Items {
         heard
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn lose_buffers(&mut self, pending: usize, rejected: usize, status: DeliveryStatus) {
+        // Only whole buffers are confirmed on route loss. Guard a possible partial
+        // buffer without crediting it as heard or counting a rejected write.
+        if pending > 0 {
+            self.last_sound = Some(Instant::now());
+        }
+        self.discard(pending + rejected, status);
+    }
+
     /// The tail includes both waiting chunks and samples dropped by the device.
     pub fn discard(&mut self, pending: usize, status: DeliveryStatus) {
         let mut heard = self.drain(pending);
