@@ -51,7 +51,7 @@ class Bucket:
         try:
             self.request("put-object", "--key", key, "--body", path, "--content-type", mime,
                          "--cache-control", cache, *condition)
-        except RuntimeError:
+        except (RuntimeError, subprocess.TimeoutExpired):
             with tempfile.TemporaryDirectory() as tmp:
                 copy = Path(tmp) / "copy"
                 if self.get(key, copy) is None or digest(copy) != digest(path):
@@ -77,17 +77,19 @@ def transfer(bucket, source, names, *, reserve=()):
                     archive.add(file, arcname=relative.as_posix(), recursive=False)
             if not archive.members:
                 raise ValueError("No release files")
+        sha = digest(path)
+        bucket.write(f"runs/{os.environ['GITHUB_RUN_ID']}/{sha}.tar", path)
         if reserve:
-            # Pin final installers in their producing job, even if another platform later fails.
-            # Compare the file bytes, not tar headers or evidence containing the run ID.
-            lock = Path(tmp) / "digest"
+            # Pin the platform's final bytes in one write after staging succeeds. Retry
+            # comparisons exclude tar headers and evidence containing the run ID.
+            hashes = {}
             with tarfile.open(path, "r:") as archive:
                 for name in reserve:
                     with archive.extractfile(name) as stream:
-                        lock.write_bytes(hashlib.file_digest(stream, "sha256").hexdigest().encode())
-                    bucket.write(f"versions/{os.environ['GITHUB_REF_NAME']}/{name}.sha256", lock)
-        sha = digest(path)
-        bucket.write(f"runs/{os.environ['GITHUB_RUN_ID']}/{sha}.tar", path)
+                        hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            lock = Path(tmp) / "files.json"
+            lock.write_bytes(json.dumps(hashes, sort_keys=True).encode())
+            bucket.write(f"versions/{os.environ['GITHUB_REF_NAME']}/{os.environ['RUNNER_OS']}.json", lock)
         return sha
 
 

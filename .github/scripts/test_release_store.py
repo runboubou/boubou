@@ -25,6 +25,8 @@ if service != "s3api" or option("--bucket") != "stage":
     sys.exit("unexpected request")
 item = work / "objects" / urllib.parse.quote(option("--key"), safe="")
 if command == "put-object":
+    if (work / "interrupted").exists() and option("--key").startswith("runs/"):
+        sys.exit("upload interrupted")
     if (work / "taken").exists():
         item.write_bytes(b"taken")
     if item.exists() and "--if-none-match" in args and option("--if-none-match") == "*":
@@ -70,7 +72,7 @@ class ReleaseStore(unittest.TestCase):
             "PATH": f"{self.work}/bin:{os.environ['PATH']}", "TMPDIR": str(self.work / "tmp"),
             "STAGE_BUCKET": "stage", "AWS_ENDPOINT_URL_S3": f"https://{'a' * 32}.r2.cloudflarestorage.com",
             "AWS_ACCESS_KEY_ID": "dummy", "AWS_SECRET_ACCESS_KEY": "dummy",
-            "GITHUB_REF_NAME": "v1.2.3", "GITHUB_RUN_ID": "123", "GITHUB_OUTPUT": str(self.output)})
+            "RUNNER_OS": "Linux", "GITHUB_REF_NAME": "v1.2.3", "GITHUB_RUN_ID": "123", "GITHUB_OUTPUT": str(self.output)})
 
     def put(self, *names):
         self.output.write_text("kept=1\n")
@@ -106,12 +108,19 @@ class ReleaseStore(unittest.TestCase):
         self.get(first)
         self.assertEqual(files(self.dest), {"a.txt": b"a"})
 
-    def test_the_first_final_file_pins_its_bytes_across_retries(self):
-        names = ("--reserve", "BouBou Setup.exe")
+    def test_only_an_uploaded_bundle_reserves_its_final_files_together(self):
+        names = ("--reserve", "a.txt", "folder/b.txt")
+        failure = self.work / "interrupted"
+        failure.touch()
+        self.assertNotEqual(self.store("put", self.source, *names).returncode, 0)
+        self.assertEqual(list(self.objects.iterdir()), [])
+        failure.unlink()
         self.put(*names)
-        self.get(self.put("a.txt", *names))
-        self.assertEqual(files(self.dest)["BouBou Setup.exe"], b"setup")
-        (self.source / "BouBou Setup.exe").write_bytes(b"different")
+        self.assertEqual(len(list(self.objects.glob("versions*"))), 1)
+        os.utime(self.source / "a.txt", (1, 1))
+        self.get(self.put("BouBou Setup.exe", *names))
+        self.assertEqual(files(self.dest)["folder/b.txt"], b"b")
+        (self.source / "folder/b.txt").write_bytes(b"different")
         self.assertNotEqual(self.store("put", self.source, *names).returncode, 0)
 
     def test_put_never_replaces_another_object(self):

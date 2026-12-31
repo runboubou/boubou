@@ -167,6 +167,7 @@ class ReleaseChannel(unittest.TestCase):
             with patch.dict(os.environ, {**env, **stage}, clear=True):
                 env["RELEASE_SOURCE"] = json.dumps(release_source.source())
                 for name, files in BUNDLES.items():
+                    os.environ["RUNNER_OS"] = name
                     downloads = [file for file in files if file in FILES.values()]
                     receipts = [file for file in files if file not in downloads]
                     env[name + "_BUNDLE"] = transfer(Bucket("stage"), folder, receipts, reserve=downloads)
