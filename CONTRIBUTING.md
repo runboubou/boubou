@@ -55,7 +55,7 @@ both conversations must have passed on the team's Mac for the same commit
 
 Build the [Mac app](desktop/packaging/macos/stage.py), [Windows Setup](desktop/packaging/windows/release.py) or [Linux archive](desktop/packaging/linux/stage.py) at the workspace version. Distribution builds and Linux staging require `BOUBOU_RELEASE_KEY`, the 32-byte Ed25519 public key in unpadded Base64url. Keep private keys outside the build.
 
-- **Mac.** For local checks, omit the release key and [sign](desktop/packaging/macos/package.py) with `--ad-hoc`. Run `BouBou.app/Contents/MacOS/BouBou --setup-check`. Distribution requires Developer ID and notarization.
+- **Mac.** Install the [disk image dependencies](desktop/packaging/macos/requirements.txt). For local checks, omit the release key and [sign](desktop/packaging/macos/package.py) with `--ad-hoc`. Run `BouBou.app/Contents/MacOS/BouBou --setup-check`. Distribution requires Developer ID and notarization.
 - **Windows.** Setup checks the installed desktop and CLI. The [Windows installer workflow](.github/workflows/windows-installer.yml) builds and verifies signed Setup from a protected version tag.
 - **Linux.** Run `./BouBou --setup-check` inside the extracted directory. Inspect `linux-x64.json` for library requirements. Build [deb and rpm packages](desktop/packaging/linux/wrappers.py) from the same directory.
 

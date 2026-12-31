@@ -28,7 +28,7 @@ kernel32.TerminateJobObject.argtypes = [smoke.wintypes.HANDLE, smoke.wintypes.UI
 
 RECOVERY = "BouBouRecovery"
 # desktop/windows/setup.rs
-DONE, GAME, BUSY, UNCHANGED, WENT_BACK, REMOVED, UNRECOGNIZED = 0, 1, 2, 3, 4, 5, 9
+DONE, GAME, BUSY, UNCHANGED, WENT_BACK, REMOVED, UNFINISHED, UNRECOGNIZED = 0, 1, 2, 3, 4, 5, 6, 9
 UNINSTALL_UNRECOGNIZED = 8  # desktop/windows/uninstall.rs
 BROKEN = "0.0.12-boubouproof"
 # Existing files must survive an update or rollback.
@@ -201,6 +201,11 @@ def check(machine, a, b, broken, scratch):
     saved_setup.unlink(missing_ok=True)
     license_file.unlink()
     lock.write_bytes(b"BouBou install")
+    # Block the inner installer after the old tree is set aside. The next run must still recover.
+    with (machine.data / "velopack-setup.exe").open("wb"):
+        machine.setup(a, UNFINISHED)
+    require(not machine.root.exists() and lock.read_bytes() == b"BouBou install"
+            and smoke.value(smoke.RUN, RECOVERY) is not None, "A failed replay lost first-install recovery")
     machine.setup(a, DONE)
     machine.settled(old, "after restarting the first install from a fresh Setup")
     require(license_file.is_file(), "Fresh Setup accepted an incomplete first install")

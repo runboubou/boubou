@@ -35,7 +35,7 @@ pub fn message(error: &anyhow::Error) -> String {
     {
         error.to_string()
     } else {
-        format!("BouBou could not finish installing. {error:#}")
+        format!("BouBou could not finish. {error:#}")
     }
 }
 

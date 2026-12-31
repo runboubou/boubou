@@ -230,7 +230,7 @@ switch ($process.ExitCode) {
 3 { throw 'BouBou could not be installed. Close open BouBou folders and files, or restart Windows. Then try again. Nothing was changed.' }
 4 { throw 'The new version did not start. You have the version from before.' }
 5 { throw 'BouBou did not start on this PC, so Setup removed it again.' }
-6 { throw 'BouBou could not finish. Restart Windows. It then brings back the version from before.' }
+6 { throw 'Installation is incomplete. Run BouBou Setup again to recover.' }
 7 { throw 'BouBou could not verify this version. Connect to the internet and try again.' }
 8 { throw 'Open BouBou as a regular user and try again.' }
 9 { throw 'Setup cannot identify %LOCALAPPDATA%\BouBouApp. Close BouBou, rename that folder to keep its files, then run Setup again.' }

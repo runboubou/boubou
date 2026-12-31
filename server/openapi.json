@@ -22,7 +22,7 @@
       "get": {
         "operationId": "getCapabilities",
         "summary": "Discover available operations, model selection and limits",
-        "description": "Use api_version to check compatibility. An absent or null capability is unavailable. Check GET /models for per-backend installation and load state.",
+        "description": "Check api_version and the advertised routes. An absent or null capability is unavailable. On Linux, read capabilities again when the panel connects or disconnects. The route can switch between check and prepare on the same listener. GET /models reports installation and load state per backend.",
         "tags": [
           "Discovery"
         ],
@@ -292,8 +292,8 @@
     "/models/check": {
       "post": {
         "operationId": "checkModels",
-        "summary": "Verify local model readiness on a standalone host",
-        "description": "On a standalone host advertising check in GET /capabilities, verify records, worker availability, eligibility and actual local files before sending content. Uses the same selection fields as POST /models/prepare but accepts only built-in names, short aliases or bd1. IDs, never full bb1. pins. Never downloads, repairs records, starts inference or reserves a slot. Recheck after host, model, backend or voice changes.",
+        "summary": "Verify local model readiness",
+        "description": "When GET /capabilities advertises check, verify records, worker availability, eligibility and local files before sending content. Use the selection fields from POST /models/prepare with built-in names, short aliases or bd1. IDs. Full bb1. pins require prepare. This check never downloads, repairs records, starts inference or reserves a slot. Recheck after host, model, backend or voice changes.",
         "tags": [
           "Discovery"
         ],
@@ -1431,7 +1431,7 @@
           },
           "check": {
             "const": "/v1/models/check",
-            "description": "Present on a standalone listener without Desktop approval controls. Mutually exclusive with prepare."
+            "description": "Present on standalone hosts and on Linux Desktop without a connected panel. Mutually exclusive with prepare."
           },
           "generation": {
             "type": [

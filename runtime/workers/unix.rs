@@ -59,7 +59,7 @@ pub(super) fn inherit(
 
 /// Keep files and sockets that reached the host without close-on-exec, from its
 /// launcher or a library, out of the worker. Handles for the worker are private
-/// in the host, and the launch script replaces descriptors 0 to 5.
+/// in the host, and the launch script reserves descriptors 0 to 6.
 fn withhold_leaks(command: &mut Command) -> io::Result<()> {
     let mut leaks: Vec<RawFd> = Vec::new();
     let dir = if cfg!(target_os = "linux") {

@@ -241,8 +241,8 @@ fn a_worker_receives_only_the_descriptors_meant_for_it() -> Result<()> {
     // Loading other models and waiting for memory can separate preparation from
     // launch. A library can open its own files in between.
     // SAFETY: file is open. On success the copy belongs to us.
-    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 6) };
-    ensure!(fd >= 6, "Cannot duplicate descriptor");
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 7) };
+    ensure!(fd >= 7, "Cannot duplicate descriptor");
     // SAFETY: F_DUPFD returned a fresh descriptor without close-on-exec.
     let leaked = unsafe { OwnedFd::from_raw_fd(fd) };
     command.args([given, leaked.as_raw_fd()].map(|fd| fd.to_string()));

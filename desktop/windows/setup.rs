@@ -90,9 +90,7 @@ impl Trouble {
             }
             Self::WentBack => "BouBou couldn’t start. Your previous version is ready.",
             Self::Removed => "BouBou did not start on this PC, so Setup removed it again.",
-            Self::Unfinished => {
-                "BouBou could not finish. Restart Windows. It then brings back the version from before."
-            }
+            Self::Unfinished => "Installation is incomplete. Run BouBou Setup again to recover.",
         }
     }
 }
@@ -499,7 +497,9 @@ impl Setup {
         if !matches!(installed(&self.app), Ok(Some(version))
             if crate::package::check(&self.app, &version.to_string(), true).is_ok())
         {
-            return self.isolate();
+            // A failed replay can leave earlier registrations. Keep recovery pending
+            // until Setup can reinstall or remove a known package.
+            return Err(ErrorKind::InvalidData.into());
         }
         command::unregister(&self.data)?;
         let removed = Command::new(self.app.join("Update.exe"))
@@ -841,6 +841,8 @@ mod tests {
                 setup.put_back()?;
                 assert_eq!(found(&setup.app).as_deref(), Some("1.0.0"));
             } else {
+                assert!(setup.reject_first().is_err());
+                assert!(setup.app.exists());
                 setup.isolate()?;
                 assert!(!setup.app.exists());
             }
