@@ -1,7 +1,11 @@
 ## Change
 
-What changes, and why? Mention material behavior, interface, asset or privacy changes and relevant risks.
+What changes and why? For implementation PRs, link the relevant Spec.
+
+Flag risks and material changes to behavior, commands, interfaces, assets, downloads or privacy.
+Justify any new dependencies, compatibility commitments or recurring work.
 
 ## Checks
 
-Commands and results; identify relevant model/device checks not run.
+List commands, manual checks and results, including failures.
+Note relevant model or device checks not run.
