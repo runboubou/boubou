@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -26,9 +27,6 @@ PACKAGING = ROOT / "desktop/packaging"
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 # Mac build numbers order only betas before their release.
 EARLIER = f"{VERSION}-beta.1"
-# The same request that the installer sends. The app decides whether it can leave.
-QUIT = """ObjC.import("AppKit")
-$.NSRunningApplication.runningApplicationsWithBundleIdentifier("ai.entropy.boubou").js.forEach(app => app.terminate)"""
 
 
 def run(*args, **kwargs):
@@ -179,7 +177,7 @@ def wait(ready, what):
 
 
 def restart(cli, offer=None):
-    """Quit and reopen BouBou normally, waiting for a fresh listener."""
+    """Reopen the installed app and wait for a fresh listener."""
     if installed.WINDOWS:
         import check_windows_desktop as tray
         window = tray.wait(lambda: tray.user32.FindWindowW(tray.CLASS, None), "the tray owner")
@@ -188,16 +186,25 @@ def restart(cli, offer=None):
         wait(lambda: not tray.user32.FindWindowW(tray.CLASS, None), "BouBou to quit")
         command = [installed.DATA.parent / "BouBouApp/current/boubou-desktop.exe"]
     else:
+        program = cli.with_name("BouBou") if installed.MAC else installed.LINUX_APP / "boubou"
+        running = ["pgrep", "-f", f"^{re.escape(str(program))}( |$)"]
         if installed.MAC:
-            program = cli.with_name("BouBou")
-            run("osascript", "-l", "JavaScript", "-e", QUIT, timeout=60)
-            # In the background no open menu can hold up the next Quit.
+            pid, = subprocess.check_output(running, text=True).split()
+            if offer:
+                # The first-launch menu can keep AppKit tracking indefinitely
+                # on an unattended VM. Interrupt this idle fixture before staging.
+                os.kill(int(pid), signal.SIGTERM)
+            else:
+                # After staging, require a normal AppKit quit from the background.
+                quit_app = ('ObjC.import("AppKit"); '
+                            f'$.NSRunningApplication.runningApplicationWithProcessIdentifier({int(pid)}).terminate')
+                accepted = subprocess.check_output(["osascript", "-l", "JavaScript", "-e", quit_app],
+                                                   text=True, timeout=30)
+                require(accepted.strip() == "true", "AppKit declined the quit request")
             command = ["open", "-g", cli.parents[2], "--args", "--background"]
         else:
-            program = installed.LINUX_APP / "boubou"
             run(program, "--stop", timeout=60)
             command = [program, "--panel"]
-        running = ["pgrep", "-f", f"^{re.escape(str(program))}( |$)"]
         wait(lambda: subprocess.run(running, stdout=subprocess.DEVNULL).returncode == 1, "BouBou to quit")
     # Each service start replaces this record. Polling the CLI instead could block the replacement.
     if offer:
