@@ -46,13 +46,6 @@ on:
       all_recognizers:
         type: boolean
         default: true
-    outputs:
-      darwin-arm64-sha256:
-        description: Digest of the Mac command-line archive in boubou-native-cli
-        value: ${{ jobs.candidate.outputs.darwin-arm64-sha256 }}
-      linux-x64-sha256:
-        description: Digest of the Linux command-line archive in boubou-native-cli
-        value: ${{ jobs.candidate.outputs.linux-x64-sha256 }}
 
 permissions:
   contents: read
@@ -226,7 +219,6 @@ jobs:
         with:
           artifact-ids: ${{ needs.candidate.outputs.native-id }}
           path: ${{ runner.temp }}/native
-      # A release runs the same script on these exact archives.
       - name: Check the archives' names and digests
         env:
           VERSION: ${{ needs.candidate.outputs.version }}
@@ -340,7 +332,7 @@ jobs:
       statuses: read
     # A release or a manual run. Pull requests and merges load no model here.
     if: >-
-      github.event_name == 'push' && github.ref != 'refs/heads/main' ||
+      github.event_name == 'release' ||
       github.event_name == 'workflow_dispatch' &&
       !(inputs.whisper_only == true || inputs.speech_only == true || inputs.speech_transcription == true)
     runs-on: macos-15
@@ -404,8 +396,9 @@ jobs:
 
   # A skipped job looks the same whether it was not selected or never reached.
   summary:
-    needs: [linux, candidate, whisper_acceptance, speech_acceptance, speech_transcription_acceptance, inference]
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') }}
+    needs: [linux, candidate, native_cli, whisper_acceptance, speech_acceptance, speech_transcription_acceptance, inference]
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'release')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -437,6 +430,12 @@ jobs:
             "| Standalone speech and transcription APIs | "
               + standalone("speech_transcription_acceptance"; env.COMBINED) + " |"
           ' <<< "$NEEDS" >> "$GITHUB_STEP_SUMMARY"
+      # A called workflow succeeds when its jobs are skipped, so its caller cannot see a missing check.
+      - name: Require every native check for a release
+        if: github.event_name == 'release'
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e '[.linux, .candidate, .native_cli, .inference] | all(.result == "success")' <<< "$NEEDS"
 
   native_evidence:
     needs: [linux, candidate, native_cli, inference, summary]

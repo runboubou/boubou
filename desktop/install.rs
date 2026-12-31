@@ -86,7 +86,14 @@ pub fn authorize(payload: &Path) -> Result<()> {
     let bytes = offer()?;
     ensure!(bytes.len() <= 65536, "Invalid release metadata");
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    verify(&bytes, &B64.decode(key)?, &hash, now, &account_root()?)
+    verify(
+        &bytes,
+        &B64.decode(key)?,
+        &hash,
+        VERSION,
+        now,
+        &account_root()?,
+    )
 }
 
 fn offer() -> Result<Vec<u8>> {
@@ -113,7 +120,14 @@ fn offer() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn verify(bytes: &[u8], key: &[u8], hash: &str, now: u64, data: &Path) -> Result<()> {
+fn verify(
+    bytes: &[u8],
+    key: &[u8],
+    hash: &str,
+    version: &str,
+    now: u64,
+    data: &Path,
+) -> Result<()> {
     let envelope: Envelope = serde_json::from_slice(bytes)?;
     let signed = B64.decode(envelope.signed)?;
     UnparsedPublicKey::new(&ED25519, key)
@@ -158,7 +172,7 @@ fn verify(bytes: &[u8], key: &[u8], hash: &str, now: u64, data: &Path) -> Result
     }
     let artifact = offer.artifacts.get(TARGET).context(Unavailable)?;
     ensure!(
-        offer.version == VERSION
+        offer.version == version
             && artifact.payload_sha256 == hash
             && (!cfg!(windows) || artifact.sha256 == hash)
             && !offer
@@ -205,6 +219,7 @@ mod tests {
                 offer.as_bytes(),
                 key.public_key().as_ref(),
                 payload,
+                VERSION,
                 now,
                 dir.path(),
             )
@@ -215,6 +230,7 @@ mod tests {
             original.as_bytes(),
             &[0; 32],
             &hash,
+            VERSION,
             1,
             dir.path()
         )));
@@ -227,5 +243,22 @@ mod tests {
         assert!(!unavailable(check(&sign(2, VERSION, false), &hash, 4)));
         assert!(unavailable(check(&sign(3, "99.0.0", false), &hash, 5)));
         check(&sign(4, VERSION, false), &hash, 6)
+    }
+
+    /// The fixture is sealed by `.github/scripts/release_offer.py`.
+    #[test]
+    fn a_published_offer_authorizes_only_its_payload_and_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bytes = include_bytes!("../.github/fixtures/stable.json");
+        let key = B64.decode(include_str!("../.github/fixtures/release-key.txt").trim())?;
+        let envelope: Envelope = serde_json::from_slice(bytes)?;
+        let offer: Offer = serde_json::from_slice(&B64.decode(envelope.signed)?)?;
+        let hash = &offer.artifacts[TARGET].payload_sha256;
+        let check = |hash: &str, version: &str| {
+            verify(bytes, &key, hash, version, offer.expires - 1, dir.path())
+        };
+        assert!(check(&"0".repeat(64), "1.2.3").is_err());
+        assert!(check(hash, "1.2.4").is_err());
+        check(hash, "1.2.3")
     }
 }
