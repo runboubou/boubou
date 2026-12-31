@@ -155,7 +155,7 @@ def archive(item, target):
 
 def cuda_toolchain(env):
     # CMake retains the compiler path and target list even when Cargo reruns build.rs.
-    inputs = [VENDORS["cuda"], CUDA_ARCHS, CCACHE, env["VCToolsVersion"], env["WindowsSDKVersion"]]
+    inputs = [VENDORS["cuda"], CUDA_ARCHS, CCACHE, env["VCTOOLSVERSION"], env["WINDOWSSDKVERSION"]]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
 
 

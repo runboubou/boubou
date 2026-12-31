@@ -16,6 +16,17 @@ VENDOR = {"publisher": "CN=Vendor", "issuer_sha256": "b" * 64, "eku": "1.2.3"}
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_only_cuda_toolchain_changes_need_a_new_cmake_tree(self):
+        env = {"VCTOOLSVERSION": "14.44", "WINDOWSSDKVERSION": "10.0"}
+        current = runtime.cuda_toolchain(env)
+        self.assertEqual(current, runtime.cuda_toolchain({**env, "GITHUB_REF": "refs/tags/v1.2.3"}))
+        for key in env:
+            self.assertNotEqual(current, runtime.cuda_toolchain({**env, key: "new"}))
+        with patch.object(runtime, "CUDA_ARCHS", "75"):
+            self.assertNotEqual(current, runtime.cuda_toolchain(env))
+        with patch.dict(runtime.VENDORS, cuda={"nvcc": {"sha256": "a" * 64}}):
+            self.assertNotEqual(current, runtime.cuda_toolchain(env))
+
     def test_both_native_builds_have_complete_policies(self):
         for cuda in (False, True):
             files = runtime.policy(cuda, SIGNER)
