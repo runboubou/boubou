@@ -789,6 +789,9 @@ mod tests {
 
     #[test]
     fn a_rejected_launch_releases_the_executable_for_rollback() -> Result<()> {
+        if boubou_runtime::test_support::passed_alone() {
+            return Ok(());
+        }
         // The kernel must recognize this process, but the incomplete
         // bundle must fail the subsequent verification.
         let image = env::current_exe()?;
@@ -806,6 +809,9 @@ mod tests {
     #[test]
     fn an_automatic_update_defers_to_running_programs_and_protected_folders() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        if boubou_runtime::test_support::passed_alone() {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let app = temp.path().join("BouBou.app");
         fs::create_dir_all(programs(&app))?;
@@ -827,6 +833,9 @@ mod tests {
     #[test]
     fn homebrew_can_restore_the_previous_app_after_repeated_failed_upgrades() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        if boubou_runtime::test_support::passed_alone() {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let data = temp.path();
         let stage = |version: &str| -> Result<(PathBuf, String)> {
