@@ -122,6 +122,9 @@ pub fn current(rows: &[Row], action: Action) -> Option<Action> {
 
 pub fn menu(snapshot: Snapshot, page: Page, login: bool, setup: Option<Activity>) -> Menu {
     let mut menu = Menu::desktop(page, login);
+    if page == Page::More {
+        crate::updates::settings(&mut menu);
+    }
     // The header describes our own listener. A game can keep working while
     // the local API retries, or fail while the API is still ready.
     menu.offline = snapshot.listener != Listener::Listening;

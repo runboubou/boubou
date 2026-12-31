@@ -1,17 +1,22 @@
-"""Install one development build on a fresh GitHub VM. No release credentials or artifacts."""
+"""Install one development build on a fresh GitHub VM. No release credentials or artifacts.
+
+The app route installs an earlier version, then lets it update itself to this one."""
 
 import argparse
 from contextlib import chdir
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import tomllib
 
 import check_installed as installed
-from release_offer import canonical, encode, sha256
+from release_offer import canonical, encode, sha256, url
 from release_store import digest
 from smoke_transcription_api import require
 from test_release_offer import keys
@@ -19,6 +24,11 @@ from test_release_offer import keys
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGING = ROOT / "desktop/packaging"
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+# Mac build numbers order only betas before their release.
+EARLIER = f"{VERSION}-beta.1"
+# The same request that the installer sends. The app decides whether it can leave.
+QUIT = """ObjC.import("AppKit")
+$.NSRunningApplication.runningApplicationsWithBundleIdentifier("ai.entropy.boubou").js.forEach(app => app.terminate)"""
 
 
 def run(*args, **kwargs):
@@ -58,7 +68,8 @@ def build(work, route):
     if installed.MAC:
         run(sys.executable, "-B", PACKAGING / "macos/stage.py", work)
         run(sys.executable, "-B", PACKAGING / "macos/package.py", work / "BouBou.app", work / "image", "--ad-hoc")
-        return "macos-arm64", work / "image/BouBou-local.dmg", digest(work / "BouBou.app/Contents/MacOS/BouBou")
+        image = (work / "image/BouBou-local.dmg").rename(work / "BouBou.dmg")
+        return "macos-arm64", image, digest(work / "BouBou.app/Contents/MacOS/BouBou")
     run(sys.executable, "-B", PACKAGING / "linux/stage.py", work)
     archive = work / "BouBou-linux-x64.tar.gz"
     if route in ("deb", "rpm"):
@@ -67,21 +78,44 @@ def build(work, route):
     return "linux-x64", archive, digest(work / "BouBou/inventory.json")
 
 
-def offer(work, route):
+def build_earlier(work):
+    """Reuse the same dependency build on this disposable checkout."""
+    sys.path.insert(0, str(PACKAGING / "windows"))
+    import pair
+
+    originals = {path: path.read_bytes() for path in (ROOT / "Cargo.toml", ROOT / "Cargo.lock")}
+    output = work / "earlier"
+    output.mkdir()
+    try:
+        pair.set_fixture_version(ROOT, *(data.decode() for data in originals.values()), EARLIER)
+        return build(output, "app")
+    finally:
+        for path, data in originals.items():
+            path.write_bytes(data)
+
+
+def offers(work, route):
+    """Build and sign each version in order, while OpenSSL is on PATH. Only `stable.json` is ever offered."""
     private, public = keys()
-    record = work / "stable.json"
-    os.environ.update(BOUBOU_RELEASE_KEY=public, BOUBOU_TEST_OFFER=str(record))
-    target, package, payload = build(work, route)
-    artifact = dict(sha256=digest(package), payload_sha256=payload)
-    signed = canonical(dict(sequence=1, version=VERSION, artifacts={target: artifact}, withdrawn=[]))
-    # OpenSSL on Windows has no /dev/stdin key file. Keep this one-use fixture key out of the build.
-    with TemporaryDirectory(dir=work) as scratch:
-        key, message = Path(scratch) / "key", Path(scratch) / "message"
-        key.write_bytes(private)
-        message.write_bytes(signed)
-        signature = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", message])
-    record.write_bytes(canonical(dict(signed=encode(signed), signature=encode(signature))))
-    return package, record, sha256(signed)
+    os.environ.update(BOUBOU_RELEASE_KEY=public, BOUBOU_TEST_OFFER=str(work / "stable.json"))
+    builds = [(EARLIER, *build_earlier(work))] if route == "app" else []
+    builds.append((VERSION, *build(work, route)))
+    releases = []
+    for sequence, (version, target, package, payload) in enumerate(builds, 1):
+        artifact = dict(url=url(target, version), size=package.stat().st_size, sha256=digest(package),
+                        payload_sha256=payload)
+        signed = canonical(dict(sequence=sequence, version=version, artifacts={target: artifact}, withdrawn=[]))
+        # OpenSSL on Windows has no /dev/stdin key file. Keep this one-use fixture key out of the build.
+        with TemporaryDirectory(dir=work) as scratch:
+            key, message = Path(scratch) / "key", Path(scratch) / "message"
+            key.write_bytes(private)
+            message.write_bytes(signed)
+            signature = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key,
+                                                 "-in", message])
+        record = work / f"offer-{sequence}.json"
+        record.write_bytes(canonical(dict(signed=encode(signed), signature=encode(signature))))
+        releases.append((version, package, record, [sequence, sha256(signed)]))
+    return releases
 
 
 def install(package, route, record):
@@ -132,6 +166,57 @@ def install(package, route, record):
         run("xdotool", "search", "--sync", "--onlyvisible", "--name", "^BouBou$", timeout=180)
 
 
+def wait(ready, what):
+    deadline = time.monotonic() + 180
+    while not ready():
+        require(time.monotonic() < deadline, f"Timed out waiting for {what}")
+        time.sleep(0.25)
+
+
+def restart(cli, offer=None):
+    """Quit and reopen BouBou normally, waiting for a fresh listener."""
+    if installed.WINDOWS:
+        import check_windows_desktop as tray
+        window = tray.wait(lambda: tray.user32.FindWindowW(tray.CLASS, None), "the tray owner")
+        tray.user32.PostMessageW(window, tray.WM_CLOSE, 0, 0)
+        # A launch waits for the closing owner to release its lock.
+        wait(lambda: not tray.user32.FindWindowW(tray.CLASS, None), "BouBou to quit")
+        command = [installed.DATA.parent / "BouBouApp/current/boubou-desktop.exe"]
+    else:
+        if installed.MAC:
+            program = cli.with_name("BouBou")
+            run("osascript", "-l", "JavaScript", "-e", QUIT, timeout=60)
+            # In the background no open menu can hold up the next Quit.
+            command = ["open", "-g", cli.parents[2], "--args", "--background"]
+        else:
+            program = installed.LINUX_APP / "boubou"
+            run(program, "--stop", timeout=60)
+            command = [program, "--panel"]
+        running = ["pgrep", "-f", f"^{re.escape(str(program))}( |$)"]
+        wait(lambda: subprocess.run(running, stdout=subprocess.DEVNULL).returncode == 1, "BouBou to quit")
+    # Each service start replaces this record. Polling the CLI instead could block the replacement.
+    if offer:
+        offer.rename(offer.with_name("stable.json"))
+    connection = installed.DATA / "serve/connection.json"
+    before = json.loads(connection.read_bytes())["listener"]
+    subprocess.Popen(command, stdin=None if installed.WINDOWS else subprocess.DEVNULL)
+    wait(lambda: json.loads(connection.read_bytes())["listener"] != before, "the reopened service")
+
+
+def update(cli, first, release):
+    """The running app only stages the next version. The launch after that installs it."""
+    version, package, record, expected = release
+    restart(cli, record)
+    staged = installed.DATA / ("update" + "".join(package.suffixes))
+    wait(staged.exists, "the verified update")
+    require(digest(staged) == digest(package), "The staged update differs from the offered package")
+    require(installed.observe(cli, headless=False)["version"] == f"boubou {EARLIER}", "Replaced a running app")
+    restart(cli)
+    result = installed.observe(installed.command(False), headless=False)
+    require(result == dict(first, version=f"boubou {version}", release=expected), "Wrong version, release or identity")
+    print(f"{sys.platform} app: updated {EARLIER} to {version} with the same service identity")
+
+
 def main(route):
     require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and os.getenv("GITHUB_ACTIONS") == "true",
             "Run only on a disposable GitHub-hosted machine")
@@ -139,7 +224,9 @@ def main(route):
     installed.require_clean()
     work = Path(os.environ["RUNNER_TEMP"]) / "clean-install"
     work.mkdir()
-    package, record, expected = offer(work, route)
+    releases = offers(work, route)
+    version, package, record, expected = releases[0]
+    stable = record.rename(work / "stable.json")
     download = work / "Download 下载"
     download.mkdir()
     package = package.rename(download / package.name)
@@ -154,16 +241,18 @@ def main(route):
         os.environ.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", SHELL="/bin/zsh" if installed.MAC else "/bin/bash")
     installed.require_clean()
     with chdir(download):
-        install(package, route, record)
+        install(package, route, stable)
     cli = installed.command(route == "terminal")
-    record.unlink()  # A working installation must not need the offer again.
+    stable.unlink()  # Observe the installed service with no offer.
     headless = sys.platform == "linux" and route == "terminal"
     if headless and subprocess.run(["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL).returncode:
         subprocess.Popen([cli, "serve", "--headless"], stdin=subprocess.DEVNULL)
     result = installed.observe(cli, headless=headless)
-    require(result["version"] == f"boubou {VERSION}", "Wrong installed version")
-    require(result["release"] == [1, expected], "Wrong installed release")
-    print(f"{sys.platform} {route}: installed {VERSION}, CLI and authenticated HTTPS passed")
+    require(result["version"] == f"boubou {version}", "Wrong installed version")
+    require(result["release"] == expected, "Wrong installed release")
+    print(f"{sys.platform} {route}: installed {version}, CLI and authenticated HTTPS passed")
+    if route == "app":
+        update(cli, result, releases[1])
 
 
 if __name__ == "__main__":

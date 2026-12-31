@@ -2,12 +2,44 @@
 #[cfg(windows)]
 pub mod private;
 
-use anyhow::Result;
-#[cfg(windows)]
-use anyhow::ensure;
-#[cfg(windows)]
+use anyhow::{Result, ensure};
 use std::fs::File;
 use std::{fs, io, path::Path, thread, time::Duration};
+
+/// Validate the open handle before truncation, even after waiting for a
+/// competing writer or a network response.
+pub fn managed_file(path: &Path, write: bool) -> Result<File> {
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use anyhow::Context;
+        use std::os::windows::fs::OpenOptionsExt;
+        local(path.parent().context("Missing file parent")?)?;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .create(write)
+        .truncate(false)
+        .read(true)
+        .write(write)
+        .open(path)?;
+    #[cfg(windows)]
+    validate(&file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file() && meta.nlink() == 1, "Invalid cache entry");
+    }
+    Ok(file)
+}
 
 /// Publish a staged record or credential. On Windows a short-lived reader
 /// can deny replacement. Keep the old file intact and bound the wait.

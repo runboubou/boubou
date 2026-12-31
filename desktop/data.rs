@@ -15,11 +15,18 @@ use std::{
 };
 
 /// Files that Setup leaves: its copies if it is cut off, its log and the last release offer.
-const SETUP: [&str; 4] = [
+const SETUP: &[&str] = &[
     "velopack-setup.exe",
     "BouBou-Setup.exe",
     "setup.log",
     "release.json",
+    "release.lock",
+    "update.exe",
+    "update.target",
+    "update.failed",
+    "update.part",
+    "updates.off",
+    "update.lock",
 ];
 /// The log and its old parts, newest first.
 use boubou_game_link::LOG_FILES as LOGS;

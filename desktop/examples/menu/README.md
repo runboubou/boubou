@@ -32,4 +32,4 @@ Use **More → Cancel Download…** to cancel one request or transfer. Choose **
 
 [The desktop](../../activity.rs) shows each operation in the local Runtime, including unnamed API requests. Approval, pause, resume and cancellation use the token for the displayed request.
 
-Selected file removal, reconnect and automatic updates are [sample actions](main.rs). The desktop never turns a selection into a whole-cache removal.
+Selected file removal and reconnect are [sample actions](main.rs). The preview simulates the update switch without changing the installed app.

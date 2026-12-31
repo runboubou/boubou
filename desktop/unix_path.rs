@@ -13,6 +13,7 @@ const DEFAULT_BIN: &str = ".local/bin";
 /// An exact copy of this line is what BouBou owns in a shell profile. It goes first, where an
 /// unfinished last line cannot absorb it and removing it restores every other byte.
 const LINE: &str = r#"case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$PATH:$HOME/.local/bin" ;; esac # BouBou PATH"#;
+#[cfg(any(test, target_os = "linux"))]
 const PROFILES: [&str; 5] = [
     ".zprofile",
     ".bashrc",
@@ -55,8 +56,9 @@ pub(crate) fn needs_path(home: &Path, link: &Path) -> bool {
 }
 
 /// Removes only links to `target` and BouBou's own profile line. Empty files and folders stay.
+#[cfg(target_os = "linux")]
 pub(crate) fn unregister(home: &Path, target: &Path) -> io::Result<()> {
-    unregister_on(cfg!(target_os = "macos"), home, target)
+    unregister_on(false, home, target)
 }
 
 fn register_on(
@@ -118,6 +120,7 @@ fn register_on(
     Ok(link)
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn unregister_on(mac: bool, home: &Path, target: &Path) -> io::Result<()> {
     check_home(home)?;
     for bin in bins(mac, home) {

@@ -114,13 +114,7 @@ unsafe extern "C" fn menu_render(context: *mut c_void, view: *mut c_void) {
                     submenu,
                     matches!(
                         row.action,
-                        Some(
-                            Action::Docs
-                                | Action::Reports
-                                | Action::Licenses
-                                | Action::Login
-                                | Action::Microphone
-                        )
+                        Some(Action::Docs | Action::UpdateNow | Action::Login | Action::Microphone)
                     ),
                 )
             };

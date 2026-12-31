@@ -108,9 +108,11 @@ jobs:
           python-version: '3.11'
       - name: Build the desktop, CLI and launcher and collect their license texts
         env:
+          BOUBOU_RELEASE_KEY: ${{ inputs.public_key }}
           BOUBOU_WINDOWS_WORKERS_SHA256: ${{ needs.check-runtime.outputs.receipt }}
         run: |
           set -euo pipefail
+          : "${BOUBOU_RELEASE_KEY:?}"
           test "${#BOUBOU_WINDOWS_WORKERS_SHA256}" -eq 64
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
           cargo build --locked --release --target "$TARGET" --features boubou-runtime/cuda \

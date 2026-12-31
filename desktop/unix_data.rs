@@ -38,14 +38,10 @@ pub(crate) fn reserve(data: &Path, keep_models: bool) -> Result<crate::Removal> 
 #[cfg(test)]
 fn remove(data: &Path, keep_models: bool) -> Result<()> {
     let removal = reserve(data, keep_models)?;
-    after_claim(data, removal, || Ok(true))
+    after_claim(data, removal)
 }
 
-pub(crate) fn after_claim(
-    data: &Path,
-    removal: crate::Removal,
-    approved: impl FnOnce() -> Result<bool>,
-) -> Result<()> {
+pub(crate) fn after_claim(data: &Path, removal: crate::Removal) -> Result<()> {
     if !data.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Ok(());
     }
@@ -68,9 +64,6 @@ pub(crate) fn after_claim(
     };
 
     drop(removal.manual);
-    if !approved()? {
-        return Ok(());
-    }
     if let Some(models) = removal.models {
         models.remove()?;
     }
@@ -128,7 +121,23 @@ pub(crate) fn after_claim(
     }
     // Worker charges can belong to other running tools, even in custom
     // stores. They have no content or identity and are reused at next start.
-    clear(data, &["release.json", "installed-mac"])
+    clear(
+        data,
+        &[
+            "release.json",
+            "release.lock",
+            "installed-mac",
+            "update.target",
+            "update.failed",
+            "update.part",
+            "updates.off",
+            "update.lock",
+            #[cfg(target_os = "macos")]
+            "update.dmg",
+            #[cfg(target_os = "linux")]
+            "update.tar.gz",
+        ],
+    )
 }
 
 #[cfg(test)]

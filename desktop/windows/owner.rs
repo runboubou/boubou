@@ -26,6 +26,7 @@ pub(super) const LEAVING: isize = 1;
 pub(super) const BUSY: isize = 2;
 /// Setup starts a new version with this alone. It shows the icon once and exits.
 pub(super) const CHECK: &str = "--setup-check";
+pub(super) const AUTOMATIC: &str = "--automatic-update";
 /// Finishes a switch that Setup could not, as after a power cut.
 pub(super) const RECOVER: &str = "--recover";
 /// In the data folder: the Setup that can finish the switch.

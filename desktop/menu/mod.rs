@@ -63,11 +63,6 @@ pub enum Page {
         operation: Id,
     },
     Quit,
-    #[cfg(unix)]
-    Uninstall {
-        keep: bool,
-        shared: bool,
-    },
     #[cfg(target_os = "macos")]
     ConfirmPath,
     #[cfg_attr(target_os = "linux", serde(skip))]
@@ -80,6 +75,7 @@ pub enum Action {
     Show(Page),
     Login,
     Updates,
+    UpdateNow,
     Docs,
     Toggle(Id),
     Remove,
@@ -98,14 +94,10 @@ pub enum Action {
     Reconnect(Id),
     Retry(Id),
     Microphone,
-    Reports,
-    Licenses,
     Voice,
     Setup,
     #[cfg(target_os = "macos")]
     AddPath,
-    #[cfg(unix)]
-    Uninstall(bool),
     Quit,
 }
 
@@ -559,25 +551,6 @@ impl Menu {
                 Row::item("Cancel", Show(Home)),
                 Row::item("Add to PATH", Action::AddPath),
             ],
-            #[cfg(unix)]
-            Uninstall { keep, shared } => vec![
-                header("Uninstall BouBou?"),
-                Row::new(
-                    Text,
-                    if shared {
-                        "This removes the app for everyone on this Mac. Only your settings and local API credentials will be removed."
-                    } else {
-                        "This removes the app, settings and local API credentials."
-                    },
-                    "",
-                ),
-                Row::new(Check(keep), "Keep downloaded models", "").on(Show(Uninstall {
-                    keep: !keep,
-                    shared,
-                })),
-                Row::item("Cancel", Show(Home)),
-                Row::new(Destructive, "Uninstall", "").on(Action::Uninstall(keep)),
-            ],
             Notice(message) => vec![Row::new(Text, message, ""), Row::item("Done", Show(Home))],
         }
     }
@@ -595,10 +568,6 @@ impl Menu {
         Self {
             page,
             login,
-            settings: vec![
-                Row::item("Open reports folder", Action::Reports),
-                Row::item("Licenses", Action::Licenses),
-            ],
             ..Self::default()
         }
     }

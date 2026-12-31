@@ -2,24 +2,40 @@
 //! Trial on the destination volume first. The installed app never depends on
 //! the mounted image and can start offline from read-only Applications.
 use super::bundle::{self, cli, executable, programs};
-use crate::{unix, unix_data, unix_path};
+use crate::{unix, unix_path};
 use anyhow::{Context, Result, ensure};
 use boubou_desktop::{Action, Menu, Page, Row, install::VERSION};
-use boubou_runtime::{activity::Activity, installation, models::cache::account_root, sha256};
+use boubou_runtime::{installation, models::cache::account_root, sha256};
 use std::{
     env,
     ffi::{CString, c_char},
     fs::{self, File},
     io::Write,
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 unsafe extern "C" {
     fn bou_error(text: *const c_char);
+    fn bou_login() -> bool;
     fn bou_running(bundle: *const c_char, stop: bool) -> bool;
-    fn bou_trash(bundle: *const c_char, uninstall: bool) -> bool;
+    fn bou_trash(bundle: *const c_char) -> bool;
+}
+
+/// Who started this copy of BouBou.
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    /// The user, who sees any error.
+    Open,
+    /// The terminal command, which may also add `boubou` to PATH.
+    Silent,
+    /// An installed BouBou. Without `stop`, a running host defers the update.
+    Update { stop: bool, background: bool },
 }
 
 pub(super) fn report(error: &anyhow::Error, silent: bool) {
@@ -40,14 +56,19 @@ fn destination(home: &Path, shared: &Path) -> Result<PathBuf> {
     if system.try_exists()? {
         return Ok(system);
     }
-    let folder = CString::new(shared.as_os_str().as_bytes())?;
-    // SAFETY: a valid path, used only as a hint for the first installation.
-    if unsafe { libc::access(folder.as_ptr(), libc::W_OK) } == 0 {
+    if writable(shared)? {
         Ok(system)
     } else {
         fs::create_dir_all(local.parent().unwrap())?;
         Ok(local)
     }
+}
+
+/// Only a hint. The installation itself reports a refused write.
+fn writable(folder: &Path) -> Result<bool> {
+    let folder = CString::new(folder.as_os_str().as_bytes())?;
+    // SAFETY: the path is valid for this call.
+    Ok(unsafe { libc::access(folder.as_ptr(), libc::W_OK) } == 0)
 }
 
 // A precommitted digest lets either side of an interrupted atomic exchange
@@ -70,7 +91,8 @@ fn accepted(data: &Path, digest: &str) -> bool {
     installation::accepted_cli(data, digest).is_some()
 }
 
-fn open(bundle: &Path, silent: bool) -> Result<()> {
+/// With `new`, a process that is still leaving cannot stand in for the new version.
+fn open(bundle: &Path, silent: bool, new: bool) -> Result<()> {
     let mut command = Command::new("/usr/bin/open");
     // Request this specific copy even though the disk image has the same identifier.
     if silent {
@@ -78,7 +100,7 @@ fn open(bundle: &Path, silent: bool) -> Result<()> {
     }
     let path = CString::new(bundle.canonicalize()?.as_os_str().as_bytes())?;
     // SAFETY: the absolute path is valid for this call.
-    if unsafe { bou_running(path.as_ptr(), false) } {
+    if !new && unsafe { bou_running(path.as_ptr(), false) } {
         if silent {
             return Ok(());
         }
@@ -139,24 +161,52 @@ fn discard_backup(app: &Path) -> Result<()> {
         let path = CString::new(backup.as_os_str().as_bytes())?;
         // SAFETY: return this verified previous app to the Trash without touching settings.
         ensure!(
-            unsafe { bou_trash(path.as_ptr(), false) },
+            unsafe { bou_trash(path.as_ptr()) },
             "Cannot retire the previous BouBou."
         );
     }
     Ok(())
 }
 
-fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> Result<()> {
+fn install(source: &Path, app: &Path, data: &Path, mode: Mode, gate: File) -> Result<()> {
     let home = unix::home()?;
     let parent = app.parent().unwrap();
     let exists = app.try_exists()?;
     let own = semver::Version::parse(VERSION)?;
     let launch = |installed: bool| {
-        if silent && installed {
+        if matches!(mode, Mode::Silent) && installed {
             register(&home, app, true);
         }
         drop(gate);
-        open(app, silent || !installed)
+        let quiet = match mode {
+            Mode::Open => false,
+            Mode::Silent => true,
+            Mode::Update { background, .. } => background,
+        };
+        let new = installed && matches!(mode, Mode::Update { .. });
+        open(app, quiet || !installed, new)?;
+        if new {
+            // Launch Services acknowledges the request before the new app
+            // has verified its bundle. Keep rollback available until it has
+            // claimed the bundle and released its startup gate.
+            let owner = File::open(app)?;
+            let startup = File::open(data)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                if matches!(owner.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+                    && startup.try_lock_shared().is_ok()
+                {
+                    break;
+                }
+                owner.unlock()?;
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "BouBou did not start."
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        Ok(())
     };
     let mut old = None;
     let mut rollback = false;
@@ -210,10 +260,11 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
     }
     unix::authorize(&program)?;
     let mut stopped = false;
+    let may_stop = !matches!(mode, Mode::Update { stop: false, .. });
     let owner = if exists {
         Some(match unix::reserve(&executable(app)) {
             Ok(pin) => pin,
-            Err(e) if e.is::<unix::Busy>() => {
+            Err(e) if e.is::<unix::Busy>() && may_stop => {
                 let path = CString::new(app.canonicalize()?.as_os_str().as_bytes())?;
                 // SAFETY: the verified installed app receives a normal AppKit
                 // termination request. Its owner decides whether it can leave.
@@ -262,7 +313,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
         // A damaged bundle may contain unrelated files. Never delete it recursively.
         let _ = staging.keep();
         let path = CString::new(staged.as_os_str().as_bytes())?;
-        unsafe { bou_trash(path.as_ptr(), false) };
+        unsafe { bou_trash(path.as_ptr()) };
         let _ = fs::remove_dir(staged.parent().unwrap());
     }
     File::open(parent)?.sync_all()?;
@@ -281,7 +332,7 @@ fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> 
             bundle::verified(&previous)?;
             bundle::place(&previous, app, true)?;
             drop((guard, _commands, _owner));
-            open(app, true)?;
+            open(app, true, false)?;
         }
         return Err(error);
     }
@@ -299,6 +350,88 @@ fn register(home: &Path, app: &Path, terminal: bool) -> bool {
     }
 }
 
+/// An automatic update never waits for work or asks for a password, neither to
+/// replace the app nor to restore it.
+fn unattended(app: &Path) -> Result<bool> {
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    let backup = previous(app);
+    if !writable(app.parent().unwrap())?
+        || app.symlink_metadata()?.uid() != user
+        || (backup.try_exists()? && backup.symlink_metadata()?.uid() != user)
+    {
+        return Ok(false);
+    }
+    for path in [programs(app), executable(app)] {
+        match unix::reserve(&path) {
+            Err(e) if e.is::<unix::Busy>() => return Ok(false),
+            result => drop(result?),
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the same update can succeed later without a new download.
+pub(super) fn deferred(error: &anyhow::Error) -> bool {
+    error.is::<unix::Busy>() || error.to_string() == boubou_desktop::install::VERIFY
+}
+
+/// Runs the installer in a verified disk image. An automatic update finishes
+/// before this returns. The caller must hold no installation lock.
+pub(crate) fn apply_update(file: &Path, automatic: bool, background: bool) -> Result<bool> {
+    let exe = env::current_exe()?.canonicalize()?;
+    let app = exe.ancestors().nth(3).context("Missing BouBou.app.")?;
+    if automatic && !unattended(app)? {
+        return Ok(false);
+    }
+    let mount = tempfile::Builder::new().prefix("BouBou-").tempdir()?;
+    ensure!(
+        Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-quiet", "-readonly", "-nobrowse", "-noautoopen"])
+            .arg("-mountpoint")
+            .arg(mount.path())
+            .arg(file)
+            .stdin(Stdio::null())
+            .status()?
+            .success(),
+        "Cannot open the disk image."
+    );
+    if let Err(error) = bundle::verified(&mount.path().join("BouBou.app")) {
+        let _ = Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(mount.path())
+            .status();
+        return Err(error);
+    }
+    run_installer(&mount.keep(), automatic, background)
+}
+
+/// The shell outlives a host that quits, and then removes the mount.
+fn run_installer(mount: &Path, automatic: bool, background: bool) -> Result<bool> {
+    const RUN: &str = r#"
+"$0/BouBou.app/Contents/MacOS/BouBou" "$@"; status=$?
+/usr/bin/hdiutil detach -quiet -force "$0"; /bin/rmdir "$0"
+exit $status"#;
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", RUN]).arg(mount).arg("--update");
+    if !automatic {
+        command.arg("--stop");
+    }
+    if background {
+        command.arg("--background");
+    }
+    let status = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()?;
+    if status.code() == Some(2) {
+        return Ok(false);
+    }
+    ensure!(status.success(), "Installation did not finish.");
+    Ok(true)
+}
+
 pub(super) fn trial() -> Result<()> {
     let exe = env::current_exe()?.canonicalize()?;
     let app = exe.ancestors().nth(3).context("Missing BouBou.app.")?;
@@ -314,11 +447,10 @@ pub(super) struct Installed {
     app: PathBuf,
     _owner: File,
     needs_path: bool,
-    removal: Option<(File, File, crate::Removal)>,
 }
 
 impl Installed {
-    pub(super) fn start(silent: bool, relaunched: bool) -> Result<Option<Self>> {
+    pub(super) fn start(mode: Mode, relaunched: bool) -> Result<Option<Self>> {
         let exe = env::current_exe()?.canonicalize()?;
         let source = exe
             .ancestors()
@@ -335,7 +467,7 @@ impl Installed {
             data.symlink_metadata()?.is_dir(),
             "Invalid BouBou data folder."
         );
-        let gate = File::open(&data)?;
+        let mut gate = File::open(&data)?;
         gate.try_lock().map_err(|_| unix::Busy)?;
         let app = destination(&home, Path::new("/Applications"))?;
         if !app.canonicalize().is_ok_and(|p| p == source) {
@@ -349,8 +481,20 @@ impl Installed {
                 bundle::verified(source)?.to_string() == VERSION,
                 "The installer does not match its files."
             );
-            install(source, &app, &data, silent, gate)?;
+            install(source, &app, &data, mode, gate)?;
             return Ok(None);
+        }
+        if matches!(mode, Mode::Open) && !relaunched {
+            // The installer of an update needs this lock.
+            drop(gate);
+            // AppKit reports a login launch only once its event loop runs. Stay
+            // quiet after an update whenever this could be one.
+            // SAFETY: read the login item on the main thread.
+            if crate::updates::on_launch(unsafe { bou_login() }) {
+                return Ok(None);
+            }
+            gate = File::open(&data)?;
+            gate.try_lock().map_err(|_| unix::Busy)?;
         }
         let admission = File::open(programs(&app))?;
         admission.try_lock_shared().map_err(|_| unix::Busy)?;
@@ -370,13 +514,12 @@ impl Installed {
             "Unexpected version."
         );
         ready(&data, &app, &digest, false, unix::authorize)?;
-        let needs_path = register(&home, &app, silent);
+        let needs_path = register(&home, &app, matches!(mode, Mode::Silent));
         Ok(Some(Self {
             home,
             app,
             _owner: owner,
             needs_path,
-            removal: None,
         }))
     }
 
@@ -387,53 +530,11 @@ impl Installed {
                 Action::Show(Page::ConfirmPath),
             ));
         }
-        menu.settings.push(Row::item(
-            "Uninstall BouBou…",
-            Action::Show(Page::Uninstall {
-                keep: true,
-                shared: self.app.starts_with("/Applications"),
-            }),
-        ));
     }
 
     pub(super) fn add_path(&mut self) -> Result<()> {
         let link = unix_path::register(&self.home, &cli(&self.app), true)?;
         self.needs_path = unix_path::needs_path(&self.home, &link);
-        Ok(())
-    }
-
-    pub(super) fn request(&mut self, host: &Activity, keep: bool) -> Result<()> {
-        let gate = File::open(account_root()?)?;
-        gate.try_lock().map_err(|_| unix::Busy)?;
-        let guard = unix::reserve(&programs(&self.app))?;
-        let removal = unix_data::reserve(&account_root()?, keep)?;
-        let claim = host.maintenance().map_err(|_| unix::Busy)?;
-        self.removal = Some((gate, guard, removal));
-        claim.commit();
-        Ok(())
-    }
-
-    pub(super) fn finish(mut self, stopped: bool) -> Result<()> {
-        if let Some((gate, guard, removal)) = self.removal.take() {
-            ensure!(stopped, unix::Busy);
-            let path = CString::new(self.app.as_os_str().as_bytes())?;
-            let mut removed = false;
-            let cleanup = unix_data::after_claim(&account_root()?, removal, || {
-                bundle::verified(&self.app)?;
-                discard_backup(&self.app)?;
-                // SAFETY: called on the main thread, after the native menu loop exits.
-                removed = unsafe { bou_trash(path.as_ptr(), true) };
-                Ok(removed)
-            });
-            if removed {
-                unix_path::unregister(&self.home, &cli(&self.app))?;
-            } else {
-                // A cancelled system confirmation leaves the app installed.
-                drop((gate, guard, self._owner));
-                open(&self.app, true)?;
-            }
-            cleanup?;
-        }
         Ok(())
     }
 }
@@ -478,6 +579,27 @@ mod tests {
         fs::write(program.with_extension("fail"), "")?;
         assert!(ready(data, &app, &digest, false, offline)?);
         assert!(!ready(data, &app, &digest, true, offline)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_automatic_update_defers_to_running_programs_and_protected_folders() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let app = temp.path().join("BouBou.app");
+        fs::create_dir_all(programs(&app))?;
+        fs::write(executable(&app), "host")?;
+        assert!(unattended(&app)?);
+        for path in [programs(&app), executable(&app)] {
+            let running = File::open(path)?;
+            running.try_lock_shared()?;
+            assert!(!unattended(&app)?);
+        }
+        assert!(unattended(&app)?);
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o555))?;
+        let protected = unattended(&app);
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
+        assert!(!protected?);
         Ok(())
     }
 

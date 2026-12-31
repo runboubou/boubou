@@ -14,6 +14,8 @@ use std::{
 mod bundle;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod install;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use install::apply_update;
 
 /// Work on its own thread beside the menu, until the app quits.
 pub(crate) struct Background {
@@ -68,7 +70,11 @@ mod menu {
         fn bou_login() -> bool;
         fn bou_toggle_login();
         fn bou_open(url: *const c_char);
-        fn bou_reports();
+    }
+
+    fn report(message: &str) {
+        // SAFETY: AppKit copies the string and posts the alert on its main queue.
+        unsafe { bou_path_error(CString::new(message).unwrap_or_default().as_ptr()) };
     }
 
     // Only the latest display value crosses threads. Game Link owns preparation.
@@ -125,7 +131,6 @@ mod menu {
         restart: Option<mpsc::Sender<()>>,
         background: Option<Background>,
         installed: Option<install::Installed>,
-        stopped: bool,
         closed: bool,
     }
 
@@ -143,7 +148,6 @@ mod menu {
                 commands,
                 restart: None,
                 background: None,
-                stopped: false,
                 closed: false,
             };
             (app, receive)
@@ -289,26 +293,20 @@ mod menu {
                         if let Some(app) = &mut self.installed
                             && let Err(error) = app.add_path()
                         {
-                            bou_path_error(
-                                CString::new(format!("{error:#}"))
-                                    .unwrap_or_default()
-                                    .as_ptr(),
-                            );
+                            report(&format!("{error:#}"));
                         }
                         self.navigation.back();
                     }
-                    Action::Uninstall(keep) => {
-                        if let Some(app) = &mut self.installed {
-                            match app.request(&self.activity, keep) {
-                                Ok(()) => self.closed = true,
-                                Err(_) => self.navigation.page = Page::Notice(crate::unix::BUSY),
-                            }
+                    Action::Updates => crate::updates::toggle(),
+                    Action::UpdateNow => {
+                        if self.activity.maintenance().is_ok() {
+                            crate::updates::now(report, crate::unix::BUSY);
+                        } else {
+                            report(crate::unix::BUSY);
                         }
                     }
                     Action::Login => bou_toggle_login(),
                     Action::Docs => bou_open(CString::new(DOCS).unwrap().as_ptr()),
-                    Action::Reports => bou_reports(),
-                    Action::Licenses => bou_open(std::ptr::null()),
                     Action::Quit => self.closed = true,
                     _ => {}
                 }
@@ -334,14 +332,24 @@ mod menu {
             if let Some(background) = self.background.take() {
                 self.restart = None;
                 let _ = self.commands.send(Command::Quit);
-                self.stopped = background.stop(boubou_server::SHUTDOWN_WAIT);
+                background.stop(boubou_server::SHUTDOWN_WAIT);
             }
         }
     }
 
     pub fn main() -> ExitCode {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        let silent = args == ["--install", "--silent"];
+        // Earlier versions start this one with `--update`. Keep its flags and exit status.
+        let mode = if args == ["--install", "--silent"] {
+            install::Mode::Silent
+        } else if args.first().is_some_and(|arg| arg == "--update") {
+            install::Mode::Update {
+                stop: args.iter().any(|arg| arg == "--stop"),
+                background: args.iter().any(|arg| arg == "--background"),
+            }
+        } else {
+            install::Mode::Open
+        };
         if args == ["--setup-check"] {
             return match install::trial() {
                 Ok(()) => ExitCode::SUCCESS,
@@ -352,12 +360,16 @@ mod menu {
             };
         }
         let relaunched = args.first().is_some_and(|arg| arg == "--installed");
-        let installed = match install::Installed::start(silent, relaunched) {
+        let installed = match install::Installed::start(mode, relaunched) {
             Ok(Some(installed)) => installed,
             Ok(None) => return ExitCode::SUCCESS,
             Err(e) => {
-                install::report(&e, silent);
-                return if e.is::<crate::unix::Busy>() {
+                install::report(&e, !matches!(mode, install::Mode::Open));
+                let deferred = match mode {
+                    install::Mode::Update { .. } => install::deferred(&e),
+                    _ => e.is::<crate::unix::Busy>(),
+                };
+                return if deferred {
                     ExitCode::from(2)
                 } else {
                     ExitCode::FAILURE
@@ -366,16 +378,11 @@ mod menu {
         };
         // SAFETY: run once before launching any threads.
         unsafe { bou_prepare() };
+        crate::updates::start();
         let (mut app, receive) = Desktop::new(Some(installed));
         app.start(receive);
         macos::run(&mut app, false);
         app.shutdown();
-        if let Some(installed) = app.installed.take()
-            && let Err(e) = installed.finish(app.stopped)
-        {
-            install::report(&e, false);
-            return ExitCode::FAILURE;
-        }
         ExitCode::SUCCESS
     }
 

@@ -460,9 +460,8 @@ void bou_path_error(const char *message) {
     dispatch_async(dispatch_get_main_queue(), ^{ bou_error(text.UTF8String); });
 }
 
-// The Finder handles Trash and any system confirmation. Do not remove the
-// account's settings until the application has actually left Applications.
-bool bou_trash(const char *path, bool uninstall) {
+// Retire a previous bundle through Finder.
+bool bou_trash(const char *path) {
     @autoreleasepool {
         NSURL *url = [NSURL fileURLWithPath:String(path)];
         __block BOOL done = NO, removed = NO;
@@ -473,12 +472,6 @@ bool bou_trash(const char *path, bool uninstall) {
             });
         }];
         while (!done) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-        if (removed && uninstall) {
-            [SMAppService.mainAppService unregisterAndReturnError:NULL];
-            NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-            [prefs removeObjectForKey:@"OfferedLogin"];
-            [prefs removeObjectForKey:@"Paused"];
-        }
         return removed;
     }
 }
@@ -509,16 +502,7 @@ void bou_toggle_login(void) {
 
 
 void bou_open(const char *url) {
-    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
-    if (url) [workspace openURL:[NSURL URLWithString:String(url)]];
-    else [workspace openURL:[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"licenses"]];
-}
-
-void bou_reports(void) {
-    NSURL *root = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
-        inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"boubou/reports"];
-    [NSFileManager.defaultManager createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:nil];
-    [NSWorkspace.sharedWorkspace openURL:root];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:String(url)]];
 }
 
 void bou_prepare(void) {

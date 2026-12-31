@@ -202,7 +202,7 @@ impl App for Preview {
                 };
                 m.page = Page::Home;
             }
-            Reports | Licenses | Voice | Setup | PauseGame | ResumeGame => {
+            UpdateNow | Voice | Setup | PauseGame | ResumeGame => {
                 unreachable!("No system actions in samples")
             }
             Microphone => {
@@ -211,8 +211,6 @@ impl App for Preview {
             }
             #[cfg(target_os = "macos")]
             AddPath => {}
-            #[cfg(unix)]
-            Uninstall(_) => {}
             Quit => self.closed = true,
         }
     }

@@ -11,9 +11,20 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, MetadataExt, symlink},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 const LAUNCHER: &str = "current/BouBou";
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Graphical,
+    Silent,
+    /// The person asked the installed BouBou to update.
+    Update,
+    /// Part of a launch. It never stops a host.
+    Automatic,
+}
 
 fn writer(home: &Path, create: bool) -> Result<(PathBuf, File)> {
     let mut base = home.to_owned();
@@ -102,7 +113,7 @@ fn select(base: &Path, name: &str, folder: &Path) -> Result<()> {
     Ok(())
 }
 
-fn register(home: &Path, base: &Path, graphical: bool) -> Result<()> {
+fn register(home: &Path, base: &Path, mode: Mode) -> Result<()> {
     let launcher = base.join("boubou");
     if let Err(e) = symlink(LAUNCHER, &launcher) {
         ensure!(
@@ -111,24 +122,85 @@ fn register(home: &Path, base: &Path, graphical: bool) -> Result<()> {
             launcher.display()
         );
     }
-    integration::register(graphical)?;
-    if let Err(error) = unix_path::register(home, &launcher, true) {
+    integration::register(mode == Mode::Graphical)?;
+    // An update must not bring back a command or PATH line that the person removed.
+    if matches!(mode, Mode::Graphical | Mode::Silent)
+        && let Err(error) = unix_path::register(home, &launcher, true)
+    {
         eprintln!("{error}\nCommand: {}", launcher.display());
     }
     Ok(())
 }
 
-pub(super) fn activate(home: &Path, source: &Path, graphical: bool) -> Result<bool> {
-    let (base, _writer) = writer(home, true)?;
+/// Runs the installer in `file`, a verified download, to replace the running `program`.
+/// Returns `false` if the update has to wait.
+pub(super) fn update(
+    home: &Path,
+    program: &Path,
+    mut file: File,
+    payload: &str,
+    automatic: bool,
+) -> Result<bool> {
+    use std::io::Seek;
+    let base = home.join(".local/opt/boubou");
+    if base.join(LAUNCHER).canonicalize()? != program {
+        return Ok(true);
+    }
+    let install = || -> Result<()> {
+        if automatic {
+            // Do not unpack for nothing. The installer checks again before it switches.
+            let (base, writer) = writer(home, false)?;
+            unix::reserve(program.parent().unwrap())?.unlock()?;
+            unix::reserve(&base.join("releases"))?.unlock()?;
+            writer.unlock()?;
+        }
+        let folder = tempfile::tempdir_in(&base)?;
+        let source = folder.path().join("BouBou");
+        // Use the exact archive we hashed, even if its name changed.
+        file.rewind()?;
+        let unpacked = Command::new("tar")
+            .args(["-xzf", "-", "-C"])
+            .arg(folder.path())
+            .stdin(file)
+            .status()
+            .context("Cannot run tar.")?;
+        ensure!(unpacked.success(), "Cannot unpack BouBou.");
+        let inventory = Inventory::read(&source)?;
+        ensure!(inventory.digest == payload, "Unexpected update inventory.");
+        inventory.check_host(&source)?;
+        let status = Command::new(source.join("BouBou"))
+            .arg("--update")
+            .args(automatic.then_some("--automatic"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()?;
+        ensure!(status.code() != Some(2), unix::Busy);
+        ensure!(status.success(), "The BouBou update did not finish.");
+        Ok(())
+    };
+    match install() {
+        Err(e) if e.is::<unix::Busy>() => Ok(false),
+        result => result.map(|()| true),
+    }
+}
+
+pub(super) fn activate(home: &Path, source: &Path, mode: Mode) -> Result<bool> {
+    let installing = matches!(mode, Mode::Graphical | Mode::Silent);
+    let (base, _writer) = writer(home, installing)?;
     let candidate = Inventory::read(source)?;
     let installed = selected(&base, "current", Some(&candidate))?;
     ensure!(
         candidate.version.to_string() == VERSION,
         "The installer does not match its files."
     );
+    // BouBou can be uninstalled while an update unpacks.
+    ensure!(
+        installing || installed.is_some(),
+        "BouBou is not installed."
+    );
     if let Some((folder, Some(active))) = &installed {
         if active.version >= candidate.version && active.verify(folder).is_ok() {
-            register(home, &base, graphical)?;
+            register(home, &base, mode)?;
             prune(&base);
             return Ok(false);
         }
@@ -160,7 +232,7 @@ pub(super) fn activate(home: &Path, source: &Path, graphical: bool) -> Result<bo
         let exe = folder.join("BouBou");
         match unix::reserve(folder) {
             Ok(idle) => pins.push(idle),
-            Err(e) if e.is::<unix::Busy>() => {
+            Err(e) if e.is::<unix::Busy>() && mode != Mode::Automatic => {
                 active
                     .as_ref()
                     .context(unix::Busy)?
@@ -193,7 +265,7 @@ pub(super) fn activate(home: &Path, source: &Path, graphical: bool) -> Result<bo
         // is durable. Repeating setup repairs an interrupted registration.
         let folder = stage.keep();
         select(&base, "current", &folder)?;
-        if let Err(e) = register(home, &base, graphical) {
+        if let Err(e) = register(home, &base, mode) {
             if let Some((old, _)) = &installed {
                 select(&base, "current", old)?;
                 retire(&folder, &candidate);
@@ -250,7 +322,7 @@ fn retire(folder: &Path, files: &Inventory) {
     }
 }
 
-pub(super) fn uninstall(keep: bool, panel: &mut Option<File>) -> Result<()> {
+pub(super) fn uninstall(keep: bool) -> Result<()> {
     let home = unix::home()?;
     let (base, _writer) = writer(&home, false)?;
     let (folder, inventory) =
@@ -265,11 +337,8 @@ pub(super) fn uninstall(keep: bool, panel: &mut Option<File>) -> Result<()> {
     let data = account_root()?;
     let removal = unix_data::reserve(&data, keep)?;
     control::stop()?;
-    // No more panel exchanges after the host exits. A subsequent failure
-    // must reach the user directly, even if a manual service is still busy.
-    drop(panel.take());
     let _app = unix::wait(&folder)?;
-    unix_data::after_claim(&data, removal, || Ok(true))?;
+    unix_data::after_claim(&data, removal)?;
     integration::unregister()?;
     let command = base.join("boubou");
     let path_result = unix_path::unregister(&home, &command);
@@ -325,6 +394,75 @@ mod tests {
         prune(&base);
         assert!(!app.exists());
         assert_eq!(fs::read(folder.join("mine"))?, b"x");
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_runs_the_unpacked_installer_unless_it_has_to_wait() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let (base, owner) = writer(home.path(), true)?;
+        let releases = base.join("releases");
+        let folder = releases.join(format!("{}ABC123", "a".repeat(64)));
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("BouBou"), b"old")?;
+        select(&base, "current", &folder)?;
+        // A parallel test's child can retain the descriptor until exec.
+        owner.unlock()?;
+        let program = folder.join("BouBou").canonicalize()?;
+        let (file, log) = (home.path().join("BouBou.tar.gz"), home.path().join("log"));
+        let run = |automatic, hash: &str| {
+            update(
+                home.path(),
+                &program,
+                File::open(&file).unwrap(),
+                hash,
+                automatic,
+            )
+            .ok()
+        };
+
+        let source = home.path().join("BouBou");
+        fs::create_dir(&source)?;
+        for (code, result) in [(1, None), (2, Some(false)), (0, Some(true))] {
+            let installer = source.join("BouBou");
+            let script = format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexit {code}\n",
+                log.display()
+            );
+            fs::write(&installer, script)?;
+            fs::set_permissions(&installer, fs::Permissions::from_mode(0o755))?;
+            let hash = boubou_runtime::sha256(File::open(&installer)?)?;
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version":"1.0.0", "files":{"BouBou":hash, "boubou-cli":hash}
+            }))?;
+            fs::write(source.join("inventory.json"), &bytes)?;
+            let mut tar = Command::new("tar");
+            tar.arg("-czf").arg(&file).arg("-C").arg(home.path());
+            assert!(tar.arg("BouBou").status()?.success());
+
+            let payload = boubou_runtime::sha256(&bytes[..])?;
+            assert_eq!(run(false, "wrong"), None);
+            assert_eq!(run(false, &payload), result);
+            assert_eq!(run(true, &payload), result);
+        }
+        let installs = fs::read_to_string(&log)?;
+        assert_eq!(installs, "--update\n--update --automatic\n".repeat(3));
+
+        // Neither a desktop nor a command is disturbed.
+        for path in [&folder, &releases] {
+            let reader = File::open(path)?;
+            reader.try_lock_shared()?;
+            assert_eq!(run(true, ""), Some(false));
+            reader.unlock()?;
+        }
+        // Another launch has already switched.
+        let next = releases.join(format!("{}ABC123", "b".repeat(64)));
+        fs::create_dir(&next)?;
+        fs::write(next.join("BouBou"), b"new")?;
+        select(&base, "current", &next)?;
+        assert_eq!(run(true, ""), Some(true));
+        assert_eq!(fs::read_to_string(&log)?, installs);
         Ok(())
     }
 
