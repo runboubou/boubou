@@ -131,4 +131,4 @@ To build your own mod, open BouBou Desktop on macOS or Windows and follow the [P
 
 <a href="CONTRIBUTING.md"><img src="https://contrib.rocks/image?repo=runboubou/boubou&amp;max=1000&amp;columns=12" alt="BouBou contributors" /></a>
 
-[MIT License](LICENSE) · [Windows terms](desktop/packaging/windows/LICENSE-windows.txt) · © 2026 BouBou
+[MIT License](LICENSE) · © 2026 BouBou
