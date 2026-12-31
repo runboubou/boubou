@@ -5,6 +5,7 @@ then bind the final bytes to the desktop through the digest of BUILD.json.
 """
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import stat
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
 import zipfile
 
 import licenses
@@ -22,6 +24,11 @@ import pe
 VENDORS = json.loads(Path(__file__).with_name("vendors.json").read_bytes())
 WORKERS = {f"{name}.exe": key for name, key in licenses.NATIVE["WORKERS"].items()}
 RECEIPT = "BUILD.json"
+CUDA_ARCHS = "75;80;86;89;90;100;120"
+CCACHE = {
+    "url": "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-windows-x86_64.zip",
+    "sha256": "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e",
+}
 
 
 def require(condition, message):
@@ -146,27 +153,43 @@ def archive(item, target):
     return zipfile.ZipFile(target)
 
 
+def cuda_toolchain(env):
+    # CMake retains the compiler path and target list even when Cargo reruns build.rs.
+    inputs = [VENDORS["cuda"], CUDA_ARCHS, CCACHE, env["VCToolsVersion"], env["WindowsSDKVersion"]]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def cuda_progress(cache, env, done):
+    while not done.wait(120):
+        print("CUDA compilation in progress", flush=True)
+        subprocess.run([cache, "--show-log-stats"], env=env)
+
+
 def build(output, *, release, cuda):
     from release import SIGNER
 
     tree = output / "tree"
     tree.mkdir(parents=True)
     target = licenses.ROOT / "target"
+    env = os.environ.copy()
+    if cuda:
+        target /= cuda_toolchain(env)
     command = ["cargo", "build", "--locked", "--target", licenses.TARGET, "--target-dir", str(target)]
     if release:
         command.append("--release")
     for worker in licenses.NATIVE["WORKERS"]:
         command += ["--bin", worker]
-    env = os.environ.copy()
-    with TemporaryDirectory() as temp:
-        source = Path(temp)
+    with ExitStack() as cleanup:
+        source = Path(cleanup.enter_context(TemporaryDirectory()))
         for item in VENDORS["libraries"].values():
             with archive(item, source / "library.zip") as package:
                 for name in item["files"]:
                     (tree / name).write_bytes(package.read(f"{item['prefix']}/{name}"))
         if cuda:
-            # Build and ship the same pinned Toolkit. Nothing is installed on the machine.
-            toolkit = source / "cuda"
+            # A random path defeats both CMake and nvcc cache hits. Remove only our own extraction.
+            toolkit = target / "cuda"
+            toolkit.mkdir(parents=True)
+            cleanup.callback(shutil.rmtree, toolkit)
             for item in VENDORS["cuda"].values():
                 with archive(item, source / "cuda.zip") as package:
                     package.extractall(source)
@@ -174,10 +197,24 @@ def build(output, *, release, cuda):
                 shutil.copytree(component, toolkit, dirs_exist_ok=True)
                 for name in item.get("files", {}):
                     shutil.copyfile(toolkit / "bin" / name, tree / name)
+            cache = toolkit / "ccache.exe"
+            with archive(CCACHE, source / "ccache.zip") as package:
+                cache.write_bytes(package.read(f"{Path(CCACHE['url']).stem}/ccache.exe"))
+            env.setdefault("CCACHE_DIR", str(target / "ccache"))
+            env.setdefault("CCACHE_STATSLOG", str(source / "cuda.log"))
             env.update(CUDA_PATH=str(toolkit), PATH=f"{toolkit / 'bin'};{env['PATH']}",
-                       CMAKE_CUDA_ARCHITECTURES="75;80;86;89;90;100;120")
+                       CMAKE_CUDA_ARCHITECTURES=CUDA_ARCHS, GGML_CCACHE="OFF",
+                       CMAKE_CUDA_COMPILER_LAUNCHER=cache.as_posix(), CCACHE_COMPILERCHECK="content",
+                       CCACHE_NAMESPACE=target.name)
             command += ["--features", "llama-cpp-2/cuda"]
+            done = threading.Event()
+            progress = threading.Thread(target=cuda_progress, args=(cache, env, done), daemon=True)
+            progress.start()
+            cleanup.callback(progress.join)
+            cleanup.callback(done.set)
         licenses.NATIVE["build_workers"](command, env)
+        if cuda:
+            subprocess.run([cache, "--show-log-stats"], env=env, check=True)
     folder = target / licenses.TARGET / ("release" if release else "debug")
     for name in WORKERS:
         shutil.copyfile(folder / name, tree / name)

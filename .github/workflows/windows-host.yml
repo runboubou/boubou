@@ -33,6 +33,11 @@ on:
       - '.cargo/config.toml'
       - '.github/workflows/windows-host.yml'
   workflow_dispatch:
+    inputs:
+      cuda:
+        description: Check the unsigned release workers with empty and warm CUDA caches
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -175,3 +180,34 @@ jobs:
       - name: Install, update and recover with BouBou Setup
         timeout-minutes: 20
         run: python -B .github/scripts/check_windows_setup.py
+
+  # Never give this benchmark a release environment, credentials or shared cache.
+  cuda:
+    if: github.event_name == 'workflow_dispatch' && inputs.cuda
+    runs-on: windows-2025
+    timeout-minutes: 300
+    env:
+      RUSTUP_TOOLCHAIN: "1.101.0"
+      CCACHE_DIR: ${{ github.workspace }}\cuda-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Build the unsigned workers from scratch
+        run: |
+          . ./.github/scripts/windows_toolchain.ps1
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target x86_64-pc-windows-msvc
+          python -B desktop/packaging/windows/runtime.py build cold --release --cuda
+      - name: Rebuild with only the CUDA compiler cache
+        run: |
+          . ./.github/scripts/windows_toolchain.ps1
+          cargo clean --target-dir target
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:CCACHE_STATSLOG = "$env:RUNNER_TEMP\warm.log"
+          python -B desktop/packaging/windows/runtime.py build warm --release --cuda
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $stats = Get-Content $env:CCACHE_STATSLOG
+          if ($stats -contains 'cache_miss' -or !($stats -match '_cache_hit$')) { throw 'Expected a warm CUDA build' }
