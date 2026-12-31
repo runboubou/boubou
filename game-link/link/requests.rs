@@ -4,13 +4,18 @@ use super::*;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+// A returned question is ordered by its press, even if another field
+// fails to decode. Check the press at cancellation or dispatch.
+enum Question {
+    At(u64),
+    Press(u64),
+}
+
 pub(super) struct Pending {
     pub seq: u64,
     since: Instant,
     bytes: usize,
-    // Keep the input's original order even when cancellation replaces the
-    // request. An earlier queued record can still retire a returned press.
-    user_seq: Option<u64>,
+    question: Option<Question>,
     // A cancellation can settle an operation behind a blocked prefix.
     action: Result<Request, Value>,
 }
@@ -19,20 +24,16 @@ impl Pending {
     // Preserve the input barrier in queue order. A press that was already
     // stale cannot invalidate an unrelated question.
     fn cancel(&mut self, cause: Interrupt, current: Option<u64>, at: Instant) -> bool {
+        if let Some(Question::Press(n)) = self.question
+            && (cause == Interrupt::Stop || matches!(self.action, Ok(Request::Reply { .. })))
+        {
+            self.question = (current == Some(n)).then_some(Question::At(n));
+        }
         let result = match self.action {
-            // Stop revokes a returned press. Keep a lost input in press
-            // order, behind any independent record that retired its source.
             Ok(Request::Record {
-                source: Some(n), ..
-            }) if cause == Interrupt::Stop && self.user_seq.is_some() && current == Some(n) => {
-                self.user_seq = current;
+                source: Some(_), ..
+            }) if cause == Interrupt::Stop && self.question.is_some() => {
                 refusal("stale_source", "source")
-            }
-            Ok(Request::Reply {
-                source: Some(n), ..
-            }) if self.user_seq.is_some() => {
-                self.user_seq = (current == Some(n)).then_some(n);
-                cancelled()
             }
             Ok(Request::Reply {
                 background: true,
@@ -68,7 +69,11 @@ impl Pending {
             }
             _ => false,
         };
-        let sourced = record.get("source").is_some();
+        let question = match record.get("source") {
+            _ if !user => None,
+            Some(n) => n.as_u64().map(Question::Press),
+            None => Some(Question::At(seq)),
+        };
         let action = if bytes > APP_BYTES {
             Err(refusal("input_too_long", "record"))
         } else if record.get("source").is_some_and(|source| !source.is_u64()) {
@@ -82,7 +87,7 @@ impl Pending {
             seq,
             since,
             bytes: bytes.min(APP_BYTES),
-            user_seq: (user && (!sourced || action.is_ok())).then_some(seq),
+            question,
             action,
         }
     }
@@ -118,6 +123,7 @@ impl Deadline {
 struct Background {
     seq: u64,
     response: Response,
+    supplied: bool,
     deadline: Deadline,
     bytes: usize,
 }
@@ -425,9 +431,15 @@ impl Binding {
                 job.bytes,
                 Some(job.deadline),
             )?;
-            // A supplied line can emit a whole response synchronously. Drain
-            // it before another command or playback correction needs room.
-            self.poll(host, held)?;
+            // A supplied idle line is synchronous and text-only. Drain just
+            // that line through Done even if it spans a polling time slice.
+            while job.supplied
+                && self.requests.active.contains_key(&job.seq)
+                && self.out.queued() < HOST_BYTES
+                && let Some(event) = host.session().poll(true)?
+            {
+                self.event(host, event, Instant::now(), held)?;
+            }
         }
         Ok(())
     }
@@ -508,9 +520,13 @@ impl Binding {
             since,
             action,
             bytes,
-            user_seq,
+            question,
         } = pending;
-        let user = user_seq.is_some_and(|n| n > self.voice.last_user);
+        let user = match question {
+            Some(Question::At(n)) => n > self.voice.last_user,
+            Some(Question::Press(n)) => self.valid_source(Some(n)),
+            None => false,
+        };
         let reject = |this: &mut Self, error| {
             if user {
                 host.session().reject_user_input();
@@ -575,6 +591,7 @@ impl Binding {
                     self.queue(seq, refusal("stale_source", "source"), now);
                     return Ok(());
                 }
+                let supplied = response.get("say").is_some();
                 let response = match protocol::reply(response, source, background, timeout_ms) {
                     Ok(response) => response,
                     Err(field) => {
@@ -623,6 +640,7 @@ impl Binding {
                         self.requests.background.push_back(Background {
                             seq,
                             response,
+                            supplied,
                             deadline,
                             bytes,
                         });

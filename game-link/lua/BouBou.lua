@@ -438,11 +438,7 @@ function BouBou.open(config, folder)
             s.queued = s.queued - job.size
             s.sent, s.bytes, s.out[seq] = seq, s.bytes + size, text
             job.handle.id, s.active[seq] = seq, job.handle
-            if job.user and not job.handle.source then s.pendingTyped = seq end
-            if s.queuedQuestion == job.handle then
-                s.queuedQuestion = nil
-                if s.lostInput then s.lostInput[seq] = true end
-            end
+            if s.lostInput and s.question == job.handle then s.lostInput[seq] = true end
             items[#items + 1] = text
             if seq == s.ack + 1 then s.waiting, s.poll = now, now end
         end
@@ -488,15 +484,16 @@ function BouBou.open(config, folder)
         -- question is cancelled before publication. Keep its place locally.
         job.user = isQuestion(command)
         if job.user then
-            local typed = s.queuedQuestion and not s.queuedQuestion.source
+            -- A press can only supersede typed words published before it.
+            local previous = s.question
             if not source then
-                s.queuedQuestion, s.lostInput = request, nil
-            elseif s.lostInput or (not typed and source.id > (s.pendingTyped or 0)) then
-                s.queuedQuestion = request
+                s.question, s.lostInput = request, nil
+            elseif s.lostInput or not previous or previous.source or (previous.id and source.id > previous.id) then
+                s.question = request
             end
         elseif kind == "reply" and after == nil and body.say == nil and body.input == nil then
             if s.lostInput then return nil, "invalid_conversation_item" end
-            job.target = s.queuedQuestion
+            if s.question and not s.question.id then job.target = s.question end
         end
         table.insert(s.queue, kind == "cancel" and 1 or #s.queue + 1, job)
         s.queued, s.dirty = s.queued + size, true
@@ -577,13 +574,13 @@ function BouBou.open(config, folder)
 
     local function drop(index)
         local job = table.remove(s.queue, index)
-        if s.queuedQuestion == job.handle then
-            s.queuedQuestion = nil
+        if s.question == job.handle then
+            s.question = nil
             if not job.handle.source or sameSource(job.handle.source) then
                 s.lostInput = {} -- pending replacements by sequence
                 -- Cancelling typed words can leave a returned press eligible.
                 for i = #s.queue, index, -1 do
-                    if s.queue[i].user then s.queuedQuestion = s.queue[i].handle break end
+                    if s.queue[i].user then s.question = s.queue[i].handle break end
                 end
             end
         end
@@ -651,7 +648,11 @@ function BouBou.open(config, folder)
         -- replacement clears a local loss, never a late receipt for older input.
         if s.lostInput and s.lostInput[event.request] then
             s.lostInput[event.request] = nil
-            if event.type == "input" or event.type == "recorded" then s.lostInput = nil end
+            -- A committed record can have only a compact result_too_large receipt.
+            if event.type == "input" or event.type == "recorded"
+                or (request.kind == "record" and event.admitted) then
+                s.lostInput = nil
+            end
         end
         if event.type == "input" then
             if link.onInput then link.onInput(request, event) end
@@ -664,7 +665,7 @@ function BouBou.open(config, folder)
         end
         -- Retire the entire proposal before app code can act, stop or throw.
         s.active[event.request] = nil
-        if s.pendingTyped == event.request then s.pendingTyped = nil end
+        if s.question == request then s.question = nil end
         if event.type == "recorded" and request.kind == "record" then
             if link.onRecorded then link.onRecorded(request, event) end
         elseif not link.current(request) then

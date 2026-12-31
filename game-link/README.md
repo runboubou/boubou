@@ -16,8 +16,9 @@ even while paused. Other apps can still prepare files.
 
 If the player enables AI before the game is playable, open with
 `prepare_only: true`. Send the game, models, backends, voice and token limits.
-Keep ticking through pauses without keys or requests. On `files_ready`, wait
-until play resumes, leave and open a normal link with current settings.
+Keep ticking through pauses. Omit `state.input`, `state.key` and `state.grant`
+and send no requests. On `files_ready`, wait until play resumes, leave and
+open a normal link with current settings.
 A playable game can go straight to the normal link. See the
 [Lua setup flow](lua/README.md#prepare-files-before-play).
 
@@ -45,8 +46,9 @@ For `unsupported_model` on `selection`, choose a compatible export.
 
 Select any combination of `stt`, `llm` and `tts` with at least one model.
 Optional controls include each `*_backend`, `voice`, recognition `language`,
-`instructions`, `stop_note`, `context_budget`, `max_output_tokens`,
-`temperature`, `top_p`, `truncation`, `reply_language` and `output_modalities`.
+`interrupt_response`, `instructions`, `stop_note`, `context_budget`,
+`max_output_tokens`, `temperature`, `top_p`, `truncation`, `reply_language`
+and `output_modalities`.
 See [Realtime](../server/realtime/README.md) for shared settings. Open a new
 session to change models. The ready state omits prompts and tools.
 
@@ -129,7 +131,7 @@ framing in the limit. Keep the first four fields in this order without spaces.
    committed input and independent records. Apply revocation and expiry
    first. Cancelling a valid question blocks fallback to older words. A stale
    source leaves earlier input eligible. Use `after` to target a saved position.
-5. With STT, set `state.key`, advance `state.input` from zero on first use
+5. During play with STT, set `state.key`, advance `state.input` from zero on first use
    and every pause or key change, echo `state.grant` and wait for `state.armed`.
    Each `press` carries `key`, `grant`, the last up time `up` and the first
    down time `at` in Unix milliseconds.

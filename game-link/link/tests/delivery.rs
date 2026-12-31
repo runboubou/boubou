@@ -258,6 +258,38 @@ fn stop_distinguishes_a_live_transcript_return_from_a_stale_one() {
 }
 
 #[test]
+fn an_invalid_return_only_blocks_fallback_for_a_live_press() {
+    for (source, cut) in [(2, 0), (2, 3), (1, 3), (1, 0)] {
+        let mut c = Client::open(json!({"stt":STT,"llm":LLM}));
+        c.send(json!({"seq":1,"type":"record","user_text":"Keep this."}));
+        c.count();
+        c.arm();
+        c.hold(2, 30);
+        c.transcribe("Newer.");
+        c.cut = cut;
+        c.write(&[
+            json!({"seq":3,"type":"record","source":source,"user_text":"Newer.","after":false}),
+            json!({"seq":4,"type":"reply","response":{}}),
+        ]);
+        let mail = c.step();
+        let mail = finish_batch(&mut c, mail);
+        assert_eq!(record(&mail, 3, "done")["field"], "after");
+        if source == 2 {
+            assert!(
+                c.player.jobs.next().is_none(),
+                "answered older input, cut={cut}"
+            );
+            assert_eq!(record(&mail, 4, "done")["field"], "input");
+        } else {
+            let (_, Work::Count(prompt)) = c.player.job() else {
+                panic!()
+            };
+            assert_eq!(prompt.messages[0]["content"], "Keep this.");
+        }
+    }
+}
+
+#[test]
 fn a_queued_guard_keeps_its_original_position_and_an_oversized_result_retires_once() {
     let mut c = Client::open(json!({"llm":LLM}));
     let initial = c.step()["state"]["position"].clone();
@@ -876,6 +908,29 @@ fn large_idle_lines_leave_room_for_the_next_question_and_playback_corrections() 
         };
         assert_eq!(prompt.messages.last().unwrap()["content"], "Now?");
     }
+}
+
+#[test]
+fn preempting_a_large_private_reply_keeps_the_next_question() {
+    let mut c = Client::open(json!({"llm":LLM}));
+    let bad = c.send(json!({"seq":1,"type":"reply","response":{"user_text":"Bad","metadata":1}}));
+    assert_eq!(record(&bad, 1, "done")["field"], "metadata");
+    c.send(json!({"seq":2,"type":"reply","background":true,"response":{
+        "conversation":"none","metadata":{"data":"x".repeat(APP_BYTES - 1024)},
+        "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Idle"}]}]
+    }}));
+    c.count();
+    let (job, Work::Generate(_)) = c.player.job() else {
+        panic!()
+    };
+    job.send(ResultPart::Text("x".repeat(2048)));
+    c.step();
+    let mail = c.send(json!({"seq":3,"type":"reply","response":{"user_text":"Play"}}));
+    assert_eq!(record(&mail, 2, "done")["status"], "cancelled");
+    let (_, Work::Count(prompt)) = c.player.job() else {
+        panic!()
+    };
+    assert_eq!(prompt.messages[0]["content"], "Play");
 }
 
 #[test]

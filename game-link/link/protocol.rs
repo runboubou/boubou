@@ -75,7 +75,7 @@ pub(super) enum Request {
 /// The file envelope rejects an ineligible background request before reporting
 /// errors inside the response, even when both are malformed.
 pub(super) fn reply(
-    raw: Value,
+    mut raw: Value,
     source: Option<u64>,
     background: bool,
     timeout_ms: Option<u64>,
@@ -95,6 +95,11 @@ pub(super) fn reply(
     // The mailbox has no follow-up messages to complete a line.
     if raw["say"].is_object() {
         return Err("say");
+    }
+    // File results use sequence numbers. Keep metadata out of the session's
+    // event queue but let Response reject invalid values as usual.
+    if let Some(Value::Object(metadata)) = raw.get_mut("metadata") {
+        metadata.clear();
     }
     Response::try_from(raw)
 }

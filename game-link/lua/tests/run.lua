@@ -876,9 +876,13 @@ local function unpublishedInput()
         return box, client, press
     end
 
-    for _, case in ipairs({ "record", "reply", "item", "typed", "earlier", "revoked", "expired", "clock", "ambiguous" }) do
+    for _, case in ipairs({ "record", "reply", "item", "typed", "earlier", "published", "revoked", "expired", "clock", "ambiguous" }) do
         local box, client, press = transcript()
-        if case == "earlier" then assert(client.record({ user_text = "keep" })) end
+        if case == "earlier" or case == "published" then
+            box.blocked = case == "earlier"
+            assert(client.record({ user_text = "keep" }))
+            box.blocked = true
+        end
         local options = { source = press, user_text = "new" }
         if case == "typed" then options.source = nil end
         if case == "item" then options = { source = press, item = { role = "user", content = "new" } } end
@@ -895,7 +899,7 @@ local function unpublishedInput()
         client.stop()
         assert(request.cancelled and not request.id)
         box.blocked = false
-        if case == "earlier" or case == "revoked" or case == "expired" then
+        if case == "earlier" or case == "published" or case == "revoked" or case == "expired" then
             assert(client.reply({}))
         else
             blocked(client)
@@ -930,6 +934,19 @@ local function unpublishedInput()
             assert(live.reply({}))
         end
     end
+
+    -- An oversized item ID can leave only the compact receipt for a committed edit.
+    local host, app, source = transcript()
+    assert(app.cancel(assert(app.reply({ user_text = "lost" }))))
+    host.blocked = false
+    local fresh = assert(app.record({ source = source, item = {
+        type = "message", role = "user", id = string.rep("x", HOST),
+        content = { { type = "input_text", text = "new" } }
+    } }))
+    blocked(app)
+    host:send(host.ready, { { type = "done", seq = 2, request = fresh.id, status = "failed",
+        admitted = true, code = "result_too_large", field = "output", position = "p2" } }, fresh.id)
+    assert(app.reply({}))
 
     local box, client, press = transcript()
     local typed = assert(client.reply({ user_text = "unsent" }))

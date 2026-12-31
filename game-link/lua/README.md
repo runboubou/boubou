@@ -56,7 +56,9 @@ instance. In single-player PZ, leave in `OnPostSave` before Lua reloads.
 
 - `link.reply({ user_text = words, context = facts, tools = offers }, memo)`
   keeps the question and delivered reply. Facts and offers apply once.
-  Use `output_modalities = { "text" }` for a silent answer.
+  Use [Realtime items](../../server/realtime/README.md#compose-a-reply) for
+  context and a flat list such as `{ { type = "function", name = "look" } }`
+  for tools. Use `output_modalities = { "text" }` for a silent answer.
 - `link.record({ user_text = words })` saves input without answering.
   Supply `user_text` or `item` with optional `source` and `after`. Other
   options return `nil, "invalid_request"`. Record a complete
