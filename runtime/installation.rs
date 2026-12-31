@@ -49,8 +49,8 @@ pub fn pin_program(program: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A Linux panel releases its own pin after a confirmed uninstall. Unlike
-/// the host, it has no workers to inherit the pin.
+/// A temporary pin for a Linux panel or a Mac host during startup.
+/// Only a verified host needs to pass the pin to its workers.
 #[cfg(unix)]
 pub fn pin_reader(program: &Path) -> io::Result<File> {
     #[cfg(target_os = "macos")]

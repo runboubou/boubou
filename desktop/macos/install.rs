@@ -107,7 +107,10 @@ fn open(bundle: &Path, silent: bool, new: bool) -> Result<()> {
     } else {
         command.arg("-n");
     }
-    command.arg(bundle).args(["--args", "--installed"]);
+    command
+        .arg(bundle)
+        .arg("--args")
+        .arg(if new { "--updated" } else { "--installed" });
     if silent {
         command.arg("--background");
     }
@@ -454,6 +457,21 @@ pub(super) struct Installed {
     needs_path: bool,
 }
 
+// A rejected launch must release its pin before the installer can restore
+// the backup. Hand it to workers only after the bundle passes verification.
+fn verify_launch(app: &Path, data: &Path) -> Result<()> {
+    let pin = installation::pin_reader(&executable(app))?;
+    let digest = sha256(&pin)?;
+    // Verify nested workers too. The receipt only establishes whether
+    // this account needs online activation.
+    ensure!(
+        bundle::verified(app)?.to_string() == VERSION,
+        "Unexpected version."
+    );
+    ready(data, app, &digest, false, unix::authorize)?;
+    Ok(installation::pin_desktop(&pin)?)
+}
+
 impl Installed {
     pub(super) fn start(mode: Mode, relaunched: bool) -> Result<Option<Self>> {
         let exe = env::current_exe()?.canonicalize()?;
@@ -510,15 +528,7 @@ impl Installed {
                 fs::TryLockError::Error(e) => Err(e.into()),
             };
         }
-        installation::pin_program(&exe)?;
-        let digest = sha256(File::open(&exe)?)?;
-        // Verify the whole bundle locally, including nested workers. The
-        // receipt only tells us whether this account needs online activation.
-        ensure!(
-            bundle::verified(&app)?.to_string() == VERSION,
-            "Unexpected version."
-        );
-        ready(&data, &app, &digest, false, unix::authorize)?;
+        verify_launch(&app, &data)?;
         let needs_path = register(&home, &app, matches!(mode, Mode::Silent));
         Ok(Some(Self {
             home,
@@ -590,6 +600,22 @@ mod tests {
         fs::write(program.with_extension("fail"), "")?;
         assert!(ready(data, &app, &digest, false, offline)?);
         assert!(!ready(data, &app, &digest, true, offline)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_rejected_launch_releases_the_executable_for_rollback() -> Result<()> {
+        // The kernel must recognize this process, but the incomplete
+        // bundle must fail the subsequent verification.
+        let image = env::current_exe()?;
+        let folder = tempfile::tempdir_in(image.parent().unwrap())?;
+        let app = folder.path().join("BouBou.app");
+        fs::create_dir_all(programs(&app))?;
+        let program = executable(&app);
+        fs::hard_link(image, &program)?;
+        drop(installation::pin_reader(&program)?);
+        assert!(verify_launch(&app, folder.path()).is_err());
+        drop(unix::reserve(&program)?);
         Ok(())
     }
 

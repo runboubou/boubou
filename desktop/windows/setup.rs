@@ -174,7 +174,9 @@ impl Setup {
     // the offer. Let the next launch retry, but keep real trial failures
     // suppressed. A separate installer cannot clear this download's marker.
     fn allow_retry(&self, file: &Path, trouble: Trouble) {
-        if file == self.data.join("update.exe")
+        if file
+            .as_os_str()
+            .eq_ignore_ascii_case(self.data.join("update.exe").as_os_str())
             && matches!(trouble, Trouble::Busy | Trouble::Game | Trouble::Verify)
         {
             let _ = fs::remove_file(self.data.join("update.failed"));
@@ -565,7 +567,8 @@ impl Setup {
         let _ = Command::new(self.app.join(APP))
             .current_dir(&self.data)
             .stdin(Stdio::null())
-            .args(self.automatic.then_some(AUTOMATIC))
+            // Setup's own launch must never re-enter the update it just tried.
+            .arg(AUTOMATIC)
             .args(self.background.then_some(startup::BACKGROUND))
             .spawn();
     }
@@ -736,7 +739,7 @@ mod tests {
         setup.allow_retry(&folder.path().join("other.exe"), Trouble::Verify);
         setup.allow_retry(&update, Trouble::WentBack);
         assert!(marker.exists());
-        setup.allow_retry(&update, Trouble::Verify);
+        setup.allow_retry(&setup.data.join("Update.exe"), Trouble::Verify);
         assert!(!marker.exists());
     }
 

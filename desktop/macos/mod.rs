@@ -359,12 +359,14 @@ mod menu {
                 }
             };
         }
-        let relaunched = args.first().is_some_and(|arg| arg == "--installed");
+        let updated = args.first().is_some_and(|arg| arg == "--updated");
+        let relaunched = updated || args.first().is_some_and(|arg| arg == "--installed");
         let installed = match install::Installed::start(mode, relaunched) {
             Ok(Some(installed)) => installed,
             Ok(None) => return ExitCode::SUCCESS,
             Err(e) => {
-                install::report(&e, !matches!(mode, install::Mode::Open));
+                // The updater is waiting to recover. Never hold it up for a modal alert.
+                install::report(&e, updated || !matches!(mode, install::Mode::Open));
                 let deferred = match mode {
                     install::Mode::Update { .. } => install::deferred(&e),
                     _ => e.is::<crate::unix::Busy>(),
