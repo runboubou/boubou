@@ -64,7 +64,8 @@ def paste_powershell():
     item = dict(url="https://dl.runboubou.com/windows/1.2.3/BouBou-Setup.exe", size=1, sha256=hashlib.sha256(b"x").hexdigest())
     offer = dict(version=VERSION, artifacts={key: item for key in ("linux-x64", "macos-arm64", "windows-x64")})
     hosted = commands.downloads(offer, hashlib.sha256(CHANNEL.encode()).hexdigest())
-    line = hosted["scripts"]["install.ps1"]
+    fetch = hosted["commands"]["windows-x64"].replace("irm ", "Get-Fixture ", 1)
+    line = hosted["scripts"]["install.ps1"].rstrip()
     line = line.replace(r'& "$env:SystemRoot\System32\curl.exe"', "& $download")
     return r"""
 $ErrorActionPreference = 'Stop'
@@ -119,7 +120,6 @@ function Get-Fixture($url) {
 @SCRIPT@
 '@
 }
-Set-Alias irm Get-Fixture
 $global:downloads = $global:started = $global:waited = 0
 $setupExit = 0
 $offer = '@CHANNEL@'
@@ -144,7 +144,7 @@ if ($LASTEXITCODE -eq 0 -or $downloads -ne 6 -or $started -ne 5 -or (Get-ChildIt
 }
 exit 0
 """.replace("@PUBLISHER@", commands.SIGNER["publisher"]).replace("@VERSION@", VERSION).replace(
-        "@CHANNEL@", CHANNEL).replace("@SCRIPT@", line).replace("@LINE@", hosted["commands"]["windows-x64"])
+        "@CHANNEL@", CHANNEL).replace("@SCRIPT@", line).replace("@LINE@", fetch)
 
 
 class InstallCommands(unittest.TestCase):

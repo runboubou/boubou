@@ -520,6 +520,12 @@ fn approve(
     );
     authorize(&program)?;
     File::create_new(marker)?;
+    remember_cask(data, app, digest)
+}
+
+// Homebrew can stop the newly installed app as part of a late rollback.
+// Keep the other accepted pair until the next version is admitted.
+fn remember_cask(data: &Path, app: &Path, digest: &str) -> Result<()> {
     let receipt = data.join("installed-mac");
     let previous = if receipt
         .symlink_metadata()
@@ -530,9 +536,10 @@ fn approve(
         String::new()
     };
     let old = previous
-        .split_once(' ')
+        .lines()
+        .filter_map(|line| line.split_once(' '))
         .map(|(host, _)| host)
-        .filter(|host| *host != digest);
+        .find(|host| *host != digest);
     remember(data, app, digest, old)
 }
 
@@ -588,7 +595,7 @@ fn release(home: &Path, data: &Path, app: &Path, gate: File) -> Result<()> {
         if let Some(command) = installation::accepted_cli(data, &digest)
             && sha256(File::open(cli(app))?)? == command
         {
-            remember(data, app, &digest, None)?;
+            remember_cask(data, app, &digest)?;
         }
         unix_path::unlink(home, &cli(app))?;
         Ok(())
@@ -852,6 +859,8 @@ mod tests {
             approve(data, &new, &target, &next, |_| Ok(()))?;
             assert!(accepted(data, &next));
             assert!(accepted(data, &digest));
+            // Homebrew may stop the new app before replaying the old cask.
+            release(data, data, &new, File::open(data)?)?;
             approve(data, &old, &target, &digest, offline)?;
             // The next upgrade stops the restored app first.
             release(data, data, &old, File::open(data)?)?;
