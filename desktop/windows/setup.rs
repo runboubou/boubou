@@ -116,12 +116,14 @@ pub(crate) fn main() -> ExitCode {
         Ok(setup) if has(RECOVER) => setup.recover(),
         Ok(setup) => {
             let result = setup.install();
-            // The desktop has quit for this, so it comes back whatever went wrong.
-            if automatic && let Err(trouble) = result {
-                if matches!(trouble, Trouble::Busy | Trouble::Game | Trouble::Verify) {
-                    let _ = fs::remove_file(setup.data.join("update.failed"));
+            if let Err(trouble) = result {
+                if let Ok(file) = env::current_exe() {
+                    setup.allow_retry(&file, trouble);
                 }
-                setup.open();
+                // Only an automatic handoff made the launching desktop quit.
+                if automatic {
+                    setup.open();
+                }
             }
             result
         }
@@ -166,6 +168,17 @@ impl Setup {
             background,
             automatic,
         })
+    }
+
+    // Update Now can also lose connectivity after the desktop verified
+    // the offer. Let the next launch retry, but keep real trial failures
+    // suppressed. A separate installer cannot clear this download's marker.
+    fn allow_retry(&self, file: &Path, trouble: Trouble) {
+        if file == self.data.join("update.exe")
+            && matches!(trouble, Trouble::Busy | Trouble::Game | Trouble::Verify)
+        {
+            let _ = fs::remove_file(self.data.join("update.failed"));
+        }
     }
 
     fn install(&self) -> Result<(), Trouble> {
@@ -710,6 +723,21 @@ mod tests {
             automatic: false,
         };
         (folder, setup)
+    }
+
+    #[test]
+    fn a_lost_connection_during_update_now_still_allows_the_next_launch_to_retry() {
+        let folder = tempfile::tempdir().unwrap();
+        let (_, mut setup) = setup("retry");
+        setup.data = folder.path().to_owned();
+        let marker = setup.data.join("update.failed");
+        let update = setup.data.join("update.exe");
+        fs::write(&marker, "digest").unwrap();
+        setup.allow_retry(&folder.path().join("other.exe"), Trouble::Verify);
+        setup.allow_retry(&update, Trouble::WentBack);
+        assert!(marker.exists());
+        setup.allow_retry(&update, Trouble::Verify);
+        assert!(!marker.exists());
     }
 
     fn write(root: &Path, id: &str, version: &str) {
