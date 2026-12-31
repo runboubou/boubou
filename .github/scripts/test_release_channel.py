@@ -216,7 +216,11 @@ class ReleaseChannel(unittest.TestCase):
             self.assertEqual(current, released)
             self.assertEqual(verified(saved, self.public), commands)
         with patch.dict(self.states, private="failure", public="failure", live="failure"):
-            withdrawn = self.publish(self.start(2, "withdraw"))
+            withdrawal = self.start(2, "withdraw")
+            with patch.dict(self.cdn, {"stable.json": self.objects[STABLE]}), self.assertRaisesRegex(Refused, "Public bytes"):
+                self.publish(withdrawal)
+            withdrawn = self.publish(withdrawal)
+            self.assertEqual(self.writes.count(STABLE), 2)
         self.assertEqual((withdrawn["sequence"], withdrawn["artifacts"]), (2, {}))
         self.refuses("channel advanced", self.publish, first)
         self.tag("1.2.4")
