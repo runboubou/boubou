@@ -131,8 +131,7 @@ struct Background {
 pub(super) enum Kind {
     Record,
     Clip { grant: String },
-    Reply { private: bool },
-    PrivateLine,
+    Reply { private: bool, synchronous: bool },
 }
 
 pub(super) struct Flight {
@@ -204,6 +203,24 @@ impl Requests {
             self.cancel(session, id, Instant::now())?;
         }
         Ok(())
+    }
+
+    // A silent supplied line needs no worker. Finish its bounded receipt
+    // even if a playback or cancellation receipt filled the outbox first.
+    // Leaving its text in the session can crowd out Stop's playback report.
+    fn finishing_line(&self) -> bool {
+        let mut live = self.active.values().filter(|f| f.cancelled_at.is_none());
+        let Some(only) = live.next() else {
+            return false;
+        };
+        live.next().is_none()
+            && matches!(
+                only.kind,
+                Kind::Reply {
+                    synchronous: true,
+                    ..
+                }
+            )
     }
 
     fn background_id(&self) -> Option<u64> {
@@ -315,16 +332,7 @@ impl Binding {
         // Bound a turn of the event loop so a synchronous stream cannot starve input.
         let until = Instant::now() + Duration::from_millis(5);
         loop {
-            // A silent private line finishes synchronously. Drain its single
-            // receipt even if a prior correction filled the outbox, or its
-            // text can crowd out the next playback report during Stop.
-            let active = &self.requests.active;
-            let line =
-                active.len() == 1 && active.values().any(|f| matches!(f.kind, Kind::PrivateLine));
-            if !line && Instant::now() >= until {
-                break;
-            }
-            let room = line || self.out.queued() < HOST_BYTES;
+            let room = self.out.queued() < HOST_BYTES || self.requests.finishing_line();
             let blocked = self.requests.deferred.as_ref().is_some_and(|chunk| {
                 held || host.full() || chunk.pcm.len() > crate::playback::AHEAD
             });
@@ -337,6 +345,9 @@ impl Binding {
                 break;
             };
             self.event(host, event, Instant::now(), held)?;
+            if Instant::now() >= until && !self.requests.finishing_line() {
+                break;
+            }
         }
         Ok(())
     }
@@ -599,14 +610,14 @@ impl Binding {
                 };
                 // A malformed or unsupported request cannot cut a valid reply,
                 // consume a press, or displace an unrelated background job.
-                let private = match host.session().validate_response(&response) {
+                let silent = match host.session().validate_response(&response) {
                     Ok(Some(rate)) if rate != crate::playback::RATE => {
                         return reject(
                             self,
                             refusal("unsupported_setting", "audio.output.format.rate"),
                         );
                     }
-                    Ok(rate) => response.is_isolated() && rate.is_none(),
+                    Ok(rate) => rate.is_none(),
                     Err(error) => {
                         return reject(
                             self,
@@ -614,10 +625,10 @@ impl Binding {
                         );
                     }
                 };
-                let kind = if private && supplied {
-                    Kind::PrivateLine
-                } else {
-                    Kind::Reply { private }
+                let private = silent && response.is_isolated();
+                let kind = Kind::Reply {
+                    private,
+                    synchronous: silent && supplied,
                 };
                 if background {
                     if !private {

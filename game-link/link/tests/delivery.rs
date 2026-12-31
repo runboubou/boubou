@@ -912,35 +912,54 @@ fn large_idle_lines_leave_room_for_the_next_question_and_playback_corrections() 
 
 #[test]
 fn a_playback_receipt_can_fill_the_outbox_before_a_large_line_and_stop() {
-    let mut c = Client::open(json!({"llm":LLM,"tts":TTS}));
-    let mut after = c.step()["state"]["position"].clone();
-    let line = "Listen. ".repeat(256);
-    for seq in [1, 2] {
-        c.send(json!({"seq":seq,"type":"reply","response":{"after":after,"say":line}}));
-        let mail = c.synthesize(&line, 24000);
-        after = record(&mail, seq, "done")["position"].clone();
+    for with_background in [false, true] {
+        let mut models = json!({"tts":TTS});
+        if with_background {
+            models["llm"] = LLM.into();
+        }
+        let mut c = Client::open(models);
+        let mut after = c.step()["state"]["position"].clone();
+        let line = "Listen. ".repeat(256);
+        for seq in [1, 2] {
+            c.send(json!({"seq":seq,"type":"reply","response":{"after":after,"say":line}}));
+            let mail = c.synthesize(&line, 24000);
+            after = record(&mail, seq, "done")["position"].clone();
+        }
+        // Leave too little room for the first playback receipt.
+        c.send(
+            json!({"seq":3,"type":"reply","response":{"conversation":"none",
+            "output_modalities":["text"],"say":"x".repeat(HOST_BYTES - 6 * 1024)}}),
+        );
+        let mut response = json!({"output_modalities":["text"],"say":"x".repeat(APP_BYTES - 1024)});
+        let seq = if with_background {
+            c.send(json!({"seq":4,"type":"reply","background":true,"response":{
+                "conversation":"none","output_modalities":["text"],
+                "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Idle"}]}]
+            }}));
+            response["conversation"] = "none".into();
+            5
+        } else {
+            response["after"] = after;
+            4
+        };
+        c.player.reports.push(c.player.items.pop_front().unwrap());
+        c.player.heard = 24000;
+        let last = json!({"seq":seq,"type":"reply","response":response});
+        c.write(std::slice::from_ref(&last));
+        let mail = c.step();
+        c.cut = seq;
+        c.write(std::slice::from_ref(&last));
+        c.step();
+        assert!(c.player.items.is_empty());
+        c.through = record(&mail, 3, "done")["seq"].as_u64().unwrap();
+        let mail = c.send(last);
+        assert_eq!(record(&mail, 1, "playback")["status"], "completed");
+        assert_eq!(record(&mail, 2, "playback")["status"], "interrupted");
+        if with_background {
+            assert_eq!(record(&mail, 4, "done")["status"], "cancelled");
+        }
+        assert_eq!(record(&mail, seq, "done")["code"], "result_too_large");
     }
-    let private = |seq, size| {
-        json!({"seq":seq,"type":"reply","response":{
-            "conversation":"none","output_modalities":["text"],"say":"x".repeat(size)
-        }})
-    };
-    // Leave too little room for the first playback receipt.
-    c.send(private(3, HOST_BYTES - 6 * 1024));
-    c.player.reports.push(c.player.items.pop_front().unwrap());
-    c.player.heard = 24000;
-    let last = private(4, APP_BYTES - 1024);
-    c.write(std::slice::from_ref(&last));
-    let mail = c.step();
-    c.cut = 4;
-    c.write(std::slice::from_ref(&last));
-    c.step();
-    assert!(c.player.items.is_empty());
-    c.through = record(&mail, 3, "done")["seq"].as_u64().unwrap();
-    let mail = c.send(last);
-    assert_eq!(record(&mail, 1, "playback")["status"], "completed");
-    assert_eq!(record(&mail, 2, "playback")["status"], "interrupted");
-    assert_eq!(record(&mail, 4, "done")["code"], "result_too_large");
 }
 
 #[test]
