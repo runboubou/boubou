@@ -7,12 +7,12 @@ use std::{
     path::Path,
 };
 
-pub(in crate::http) fn lock_file(folder: &Path) -> Result<File> {
+pub(in crate::http) fn lock_file(folder: &Path, name: &str) -> Result<File> {
     let parent = folder.parent().context("Missing service directory.")?;
     fs::create_dir_all(parent)?;
     files::local(parent)?;
     files::private::directory(folder)?;
-    let path = folder.join("lock");
+    let path = folder.join(name);
     // The directory is private. Lock the ordinary file through a shared
     // handle so concurrent launches can wait on the same Windows file lock.
     if !path.try_exists()? {

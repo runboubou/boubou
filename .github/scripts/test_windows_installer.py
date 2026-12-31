@@ -2,8 +2,10 @@ import hashlib
 from io import BytesIO
 import json
 from pathlib import Path, PureWindowsPath
+import shutil
 import stat
 import struct
+import subprocess
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
@@ -12,8 +14,8 @@ import warnings
 import zipfile
 import zlib
 
-from check_windows_installer import (APP, MODELS, OTHERS, OURS, PACKAGE, TITLE, files_in, lay, run_uninstaller, stage,
-                                     verify_file, verify_receipt)
+from check_windows_installer import (APP, CLI, LAUNCHER, MODELS, OTHERS, OURS, PACKAGE, TITLE, command_lock,
+                                     files_in, lay, run_uninstaller, stage, verify_file, verify_receipt)
 import pair
 import release
 import runtime
@@ -64,16 +66,20 @@ def pe_image(*, x86=False, certificate=False, tag=0):
 
 class Fixture:
     marker = bytes.fromhex("94f0b17b6893e02937eb34ef53aae7d42b54f5707ef5d6f57854983e5e94ed7d")
-    app, update, stub = (pe_image(tag=tag) for tag in (1, 2, 3))
+    app, update, stub, cli, launcher = (pe_image(tag=tag) for tag in (1, 2, 3, 5, 6))
     nuspec = f"{PACKAGE}.nuspec"
     sq_version = "lib/app/sq.version"
     app_member = f"lib/app/{APP}"
+    cli_member = f"lib/app/{CLI}"
+    launcher_member = f"lib/app/{LAUNCHER}"
     update_member = "lib/app/Squirrel.exe"
     stub_member = f"lib/app/{TITLE}_ExecutionStub.exe"
     entries = {
         nuspec: MANIFEST + b"\r\n",
         sq_version: MANIFEST,
         app_member: app,
+        cli_member: cli,
+        launcher_member: launcher,
         update_member: update,
         stub_member: stub,
         "_rels/.rels": (f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -82,12 +88,14 @@ class Fixture:
         "[Content_Types].xml": b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
     }
 
-    def __init__(self, path, version=VERSION, app=None):
+    def __init__(self, path, version=VERSION, app=None, cli=None):
         self.scratch = Path(path).resolve()
         self.version = version
         self.app = self.app if app is None else app
         self.entries = dict(self.entries)
-        self.entries[self.app_member] = self.app
+        self.cli = self.cli if cli is None else cli
+        self.entries |= {self.app_member: self.app, self.cli_member: self.cli}
+        self.programs = {"desktop": digest(self.app), "cli": digest(self.cli), "cli-launcher": digest(self.launcher)}
         # Two versions share one folder of texts, as in pair.py.
         self.texts = (self.scratch.parent if self.scratch.name in pair.SLOTS else self.scratch) / "licenses"
         for relative, data in LICENSES.items():
@@ -123,7 +131,7 @@ class Fixture:
     def inventory(self):
         with patch.object(stage, "UPDATE_SHA256", digest(self.update)):
             return stage.write_inventory(self.setup, self.package, self.scratch, self.version, self.texts,
-                                         digest(self.app))
+                                         self.programs)
 
     def install(self):
         self.pack(self.entries.items())
@@ -131,7 +139,8 @@ class Fixture:
         files = self.inventory()["files"]
         root = self.scratch / PACKAGE
         for relative, data in {
-            f"current/{APP}": self.app, "Update.exe": self.update, f"{TITLE}.exe": self.stub,
+            f"current/{APP}": self.app, f"current/{CLI}": self.cli, f"current/{LAUNCHER}": self.launcher,
+            "Update.exe": self.update, f"{TITLE}.exe": self.stub,
             "current/sq.version": MANIFEST, f"packages/{self.package.name}": self.package.read_bytes(),
             **{f"current/licenses/{name}": data for name, data in LICENSES.items()},
         }.items():
@@ -160,10 +169,14 @@ class ReleaseTest(unittest.TestCase):
         self.velopack.write_bytes(self.velopack.read_bytes() + b"signature")
         self.setup = self.root / "setup.exe"
         self.setup.write_bytes(pe_image() + self.velopack.read_bytes() + b"signature")
+        self.programs = self.root / "programs"
+        self.programs.mkdir()
+        for role, path in stage.programs(self.programs).items():
+            path.write_bytes(self.proof.entries[stage.MEMBERS[role][0]])
 
     def lay_out(self):
-        release.lay_out(self.setup, self.root / "pack", self.proof.texts, self.root / "layout", release.SIGNER,
-                        self.workers, cuda=False)
+        release.lay_out(self.setup, self.root / "pack", self.programs, self.proof.texts, self.root / "layout",
+                        release.SIGNER, self.workers, cuda=False)
 
     def test_every_signed_file_is_laid_out_with_its_role(self):
         self.lay_out()
@@ -171,11 +184,35 @@ class ReleaseTest(unittest.TestCase):
         files = json.loads((self.root / "layout/policy.json").read_text())["files"]
         self.assertEqual({name: file["role"] for name, file in files.items()}, {
             "BouBou-Setup.exe": "setup", stage.SETUP: "velopack-setup", APP: "desktop",
+            CLI: "cli", LAUNCHER: "cli-launcher",
             "Update.exe": "updater-uninstaller", stage.STUB: "launcher-stub",
             **{name: "worker" for name in runtime.WORKERS}})
         self.assertEqual({path.name for path in tree.iterdir()}, files.keys())
-        self.assertEqual([(tree / name).read_bytes() for name in (APP, "Update.exe", stage.STUB)],
-                         [self.proof.app, self.proof.update, self.proof.stub])
+        self.assertEqual([(tree / name).read_bytes() for name in (APP, CLI, LAUNCHER, "Update.exe", stage.STUB)],
+                         [self.proof.app, self.proof.cli, self.proof.launcher, self.proof.update, self.proof.stub])
+
+    def test_a_program_that_signing_changed_is_refused(self):
+        for role, path in stage.programs(self.programs).items():
+            original = path.read_bytes()
+            path.write_bytes(pe_image(tag=90))
+            with self.subTest(role=role), self.assertRaisesRegex(AssertionError, "Signing changed boubou-"):
+                self.lay_out()
+            path.write_bytes(original)
+            shutil.rmtree(self.root / "layout")
+
+    def test_both_hosts_pin_the_same_worker_receipt(self):
+        receipt = self.workers / runtime.RECEIPT
+        paths = stage.programs(self.programs)
+        hosts = {role: paths[role] for role in ("desktop", "cli")}
+        for path in hosts.values():
+            path.write_bytes(pe_image() + digest(receipt.read_bytes()).encode())
+        stage.require_receipt(paths, receipt)
+        for role, path in hosts.items():
+            original = path.read_bytes()
+            path.write_bytes(pe_image() + digest(b"other workers").encode())
+            with self.subTest(role=role), self.assertRaisesRegex(AssertionError, f"The {role} does not pin"):
+                stage.require_receipt(paths, receipt)
+            path.write_bytes(original)
 
     def test_worker_substitution_in_the_package_is_refused(self):
         name = next(iter(runtime.WORKERS))
@@ -263,13 +300,15 @@ class FullPackage(unittest.TestCase):
             files = inventory["files"]
             self.assertEqual(
                 {role: entry["installed_path"] for role, entry in files.items() if "installed_path" in entry},
-                {"desktop": f"current/{APP}", "updater-uninstaller": "Update.exe",
+                {"desktop": f"current/{APP}", "cli": f"current/{CLI}", "cli-launcher": f"current/{LAUNCHER}",
+                 "updater-uninstaller": "Update.exe",
                  "launcher-stub": f"{TITLE}.exe", "app-manifest": "current/sq.version",
                  "full-package": f"packages/{fixture.package.name}",
                  **{f"licenses/{name}": f"current/licenses/{name}" for name in LICENSES}},
             )
             for role, data in (
                 ("setup", fixture.setup.read_bytes()), ("desktop", fixture.app),
+                ("cli", fixture.cli), ("cli-launcher", fixture.launcher),
                 ("updater-uninstaller", fixture.update), ("launcher-stub", fixture.stub),
                 ("package-manifest", MANIFEST + b"\r\n"), ("app-manifest", MANIFEST),
                 ("full-package", fixture.package.read_bytes()),
@@ -297,8 +336,11 @@ class FullPackage(unittest.TestCase):
             extra_name.extra = struct.pack("<HHBI", 0x7075, 5 + len(alternate), 1,
                                            zlib.crc32(fixture.stub_member.encode())) + alternate
             without_stub = [(name, data) for name, data in entries if name != fixture.stub_member]
+            without_cli = [(name, data) for name, data in entries if name != fixture.cli_member]
             for bad_entries, message in (
                 (without_stub, "members"),
+                (without_cli, "members"),
+                (without_cli + [("lib/app/boubou.exe", fixture.cli)], "members"),
                 (entries + [(fixture.app_member, fixture.app)], "members"),
                 (entries + [(alias, fixture.app)], "members"),
                 (entries + [("other.nuspec", MANIFEST)], "members"),
@@ -314,7 +356,7 @@ class FullPackage(unittest.TestCase):
                     warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
                     fixture.pack(bad_entries)
                     with self.assertRaisesRegex(AssertionError, message):
-                        stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
+                        stage.verify_candidate(fixture.package, VERSION, fixture.texts, fixture.programs)
 
     def test_rejects_a_missing_unknown_or_changed_license_text(self):
         with TemporaryDirectory() as folder:
@@ -327,7 +369,7 @@ class FullPackage(unittest.TestCase):
                 with self.subTest(message=message):
                     fixture.pack(entries.items())
                     with self.assertRaisesRegex(AssertionError, message):
-                        stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
+                        stage.verify_candidate(fixture.package, VERSION, fixture.texts, fixture.programs)
 
     def test_rejects_local_header_name_different_from_central_directory(self):
         with TemporaryDirectory() as folder:
@@ -336,7 +378,7 @@ class FullPackage(unittest.TestCase):
             original = fixture.nuspec.encode()
             fixture.package.write_bytes(fixture.package.read_bytes().replace(original, original.lower(), 1))
             with self.assertRaisesRegex(zipfile.BadZipFile, "differ"):
-                stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
+                stage.verify_candidate(fixture.package, VERSION, fixture.texts, fixture.programs)
 
     def test_rejects_wrong_byte_identity_format_or_manifest_relationship(self):
         with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
@@ -344,6 +386,9 @@ class FullPackage(unittest.TestCase):
             bad_manifest = MANIFEST.replace(VERSION.encode(), b"1.2.3")
             for name, data, message in (
                 (fixture.app_member, pe_image(tag=4), "differs from its input"),
+                (fixture.cli_member, pe_image(tag=4), "differs from its input"),
+                (fixture.launcher_member, pe_image(tag=4), "differs from its input"),
+                (fixture.cli_member, fixture.launcher, "differs from its input"),
                 (fixture.update_member, pe_image(tag=4), "differs from its input"),
                 (fixture.stub_member, b"not native", "not an AMD64 PE"),
                 (fixture.stub_member, pe_image(x86=True), "not an AMD64 PE"),
@@ -356,7 +401,7 @@ class FullPackage(unittest.TestCase):
                 with self.subTest(name=name, message=message):
                     fixture.pack((fixture.entries | {name: data}).items())
                     with self.assertRaisesRegex(AssertionError, message):
-                        stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
+                        stage.verify_candidate(fixture.package, VERSION, fixture.texts, fixture.programs)
 
     def test_rejects_utf16_in_either_manifest(self):
         with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
@@ -367,7 +412,7 @@ class FullPackage(unittest.TestCase):
                         data = fixture.entries[name].decode("utf-8").encode(encoding)
                         fixture.pack((fixture.entries | {name: data}).items())
                         with self.assertRaisesRegex(AssertionError, "UTF-8 manifest"):
-                            stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
+                            stage.verify_candidate(fixture.package, VERSION, fixture.texts, fixture.programs)
 
     def test_utf8_bytes_require_a_matching_declaration_in_either_manifest(self):
         with TemporaryDirectory() as folder, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
@@ -381,11 +426,11 @@ class FullPackage(unittest.TestCase):
                         data = declaration + fixture.entries[name]
                         fixture.pack((fixture.entries | {name: data}).items())
                         if accepted:
-                            files = stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
+                            files = stage.verify_candidate(fixture.package, VERSION, fixture.texts, fixture.programs)
                             self.assertEqual(files[role]["sha256"], digest(data))
                         else:
                             with self.assertRaisesRegex(AssertionError, "UTF-8 manifest declaration"):
-                                stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
+                                stage.verify_candidate(fixture.package, VERSION, fixture.texts, fixture.programs)
 
     def test_rejects_mismatched_bundle_bytes_and_invalid_ranges(self):
         with TemporaryDirectory() as folder:
@@ -426,7 +471,7 @@ class FullPackage(unittest.TestCase):
                     with self.subTest(name=name, replacement=replacement):
                         fixture.pack((fixture.entries | {name: MANIFEST.replace(original, replacement)}).items())
                         with self.assertRaisesRegex(AssertionError, f"manifest {field}"):
-                            stage.verify_candidate(fixture.package, VERSION, fixture.texts, digest(fixture.app))
+                            stage.verify_candidate(fixture.package, VERSION, fixture.texts, fixture.programs)
 
     def test_rejects_wrong_manifest_and_nonempty_dependencies_or_feed(self):
         for xml, field in [
@@ -441,7 +486,7 @@ class FullPackage(unittest.TestCase):
 
 
 class InstalledIdentity(unittest.TestCase):
-    def test_refuses_to_run_with_changed_desktop_updater_stub_manifest_or_cached_package(self):
+    def test_refuses_to_run_with_changed_program_updater_stub_manifest_or_cached_package(self):
         with TemporaryDirectory() as folder, patch("check_windows_installer.subprocess.run") as run:
             fixture = Fixture(folder)
             root, files = fixture.install()
@@ -463,7 +508,8 @@ class InstalledIdentity(unittest.TestCase):
         with TemporaryDirectory() as folder, patch("check_windows_installer.subprocess.run") as run:
             fixture = Fixture(folder)
             root, files = fixture.install()
-            for relative in (f"current/{APP}", "current/sq.version", f"{TITLE}.exe", "packages"):
+            for relative in (f"current/{APP}", f"current/{CLI}", f"current/{LAUNCHER}", "current/sq.version",
+                             f"{TITLE}.exe", "packages"):
                 path = root / relative
                 target = fixture.scratch / path.name
                 path.rename(target)
@@ -506,6 +552,18 @@ class PlayerData(unittest.TestCase):
                 self.assertFalse(path.is_relative_to(home))
                 self.assertEqual(path.read_bytes(), contents)
 
+    def test_only_a_command_lock_of_the_check_goes_again(self):
+        with TemporaryDirectory() as folder:
+            home = Path(folder) / "BouBou"
+            with self.assertRaisesRegex(AssertionError, "failed check"), command_lock(home) as lock:
+                self.assertTrue(lock.is_file())
+                raise AssertionError("failed check")
+            self.assertEqual(files_in(home), [])
+            lock.write_bytes(b"user")
+            with command_lock(home):
+                pass
+            self.assertEqual(lock.read_bytes(), b"user")
+
 
 class Receipt(unittest.TestCase):
     def test_checks_per_user_paths_and_exact_quiet_command(self):
@@ -534,12 +592,12 @@ class Pair(unittest.TestCase):
         for slot, version, tag in zip(pair.SLOTS, pair.VERSIONS, (7, 8)):
             directory = Path(root) / slot
             directory.mkdir()
-            fixture = Fixture(directory, version, pe_image(tag=tag))
+            fixture = Fixture(directory, version, pe_image(tag=tag), pe_image(tag=tag + 10))
             fixture.pack(fixture.entries.items())
             fixture.bundle()
             fixture.inventory()
             fixtures.append(fixture)
-        receipts = [{"version": f.version, "sha256": digest(f.app)} for f in fixtures]
+        receipts = [{"version": f.version, "programs": f.programs} for f in fixtures]
         return fixtures, receipts
 
     def test_valid_pair_and_wrong_receipt_order(self):
@@ -570,11 +628,14 @@ class Pair(unittest.TestCase):
                 fixture.bundle()
                 fixture.inventory()
             a, b = fixtures
-            b.pack((b.entries | {b.app_member: a.app}).items())
-            b.bundle()
-            stage.write_inventory(b.setup, b.package, b.scratch, b.version, b.texts, digest(a.app))
-            with self.assertRaisesRegex(AssertionError, "differs from its input"):
-                pair.verify_pair(Path(root), receipts)
+            # The other version's desktop or CLI
+            for role, member, data in (("desktop", b.app_member, a.app), ("cli", b.cli_member, a.cli)):
+                b.pack((b.entries | {member: data}).items())
+                b.bundle()
+                stage.write_inventory(b.setup, b.package, b.scratch, b.version, b.texts,
+                                      b.programs | {role: digest(data)})
+                with self.subTest(role=role), self.assertRaisesRegex(AssertionError, "differs from its input"):
+                    pair.verify_pair(Path(root), receipts)
 
     def test_exchanged_and_altered_files_are_rejected_without_rewriting_inventory(self):
         with TemporaryDirectory() as root, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
@@ -593,7 +654,7 @@ class Pair(unittest.TestCase):
             original = report.read_bytes()
             for bad in ((b.scratch / stage.INVENTORY).read_bytes(), b"broken",
                         original.replace(b"current/boubou-desktop.exe", b"current/other.exe"),
-                        original.replace(receipts[0]["sha256"].encode(), b"0" * 64),
+                        original.replace(receipts[0]["programs"]["cli"].encode(), b"0" * 64),
                         original.replace(b'"pe_machine": 34404', b'"pe_machine": 332')):
                 report.write_bytes(bad)
                 with self.assertRaises(AssertionError):
@@ -613,7 +674,8 @@ class Pair(unittest.TestCase):
         with TemporaryDirectory() as root, patch.object(stage, "UPDATE_SHA256", digest(Fixture.update)):
             fixtures, receipts = self.make_pair(root)
             fixture = fixtures[0]
-            for member in (fixture.app_member, fixture.update_member, fixture.stub_member):
+            for member in (fixture.app_member, fixture.cli_member, fixture.launcher_member, fixture.update_member,
+                           fixture.stub_member):
                 signed = pe_image(certificate=True, tag=1)
                 fixture.pack((fixture.entries | {member: signed}).items())
                 fixture.bundle()
@@ -626,6 +688,38 @@ class Pair(unittest.TestCase):
             fixture.setup.write_bytes(image)
             with self.assertRaises(AssertionError):
                 pair.verify_pair(Path(root), receipts)
+
+    def test_each_setup_is_of_the_version_that_it_carries(self):
+        with TemporaryDirectory() as folder:
+            scratch = Path(folder)
+            source, output = scratch / "src", scratch / "target" / pair.TARGET / "debug"
+            source.mkdir()
+            output.mkdir(parents=True)
+            for name in ("Cargo.toml", "Cargo.lock"):
+                shutil.copyfile(stage.ROOT / name, source / name)
+
+            def pack(_, directory, *, version, **options):
+                (directory / "pack").mkdir()
+                (directory / "pack" / stage.SETUP).write_bytes(f"Velopack {version}".encode())
+
+            def cargo_build(source, target, version, binary, BOUBOU_VELOPACK_SETUP):
+                manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
+                compiled = manifest["workspace"]["package"]["version"].encode()
+                (output / f"{binary}.exe").write_bytes(compiled + Path(BOUBOU_VELOPACK_SETUP).read_bytes())
+                return subprocess.CompletedProcess([], 0)
+
+            with patch.multiple(pair, export_source=lambda _: (source, "commit"), cargo_build=cargo_build,
+                                build_programs=lambda *_: {}), \
+                    patch.multiple(stage, prepare_tool=lambda _: None, pack=pack, require_clean_start=lambda _: None), \
+                    patch.object(pair.licenses, "build"):
+                pair.build_pair(scratch)
+                for slot, version in zip(pair.SLOTS, pair.VERSIONS):
+                    self.assertEqual((scratch / f"BouBou-Setup-{slot}.exe").read_bytes(),
+                                     f"{version}Velopack {version}".encode())
+                # The source is of the second version now.
+                with self.assertRaisesRegex(AssertionError, "another version than what it carries"):
+                    pair.build_setup(source, scratch / "target", pair.VERSIONS[0],
+                                     scratch / "A/pack" / stage.SETUP, scratch / "mixed.exe")
 
     def test_rewrites_real_repository_templates(self):
         manifest = (stage.ROOT / "Cargo.toml").read_text(encoding="utf-8")

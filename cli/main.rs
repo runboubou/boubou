@@ -112,6 +112,11 @@ fn interrupted() -> Result<Arc<AtomicBool>> {
 }
 
 fn run() -> Result<()> {
+    if std::env::args_os().skip(1).eq(["--setup-check"]) {
+        writeln!(io::stdout(), "boubou {}", env!("CARGO_PKG_VERSION"))?;
+        return Ok(());
+    }
+    boubou_runtime::installation::pin_cli()?;
     let matches = match command_line().try_get_matches() {
         Ok(matches) => matches,
         Err(e) => {

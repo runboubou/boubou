@@ -133,7 +133,7 @@ impl Request<'_, '_> {
             "/v1/realtime" => Some(("GET", Route::Realtime)),
             "/v1/audio/detections" if self.apis().detection => Some(("POST", Route::Detections)),
             PREPARE if self.prepares() => Some(("POST", Route::Prepare)),
-            CHECK if !self.runtime().is_desktop() => Some(("POST", Route::Check)),
+            CHECK if !self.prepares() => Some(("POST", Route::Check)),
             _ => None,
         }
     }

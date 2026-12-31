@@ -29,7 +29,8 @@ use std::{fs, sync::mpsc};
 
 mod access;
 mod credentials;
-pub(crate) use credentials::{local_credentials, local_listener};
+pub use credentials::reserve_removal;
+pub(crate) use credentials::{local_credentials, local_listener, manual_service};
 pub(crate) mod form;
 #[cfg(unix)]
 mod names;
@@ -99,8 +100,7 @@ const DRAIN: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 
 const MAX_PREPARATIONS: usize = MAX_REQUESTS / 4;
 
 struct Desk {
-    // The read handle allows concurrent launches but prevents uninstall while serving.
-    #[cfg(windows)]
+    // Keep removal out while any listener has this identity, including on custom ports.
     _service: std::fs::File,
     key: String,
     local: Arc<ServerConfig>,
@@ -156,7 +156,7 @@ impl Request<'_, '_> {
         let local = self.desk.network.is_none();
         #[cfg(windows)]
         let local = true;
-        local && self.runtime().is_desktop()
+        local && self.runtime().is_desktop() && self.runtime().activity.controls_available()
     }
 
     pub(crate) fn closing(&self) -> &AtomicBool {
@@ -359,6 +359,24 @@ impl Door {
         let folder = cache.join("serve");
         let start = credentials::start(&folder)?;
         #[cfg(unix)]
+        let service = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let dir = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(&folder)?;
+            dir.try_lock_shared()?;
+            // If removal won the race while this start waited for the key,
+            // an open descriptor can refer to a folder that no longer exists.
+            let here = folder.join("lock").symlink_metadata()?;
+            let held = start.metadata()?;
+            ensure!(
+                (here.dev(), here.ino()) == (held.dev(), held.ino()),
+                "The service folder changed."
+            );
+            dir
+        };
+        #[cfg(unix)]
         let listeners = listen(options.port, network);
         #[cfg(windows)]
         let listeners = windows::listen_local(options.port).map(|local| vec![local]);
@@ -433,6 +451,8 @@ impl Door {
         let desk = Arc::new(Desk {
             #[cfg(windows)]
             _service: start,
+            #[cfg(unix)]
+            _service: service,
             key,
             local,
             #[cfg(unix)]

@@ -3,8 +3,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+#[path = "windows/command.rs"]
+mod command;
+#[cfg(windows)]
 #[path = "windows/owner.rs"]
 mod owner;
+#[cfg(windows)]
+#[path = "windows/package.rs"]
+mod package;
 #[cfg(windows)]
 #[path = "windows/setup.rs"]
 mod setup;

@@ -1,0 +1,448 @@
+//! The disk image and terminal command start the same signed application.
+//! Trial on the destination volume first. The installed app never depends on
+//! the mounted image and can start offline from read-only Applications.
+use super::bundle::{self, cli, executable, programs};
+use crate::{unix, unix_data, unix_path};
+use anyhow::{Context, Result, ensure};
+use boubou_desktop::{Action, Menu, Page, Row, install::VERSION};
+use boubou_runtime::{activity::Activity, installation, models::cache::account_root, sha256};
+use std::{
+    env,
+    ffi::{CString, c_char},
+    fs::{self, File},
+    io::Write,
+    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+unsafe extern "C" {
+    fn bou_error(text: *const c_char);
+    fn bou_running(bundle: *const c_char, stop: bool) -> bool;
+    fn bou_trash(bundle: *const c_char, uninstall: bool) -> bool;
+}
+
+pub(super) fn report(error: &anyhow::Error, silent: bool) {
+    eprintln!("BouBou: {error:#}");
+    if !silent {
+        let text = unix::message(error);
+        // SAFETY: shown from the main thread, outside the active menu callbacks.
+        unsafe { bou_error(CString::new(text).unwrap_or_default().as_ptr()) };
+    }
+}
+
+fn destination(home: &Path, shared: &Path) -> Result<PathBuf> {
+    let system = shared.join("BouBou.app");
+    let local = home.join("Applications/BouBou.app");
+    if local.try_exists()? {
+        return Ok(local);
+    }
+    if system.try_exists()? {
+        return Ok(system);
+    }
+    let folder = CString::new(shared.as_os_str().as_bytes())?;
+    // SAFETY: a valid path, used only as a hint for the first installation.
+    if unsafe { libc::access(folder.as_ptr(), libc::W_OK) } == 0 {
+        Ok(system)
+    } else {
+        fs::create_dir_all(local.parent().unwrap())?;
+        Ok(local)
+    }
+}
+
+// A precommitted digest lets either side of an interrupted atomic exchange
+// launch without the network. A new file dragged in by hand needs its own trial.
+fn remember(data: &Path, app: &Path, digest: &str, previous: Option<&str>) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(data)?;
+    writeln!(file, "{digest} {}", sha256(File::open(cli(app))?)?)?;
+    if let Some(old) = previous
+        && let Some(command) = installation::accepted_cli(data, old)
+    {
+        writeln!(file, "{old} {command}")?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(data.join("installed-mac"))?;
+    File::open(data)?.sync_all()?;
+    Ok(())
+}
+
+fn accepted(data: &Path, digest: &str) -> bool {
+    installation::accepted_cli(data, digest).is_some()
+}
+
+fn open(bundle: &Path, silent: bool) -> Result<()> {
+    let mut command = Command::new("/usr/bin/open");
+    // Request this specific copy even though the disk image has the same identifier.
+    if silent {
+        command.args(["-g", "-j"]);
+    }
+    let path = CString::new(bundle.canonicalize()?.as_os_str().as_bytes())?;
+    // SAFETY: the absolute path is valid for this call.
+    if unsafe { bou_running(path.as_ptr(), false) } {
+        if silent {
+            return Ok(());
+        }
+    } else {
+        command.arg("-n");
+    }
+    command.arg(bundle).args(["--args", "--installed"]);
+    if silent {
+        command.arg("--background");
+    }
+    ensure!(
+        command.status()?.success(),
+        "Cannot open the installed BouBou."
+    );
+    Ok(())
+}
+
+fn check(app: &Path) -> Result<String> {
+    let program = executable(app);
+    unix::authorize(&program)?;
+    unix::run(&program, "--setup-check")?;
+    sha256(File::open(program)?)
+}
+
+fn previous(app: &Path) -> PathBuf {
+    app.with_file_name(".BouBou-previous.app")
+}
+
+fn discard_backup(app: &Path) -> Result<()> {
+    let backup = previous(app);
+    if backup.try_exists()? {
+        bundle::verified(&backup)?;
+        let _commands = unix::reserve(&programs(&backup))?;
+        let _program = unix::reserve(&executable(&backup))?;
+        let path = CString::new(backup.as_os_str().as_bytes())?;
+        // SAFETY: return this verified previous app to the Trash without touching settings.
+        ensure!(
+            unsafe { bou_trash(path.as_ptr(), false) },
+            "Cannot retire the previous BouBou."
+        );
+    }
+    Ok(())
+}
+
+fn install(source: &Path, app: &Path, data: &Path, silent: bool, gate: File) -> Result<()> {
+    let home = unix::home()?;
+    let parent = app.parent().unwrap();
+    let exists = app.try_exists()?;
+    let own = semver::Version::parse(VERSION)?;
+    let launch = |installed: bool| {
+        if silent && installed {
+            register(&home, app, true);
+        }
+        drop(gate);
+        open(app, silent || !installed)
+    };
+    let mut old = None;
+    if exists {
+        ensure!(
+            app.symlink_metadata()?.is_dir(),
+            "Unexpected application link."
+        );
+        let hash = sha256(File::open(executable(app))?)?;
+        match bundle::verified(app) {
+            Ok(version) => {
+                if version >= own && unix::run(&executable(app), "--setup-check").is_ok() {
+                    if !accepted(data, &hash) {
+                        ensure!(
+                            version == own,
+                            "Open the installed BouBou to verify this newer version."
+                        );
+                        unix::authorize(&executable(app))?;
+                        remember(data, app, &hash, None)?;
+                    }
+                    return launch(true);
+                }
+                ensure!(version <= own, "Repair needs a newer installer.");
+                old = Some(hash);
+            }
+            // Only the previously accepted executable may authorize in-place
+            // repair of a bundle that lost a helper.
+            Err(e) if !accepted(data, &hash) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".BouBou-")
+        .tempdir_in(parent)
+        .with_context(|| format!("Cannot install in {}.", parent.display()))?;
+    let staged = staging.path().join("BouBou.app");
+    bundle::stage(source, &staged)?;
+    let digest = check(&staged)?;
+    let commands = if exists {
+        Some(unix::reserve(&programs(app))?)
+    } else {
+        None
+    };
+    if let Some(hash) = &old {
+        ensure!(
+            sha256(File::open(executable(app))?)? == *hash,
+            "BouBou changed during installation."
+        );
+    }
+    unix::authorize(&executable(&staged))?;
+    let mut stopped = false;
+    let owner = if exists {
+        Some(match unix::reserve(&executable(app)) {
+            Ok(pin) => pin,
+            Err(e) if e.is::<unix::Busy>() => {
+                let path = CString::new(app.canonicalize()?.as_os_str().as_bytes())?;
+                // SAFETY: the verified installed app receives a normal AppKit
+                // termination request. Its owner decides whether it can leave.
+                if !unsafe { bou_running(path.as_ptr(), true) } {
+                    return Err(e);
+                }
+                stopped = true;
+                match unix::wait(&executable(app)) {
+                    Ok(pin) => pin,
+                    Err(error) => {
+                        drop(commands);
+                        let _ = launch(false);
+                        return Err(error);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        })
+    } else {
+        None
+    };
+    let switch = || -> Result<()> {
+        let from = if old.is_some() {
+            discard_backup(app)?;
+            // Exchange the two final names. Even a crash immediately after
+            // the swap leaves the previous release at its recovery path.
+            let backup = previous(app);
+            bundle::place(&staged, &backup, false)?;
+            File::open(parent)?.sync_all()?;
+            backup
+        } else {
+            staged.clone()
+        };
+        remember(data, &from, &digest, old.as_deref())?;
+        bundle::place(&from, app, exists)?;
+        Ok(())
+    };
+    if let Err(error) = switch() {
+        drop((commands, owner));
+        if stopped {
+            let _ = launch(false);
+        }
+        return Err(error);
+    }
+    if exists && old.is_none() {
+        // A damaged bundle may contain unrelated files. Never delete it recursively.
+        let _ = staging.keep();
+        let path = CString::new(staged.as_os_str().as_bytes())?;
+        unsafe { bou_trash(path.as_ptr(), false) };
+        let _ = fs::remove_dir(staged.parent().unwrap());
+    }
+    File::open(parent)?.sync_all()?;
+    drop((commands, owner));
+    if let Err(error) = launch(true) {
+        if old.is_some() {
+            let guard = File::open(data)?;
+            guard.try_lock().map_err(|_| unix::Busy)?;
+            let _commands = unix::reserve(&programs(app))?;
+            let _owner = unix::reserve(&executable(app))?;
+            ensure!(
+                sha256(File::open(executable(app))?)? == digest,
+                "BouBou changed after installation."
+            );
+            let previous = previous(app);
+            bundle::verified(&previous)?;
+            bundle::place(&previous, app, true)?;
+            drop((guard, _commands, _owner));
+            open(app, true)?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn register(home: &Path, app: &Path, terminal: bool) -> bool {
+    let target = cli(app);
+    match unix_path::register(home, &target, terminal) {
+        Ok(link) => unix_path::needs_path(home, &link),
+        Err(error) => {
+            eprintln!("{error}\nCommand: {}", target.display());
+            false
+        }
+    }
+}
+
+pub(super) fn trial() -> Result<()> {
+    let exe = env::current_exe()?.canonicalize()?;
+    let app = exe.ancestors().nth(3).context("Missing BouBou.app.")?;
+    ensure!(
+        exe == executable(app) && bundle::verified(app)?.to_string() == VERSION,
+        "Unexpected application bundle."
+    );
+    unix::trial()
+}
+
+pub(super) struct Installed {
+    home: PathBuf,
+    app: PathBuf,
+    _owner: File,
+    needs_path: bool,
+    removal: Option<(File, File, crate::Removal)>,
+}
+
+impl Installed {
+    pub(super) fn start(silent: bool, relaunched: bool) -> Result<Option<Self>> {
+        let exe = env::current_exe()?.canonicalize()?;
+        let source = exe
+            .ancestors()
+            .nth(3)
+            .context("Missing application bundle.")?;
+        ensure!(exe == executable(source), "Open BouBou.app.");
+        let home = unix::home()?;
+        let data = account_root()?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&data)?;
+        ensure!(
+            data.symlink_metadata()?.is_dir(),
+            "Invalid BouBou data folder."
+        );
+        let gate = File::open(&data)?;
+        gate.try_lock().map_err(|_| unix::Busy)?;
+        let app = destination(&home, Path::new("/Applications"))?;
+        if !app.canonicalize().is_ok_and(|p| p == source) {
+            // If Launch Services redirected the installed app to a temporary
+            // location, do not recursively open that copy or strip quarantine.
+            ensure!(
+                !relaunched,
+                "Move BouBou to Applications or your own Applications folder, then open it there."
+            );
+            ensure!(
+                bundle::verified(source)?.to_string() == VERSION,
+                "The installer does not match its files."
+            );
+            install(source, &app, &data, silent, gate)?;
+            return Ok(None);
+        }
+        let admission = File::open(programs(&app))?;
+        admission.try_lock_shared().map_err(|_| unix::Busy)?;
+        let owner = File::open(&app)?;
+        if let Err(e) = owner.try_lock() {
+            return match e {
+                fs::TryLockError::WouldBlock => Ok(None),
+                fs::TryLockError::Error(e) => Err(e.into()),
+            };
+        }
+        installation::pin_program(&exe)?;
+        let digest = sha256(File::open(&exe)?)?;
+        // Verify the whole bundle locally, including nested workers. The
+        // receipt only tells us whether this account needs online activation.
+        ensure!(
+            bundle::verified(&app)?.to_string() == VERSION,
+            "Unexpected version."
+        );
+        if !accepted(&data, &digest) {
+            ensure!(check(&app)? == digest, "BouBou changed during startup.");
+            remember(&data, &app, &digest, None)?;
+        }
+        let needs_path = register(&home, &app, silent);
+        Ok(Some(Self {
+            home,
+            app,
+            _owner: owner,
+            needs_path,
+            removal: None,
+        }))
+    }
+
+    pub(super) fn settings(&self, menu: &mut Menu) {
+        if self.needs_path {
+            menu.settings.push(Row::item(
+                "Add boubou to PATH…",
+                Action::Show(Page::ConfirmPath),
+            ));
+        }
+        menu.settings.push(Row::item(
+            "Uninstall BouBou…",
+            Action::Show(Page::Uninstall {
+                keep: true,
+                shared: self.app.starts_with("/Applications"),
+            }),
+        ));
+    }
+
+    pub(super) fn add_path(&mut self) -> Result<()> {
+        let link = unix_path::register(&self.home, &cli(&self.app), true)?;
+        self.needs_path = unix_path::needs_path(&self.home, &link);
+        Ok(())
+    }
+
+    pub(super) fn request(&mut self, host: &Activity, keep: bool) -> Result<()> {
+        let gate = File::open(account_root()?)?;
+        gate.try_lock().map_err(|_| unix::Busy)?;
+        let guard = unix::reserve(&programs(&self.app))?;
+        let removal = unix_data::reserve(&account_root()?, keep)?;
+        let claim = host.maintenance().map_err(|_| unix::Busy)?;
+        self.removal = Some((gate, guard, removal));
+        claim.commit();
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, stopped: bool) -> Result<()> {
+        if let Some((gate, guard, removal)) = self.removal.take() {
+            ensure!(stopped, unix::Busy);
+            let path = CString::new(self.app.as_os_str().as_bytes())?;
+            let mut removed = false;
+            let cleanup = unix_data::after_claim(&account_root()?, removal, || {
+                bundle::verified(&self.app)?;
+                discard_backup(&self.app)?;
+                // SAFETY: called on the main thread, after the native menu loop exits.
+                removed = unsafe { bou_trash(path.as_ptr(), true) };
+                Ok(removed)
+            });
+            if removed {
+                unix_path::unregister(&self.home, &cli(&self.app))?;
+            } else {
+                // A cancelled system confirmation leaves the app installed.
+                drop((gate, guard, self._owner));
+                open(&self.app, true)?;
+            }
+            cleanup?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_existing_install_wins_even_after_permissions_change() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let shared = temp.path().join("shared");
+        let home = temp.path().join("home");
+        fs::create_dir(&home)?;
+        let local = home.join("Applications/BouBou.app");
+        assert_eq!(destination(&home, &shared)?, local);
+        fs::create_dir_all(&local)?;
+        fs::create_dir(&shared)?;
+        assert_eq!(destination(&home, &shared)?, local);
+        fs::remove_dir(&local)?;
+        fs::create_dir(shared.join("BouBou.app"))?;
+        assert_eq!(destination(&home, &shared)?, shared.join("BouBou.app"));
+        let system = shared.join("BouBou.app");
+        fs::set_permissions(&system, std::os::unix::fs::PermissionsExt::from_mode(0o555))?;
+        fs::set_permissions(&shared, std::os::unix::fs::PermissionsExt::from_mode(0o555))?;
+        assert_eq!(destination(&home, &shared)?, system);
+        fs::set_permissions(&shared, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        fs::create_dir_all(cli(&local).parent().unwrap())?;
+        fs::write(cli(&local), b"cli")?;
+        remember(&home, &local, "old", Some("other"))?;
+        assert!(!accepted(&home, "other"));
+        remember(&home, &local, "new", Some("old"))?;
+        assert!(accepted(&home, "new") && accepted(&home, "old") && !accepted(&home, "other"));
+        Ok(())
+    }
+}

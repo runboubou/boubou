@@ -442,12 +442,24 @@ dependencies = [
 name = "boubou-desktop"
 version = "0.1.0-beta.22"
 dependencies = [
+ "anyhow",
+ "base64 0.23.1",
  "boubou-game-link",
  "boubou-runtime",
  "boubou-server",
  "clap",
+ "ctrlc",
  "dirs",
+ "libc",
+ "libloading 0.9.1",
+ "reqwest 0.12.28",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
  "windows-sys 0.61.2",
+ "zip 9.9.0",
 ]
 
 [[package]]

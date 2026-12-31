@@ -1,4 +1,4 @@
-"""Build and inspect two unsigned desktop versions, and BouBou Setup around any of them."""
+"""Build and inspect two unsigned versions of the app, and BouBou Setup around any of them."""
 
 import copy
 import json
@@ -75,51 +75,62 @@ def set_fixture_version(source, manifest_template, lock_template, version):
     (source / "Cargo.lock").write_text(updated_lock, encoding="utf-8", newline="\n")
 
 
-def cargo_build(source, target, version, binary, **more):
+def cargo_build(source, target, version, *binaries, **more):
     env = os.environ.copy()
     env.update(CARGO_BUILD_BUILD_DIR=str(target), RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="",
-               CARGO_PROFILE_DEV_DEBUG="0", **more)
+               CARGO_PROFILE_DEV_DEBUG="0",
+               # These builds have no workers and no signature, which a release must refuse.
+               BOUBOU_SETUP_FIXTURE="1", **more)
     return subprocess.run(["cargo", "build", "--frozen", "--target", TARGET, "--target-dir", str(target),
-                           "-p", f"boubou-desktop@{version}", "--bin", binary,
+                           # Always both, so that Setup reuses what the programs built.
+                           "-p", f"boubou-desktop@{version}", "-p", f"boubou@{version}",
+                           *(flag for name in binaries for flag in ("--bin", name)),
                            "--message-format=json-render-diagnostics"],
                           cwd=source, env=env, stdout=subprocess.PIPE, encoding="utf-8", timeout=420)
 
 
 def build_setup(source, target, version, raw, out):
-    """Build BouBou Setup around Velopack's own Setup `raw`."""
+    """Build BouBou Setup of `version`, as `source` has it, around Velopack's own Setup `raw` of that version."""
     cargo_build(source, target, version, "boubou-setup", BOUBOU_VELOPACK_SETUP=str(raw)).check_returncode()
     exe = target / TARGET / "debug/boubou-setup.exe"
     stage.require_clean_start(exe)
     shutil.copyfile(exe, out)
-    stage.require(raw.read_bytes() in out.read_bytes(), "BouBou Setup does not carry this version")
+    before, payload, after = out.read_bytes().partition(raw.read_bytes())
+    stage.require(payload, "BouBou Setup does not carry this version")
+    stage.require(version.encode() in before + after, "BouBou Setup is of another version than what it carries")
 
 
-def build_desktop(source, target, version, other_version):
-    result = cargo_build(source, target, version, "boubou-desktop")
-    exe = target / TARGET / "debug" / stage.APP
+def build_programs(source, target, version, other_version):
+    result = cargo_build(source, target, version, *stage.PROGRAMS.values())
     artifacts = []
     for line in result.stdout.splitlines():
         message = json.loads(line)
         if message.get("reason") == "compiler-message":
             print(message.get("message", {}).get("rendered") or "", end="", file=sys.stderr)
         if (message.get("reason") == "compiler-artifact" and
-                Path(message.get("manifest_path", "")).resolve() == (source / "desktop/Cargo.toml").resolve() and
-                message.get("target", {}).get("name") == "boubou-desktop" and
                 message.get("target", {}).get("kind") == ["bin"] and
                 not message.get("profile", {}).get("test")):
             artifacts.append(message)
     result.check_returncode()
-    stage.require(len(artifacts) == 1, "Expected exactly one desktop compiler artifact")
-    artifact = artifacts[0]
-    stage.require(artifact.get("fresh") is False and artifact.get("executable") and
-                  Path(artifact["executable"]).resolve() == exe.resolve() and
-                  artifact["package_id"].endswith(f"#boubou-desktop@{version}"),
-                  "Unexpected desktop compiler artifact")
-    with exe.open("rb") as file:
-        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            stage.require(data.find(version.encode()) >= 0 and data.find(other_version.encode()) < 0,
-                          "Desktop version literals differ from build")
-    return {"version": version, "sha256": stage.digest_file(exe)}
+    by_name = {artifact["target"]["name"]: artifact for artifact in artifacts}
+    stage.require(len(artifacts) == len(by_name) and by_name.keys() == set(stage.PROGRAMS.values()),
+                  "Expected exactly one compiler artifact for each program")
+    paths = stage.programs(target / TARGET / "debug")
+    for role, name in stage.PROGRAMS.items():
+        artifact = by_name[name]
+        folder, package = ("cli", "boubou") if role == "cli" else ("desktop", "boubou-desktop")
+        stage.require(artifact.get("fresh") is False and artifact.get("executable") and
+                      Path(artifact["executable"]).resolve() == paths[role].resolve() and
+                      Path(artifact["manifest_path"]).resolve() == (source / folder / "Cargo.toml").resolve() and
+                      artifact["package_id"].endswith(f"#{package}@{version}"),
+                      f"Unexpected {name} compiler artifact")
+        if role == "cli-launcher":  # It need not know its version.
+            continue
+        with paths[role].open("rb") as file:
+            with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                stage.require(data.find(version.encode()) >= 0 and data.find(other_version.encode()) < 0,
+                              f"Version literals in {name} differ from build")
+    return {"version": version, "programs": stage.digests(paths)}
 
 
 def build_pair(scratch):
@@ -131,11 +142,14 @@ def build_pair(scratch):
     receipts = []
     for slot, version, other in zip(SLOTS, VERSIONS, reversed(VERSIONS)):
         set_fixture_version(source, manifest, lock, version)
-        receipt = build_desktop(source, scratch / "target", version, other)
+        receipt = build_programs(source, scratch / "target", version, other)
         directory = scratch / slot
         directory.mkdir()
-        stage.pack(scratch / "target" / TARGET / "debug" / stage.APP, directory, version=version, tool=tool,
+        stage.pack(stage.programs(scratch / "target" / TARGET / "debug"), directory, version=version, tool=tool,
                    texts=scratch / "licenses")
+        # Before the source gets the next version, so that Setup is of the version that it carries.
+        build_setup(source, scratch / "target", version, directory / "pack" / stage.SETUP,
+                    scratch / f"BouBou-Setup-{slot}.exe")
         receipts.append(receipt)
     return commit, receipts
 
@@ -151,14 +165,14 @@ def verify_pair(scratch, receipts):
         setup = directory / "pack" / stage.SETUP
         package = directory / "pack" / f"{stage.PACKAGE}-{version}-full.nupkg"
         inventory = stage.payload_inventory(setup, package, directory, version, scratch / "licenses",
-                                             receipt["sha256"])
+                                             receipt["programs"])
         stage.require((directory / stage.INVENTORY).read_bytes() == stage.inventory_bytes(inventory),
                       "Inventory differs from inspected payload")
-        for role in ("setup", "desktop", "updater-uninstaller", "launcher-stub"):
+        for role in ("setup", *stage.EXECUTABLES):
             stage.require(not inventory["files"][role]["embedded_certificate_present"],
                           f"Expected unsigned {role}")
         records.append(inventory)
-    for role in ("desktop", "full-package", "setup"):
+    for role in ("desktop", "cli", "full-package", "setup"):
         stage.require(records[0]["files"][role]["sha256"] != records[1]["files"][role]["sha256"],
                       f"Expected distinct {role} fixtures")
     return records

@@ -78,11 +78,15 @@ pub struct Activity(Arc<Mutex<Host>>);
 struct Host {
     listener: Listener,
     closing: bool,
+    detached: bool,
     operations: Vec<Weak<Mutex<Work>>>,
 }
 
 struct Work {
     entry: Entry,
+    /// The token on the button. Detaching replaces it and leaves the writer's ticket alone.
+    shown: u64,
+    detached: bool,
     processing: usize,
     retired: bool,
     cancelled: bool,
@@ -103,10 +107,17 @@ impl Work {
 
     fn offer(&mut self, phase: Phase, action: Command) {
         self.entry.phase = phase;
+        self.shown = next_id();
         self.entry.control = Some(Control {
-            token: next_id(),
+            token: self.shown,
             action,
         });
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        self.entry.control = None;
+        self.entry.phase = Phase::Waiting;
     }
 }
 
@@ -127,6 +138,28 @@ impl Activity {
         self.0.lock().unwrap().listener = listener;
     }
 
+    /// Whether someone at this computer can answer a download question.
+    pub fn controls_available(&self) -> bool {
+        !self.0.lock().unwrap().detached
+    }
+
+    /// Detaching ends unanswered questions and revokes every shown button.
+    /// Approved work continues, and a panel attached later gets new buttons.
+    pub fn set_controls_available(&self, available: bool) {
+        let mut host = self.0.lock().unwrap();
+        host.detached = !available;
+        for op in host.operations.iter().filter_map(Weak::upgrade) {
+            let mut work = op.lock().unwrap();
+            work.detached = !available;
+            if !available {
+                work.shown = next_id();
+                if matches!(work.entry.phase, Phase::Consent(_)) {
+                    work.cancel();
+                }
+            }
+        }
+    }
+
     pub fn admit(&self, source: Source, name: Option<String>) -> Option<Operation> {
         let mut host = self.0.lock().unwrap();
         if host.closing {
@@ -143,6 +176,8 @@ impl Activity {
                 phase: Phase::Waiting,
                 control: None,
             },
+            shown: 0,
+            detached: host.detached,
             processing: 0,
             retired: false,
             cancelled: false,
@@ -161,7 +196,7 @@ impl Activity {
             let Some(control) = work.entry.control else {
                 continue;
             };
-            if work.retired || control.token != token {
+            if work.detached || work.retired || work.shown != token {
                 continue;
             }
             if action != control.action && action != Command::Cancel {
@@ -170,11 +205,7 @@ impl Activity {
             match action {
                 Command::Approve | Command::Resume => work.offer(Phase::Waiting, Command::Pause),
                 Command::Pause => work.offer(Phase::Paused, Command::Resume),
-                Command::Cancel => {
-                    work.cancelled = true;
-                    work.entry.control = None;
-                    work.entry.phase = Phase::Waiting;
-                }
+                Command::Cancel => work.cancel(),
             }
             return true;
         }
@@ -195,6 +226,10 @@ impl Activity {
                 work.expire_controls(Instant::now());
                 let mut entry = work.entry.clone();
                 entry.active |= work.processing != 0;
+                entry.control = entry.control.filter(|_| !work.detached).map(|c| Control {
+                    token: work.shown,
+                    ..c
+                });
                 Some(entry)
             })
             .collect();

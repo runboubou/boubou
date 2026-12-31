@@ -1,8 +1,12 @@
 //! One desktop owner shares Runtime between Game Link and the local API.
 
 mod attempts;
+// Only Setup registers it.
+#[allow(dead_code)]
+mod command;
 mod icon;
 mod owner;
+mod package;
 mod pause;
 mod startup;
 mod tray;
@@ -35,6 +39,7 @@ pub fn main() -> ExitCode {
         Some(InstallerHook::Uninstall) => {
             return match startup::command()
                 .and_then(|command| startup::remove_if_current(&startup::Keys::user(), &command))
+                .and_then(|()| command::unregister(&data_folder()?))
             {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
@@ -46,10 +51,32 @@ pub fn main() -> ExitCode {
         return uninstall::run(request);
     }
     // Setup holds the claim. It only wants to know whether this version starts.
-    if std::env::args_os().skip(1).eq([owner::CHECK]) {
-        return match tray::run(true, true, false) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
+    let mut check = std::env::args_os().skip(1);
+    if check.next().is_some_and(|arg| arg == owner::CHECK) {
+        if check
+            .next()
+            .is_none_or(|arg| arg != env!("CARGO_PKG_VERSION"))
+        {
+            return ExitCode::FAILURE;
+        }
+        if let Some(arg) = check.next() {
+            use std::os::windows::io::AsHandle;
+            // A trial launched by Setup keeps its reservation through the
+            // last probe, even if Windows terminates the parent.
+            if arg != "--reserved"
+                || check.next().is_some()
+                || std::io::stdin()
+                    .as_handle()
+                    .try_clone_to_owned()
+                    .and_then(|h| boubou_runtime::installation::pin_desktop(&h.into()))
+                    .is_err()
+            {
+                return ExitCode::FAILURE;
+            }
+        }
+        return match boubou_desktop::install::trial() {
+            Ok(()) if tray::run(true, true, false).is_ok() => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
         };
     }
     // No console: standard handles may be closed, so failures only set the exit code.
@@ -57,11 +84,23 @@ pub fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().collect();
     let background = take_background(&mut args);
     let options = Developer::try_parse_from(args);
-    let claimed = data_folder().and_then(|folder| Ok((Owner::claim(&folder)?, folder)));
-    let (_owner, folder) = match claimed {
-        Ok((Some(owner), folder)) => (owner, folder),
+    let installed = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .is_ok_and(|p| p.ends_with(r"BouBouApp\current\boubou-desktop.exe"));
+    let claimed = data_folder().and_then(|folder| {
+        // A redirected process environment must not split the ownership
+        // lock from the one used by Setup and Installed apps.
+        let control = if installed {
+            owner::known_folder()?
+        } else {
+            folder.clone()
+        };
+        Ok((Owner::claim(&control)?, folder, control))
+    });
+    let (owner, folder, lock) = match claimed {
+        Ok((Some(owner), folder, lock)) => (owner, folder, lock),
         // Another BouBou already runs for this user: show it instead, if a person asked for it.
-        Ok((None, _)) => {
+        Ok((None, _, _)) => {
             if !background {
                 tray::reveal();
             }
@@ -69,16 +108,38 @@ pub fn main() -> ExitCode {
         }
         Err(_) => return ExitCode::FAILURE,
     };
-    // Setup was cut off while it switched versions. Its copy waits for the claim, finishes, and
-    // then starts the right version.
-    if folder.join(owner::PREVIOUS).exists()
-        && Command::new(folder.join(owner::SETUP))
-            .arg(owner::RECOVER)
-            .args(background.then_some(startup::BACKGROUND))
-            .spawn()
-            .is_ok()
-    {
-        return ExitCode::SUCCESS;
+    // A tray launched after a power cut requests recovery instead of
+    // starting the uncommitted release. A live writer excludes both entries.
+    if installed {
+        match boubou_runtime::installation::admit(&lock) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && boubou_runtime::platform::files::open(&lock.join(owner::SETUP)).is_ok()
+                    && std::fs::read(lock.join("command.lock")).is_ok_and(|bytes| {
+                        matches!(bytes.as_slice(), b"BouBou update" | b"BouBou install")
+                    }) =>
+            {
+                // The Start menu can set the working directory to current.
+                // Keeping it open would prevent recovery from moving the tree.
+                return if Command::new(lock.join(owner::SETUP))
+                    .current_dir(&lock)
+                    .arg(owner::RECOVER)
+                    .args(background.then_some(startup::BACKGROUND))
+                    .spawn()
+                    .is_ok()
+                {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            Err(_) => return ExitCode::FAILURE,
+        }
+    }
+    if boubou_runtime::installation::pin_desktop(&owner._lock).is_err() {
+        return ExitCode::FAILURE;
     }
     // Until this works, Windows starts Velopack's uninstall, which leaves the data.
     let _ = uninstall::register();

@@ -22,6 +22,9 @@ import runtime
 
 ROOT = Path(__file__).resolve().parents[3]
 APP = "boubou-desktop.exe"
+CLI = "boubou-cli.exe"
+# Copied out of the package as `boubou.exe` for the user's PATH. It starts the CLI.
+LAUNCHER = "boubou-launcher.exe"
 # Velopack replaces the folder of this name, so it is not `BouBou`, where the desktop keeps its data.
 PACKAGE = "BouBouApp"
 # The name in the Start menu and Installed apps.
@@ -46,6 +49,8 @@ RELS = "_rels/.rels"
 TYPES = "[Content_Types].xml"
 MEMBERS = {
     "desktop": (f"lib/app/{APP}", f"current/{APP}"),
+    "cli": (f"lib/app/{CLI}", f"current/{CLI}"),
+    "cli-launcher": (f"lib/app/{LAUNCHER}", f"current/{LAUNCHER}"),
     "updater-uninstaller": ("lib/app/Squirrel.exe", "Update.exe"),
     "launcher-stub": (f"lib/app/{TITLE}_ExecutionStub.exe", STUB),
     "package-manifest": (NUSPEC, None),
@@ -53,6 +58,9 @@ MEMBERS = {
     "opc-content-types": (TYPES, None),
     "opc-relationships": (RELS, None),
 }
+EXECUTABLES = [role for role, (member, _) in MEMBERS.items() if member.endswith(".exe")]
+# The Cargo program behind each of BouBou's own members.
+PROGRAMS = {"desktop": "boubou-desktop", "cli": "boubou", "cli-launcher": "boubou-launcher"}
 
 
 def require(condition, message):
@@ -79,6 +87,22 @@ def receive_tool(source, target, size, sha256):
 def digest_file(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def programs(folder):
+    """BouBou's programs in Cargo's output `folder`, by their roles in the package."""
+    return {role: folder / f"{name}.exe" for role, name in PROGRAMS.items()}
+
+
+def digests(paths):
+    return {role: digest_file(path) for role, path in paths.items()}
+
+
+def require_receipt(paths, receipt):
+    """Require both hosts to pin these workers. Only a debug build surely keeps the pin as one text."""
+    pin = digest_file(receipt).encode()
+    for role in ("desktop", "cli"):
+        require(pin in paths[role].read_bytes(), f"The {role} does not pin the worker receipt")
 
 
 def verify_manifest(xml, version):
@@ -146,10 +170,10 @@ def describe(file, size, path, *, executable=False, installed_path=None, image_s
     return entry
 
 
-def verify_candidate(path, version, texts, app_sha256=None, native=()):
+def verify_candidate(path, version, texts, inputs=None, native=()):
     """`texts` is the folder that licenses.py wrote.
 
-    Without `app_sha256`, the executables are signed, so their digests are not the known ones."""
+    `inputs` has the digests of BouBou's programs. Without it, the executables are signed, so theirs are others."""
     # Velopack installs `lib/app` as `current`.
     installed_texts = {f"licenses/{path.relative_to(texts).as_posix()}": path
                        for path in texts.rglob("*") if path.is_file()}
@@ -178,7 +202,7 @@ def verify_candidate(path, version, texts, app_sha256=None, native=()):
             require(files[name]["sha256"] == digest_file(source), f"Changed {kind}: {name}")
         for role, (name, installed_path) in MEMBERS.items():
             item = by_name[name]
-            executable = role in ("desktop", "updater-uninstaller", "launcher-stub")
+            executable = role in EXECUTABLES
             if not executable:
                 require(item.file_size <= 64 * 1024, f"Oversized package metadata: {name}")
             with archive.open(item) as file:
@@ -202,8 +226,8 @@ def verify_candidate(path, version, texts, app_sha256=None, native=()):
                     require(ET.fromstring(data).tag ==
                             "{http://schemas.openxmlformats.org/package/2006/content-types}Types",
                             "Unexpected full package content types")
-        inputs = {} if app_sha256 is None else {"desktop": app_sha256, "updater-uninstaller": UPDATE_SHA256}
-        for role, digest in inputs.items():
+        known = {} if inputs is None else inputs | {"updater-uninstaller": UPDATE_SHA256}
+        for role, digest in known.items():
             entry = files[role]
             require(entry["sha256"] == digest, f"Full package {entry['path']} differs from its input")
         return files
@@ -226,8 +250,8 @@ def verify_embedded_package(setup, package):
     return offset
 
 
-def payload_inventory(setup, package, scratch, version, texts, app_sha256, native=()):
-    files = verify_candidate(package, version, texts, app_sha256, native)
+def payload_inventory(setup, package, scratch, version, texts, inputs, native=()):
+    files = verify_candidate(package, version, texts, inputs, native)
     image_size = verify_embedded_package(setup, package)
     with setup.open("rb") as file:
         entry = describe(file, os.fstat(file.fileno()).st_size, setup.relative_to(scratch).as_posix(),
@@ -255,8 +279,8 @@ def inventory_bytes(inventory):
     return (json.dumps(inventory, indent=2, sort_keys=True) + "\n").encode()
 
 
-def write_inventory(setup, package, scratch, version, texts, app_sha256, native=()):
-    inventory = payload_inventory(setup, package, scratch, version, texts, app_sha256, native)
+def write_inventory(setup, package, scratch, version, texts, inputs, native=()):
+    inventory = payload_inventory(setup, package, scratch, version, texts, inputs, native)
     (scratch / INVENTORY).write_bytes(inventory_bytes(inventory))
     return inventory
 
@@ -288,14 +312,15 @@ def require_clean_start(exe):
             f"{exe.name} needs the Visual C++ runtime, which a clean Windows PC does not have")
 
 
-def run_velopack(exe, scratch, *, version, tool, texts, signing=(), native=()):
+def run_velopack(paths, scratch, *, version, tool, texts, signing=(), native=()):
     """Return Velopack's Setup and full package. `signing` holds its options for signing them."""
-    require(exe.name == APP, f"Expected the built {APP}")
-    require_clean_start(exe)
+    for path in paths.values():
+        require_clean_start(path)
     source_dir, output, temp = (scratch / name for name in ("app", "pack", "temp"))
     for folder in (source_dir, output, temp):
         folder.mkdir()
-    shutil.copyfile(exe, source_dir / APP)
+    for role, path in paths.items():
+        shutil.copyfile(path, source_dir / Path(MEMBERS[role][1]).name)
     for path in native:
         shutil.copyfile(path, source_dir / path.name)
     licenses.verify(texts)  # Velopack signs the programs that it finds in this folder.
@@ -313,17 +338,20 @@ def run_velopack(exe, scratch, *, version, tool, texts, signing=(), native=()):
     return output / SETUP, package
 
 
-def pack(exe, scratch, *, version, tool, texts, native=()):
-    setup, package = run_velopack(exe, scratch, version=version, tool=tool, texts=texts, native=native)
-    return write_inventory(setup, package, scratch, version, texts, digest_file(exe), native)
+def pack(paths, scratch, *, version, tool, texts, native=()):
+    setup, package = run_velopack(paths, scratch, version=version, tool=tool, texts=texts, native=native)
+    return write_inventory(setup, package, scratch, version, texts, digests(paths), native)
 
 
 def cargo_version():
     return tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
 
 
-def build(exe, scratch, workers):
+def build(folder, scratch, workers):
+    """Pack the debug programs in Cargo's output `folder` with their workers."""
+    paths = programs(folder)
+    require_receipt(paths, workers / runtime.RECEIPT)
     texts = scratch / "licenses"
     licenses.build(texts)
-    return pack(exe, scratch, version=cargo_version(), tool=prepare_tool(scratch), texts=texts,
+    return pack(paths, scratch, version=cargo_version(), tool=prepare_tool(scratch), texts=texts,
                 native=runtime.files(workers, cuda=False, signed=False))

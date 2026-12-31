@@ -3,9 +3,10 @@
 //! Windows starts this program instead, and Velopack only removes the program at the end.
 
 use super::{
-    owner::{INSTALLED, Owner, RECOVERY, RUN, Taken, data_folder},
+    command,
+    owner::{INSTALLED, Owner, RECOVERY, RUN, Taken, data_folder, reserve},
     pause,
-    startup::{self, Keys, delete, delete_empty, texts, wide, write_text},
+    startup::{self, Keys, delete, delete_empty, texts, wide},
     voice,
 };
 use crate::data::{claim_service, models, remove};
@@ -43,8 +44,20 @@ enum Ended {
     Program,
     /// The person changed nothing.
     Cancelled,
-    /// The owner declined to quit or is still closing.
+    /// A command runs, or the owner declined to quit or is still closing.
     Busy,
+    Elevated,
+    Unrecognized,
+}
+
+impl From<Taken> for Ended {
+    fn from(taken: Taken) -> Self {
+        match taken {
+            Taken::Game => Self::Game,
+            Taken::Busy => Self::Busy,
+            Taken::Failed => Self::Unchanged,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -84,15 +97,7 @@ pub(super) fn request(args: impl Iterator<Item = OsString>) -> Option<Result<Req
 /// that Setup installs a version, so every launch does this. A copy that is not installed does not.
 pub(super) fn register() -> io::Result<()> {
     installed()?;
-    let exe = std::env::current_exe()?;
-    for (name, silent) in [
-        ("UninstallString", ""),
-        ("QuietUninstallString", " --silent"),
-    ] {
-        let command = format!("\"{}\" {UNINSTALL}{silent}", exe.display());
-        write_text(INSTALLED, name, command)?;
-    }
-    Ok(())
+    super::owner::register_uninstall(&std::env::current_exe()?)
 }
 
 /// The folder that this program is installed in.
@@ -117,8 +122,10 @@ pub(super) fn run(request: Result<Request, ()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(ended) => {
             let text = match ended {
-                Ended::Busy => Some(
-                    "BouBou is busy. Wait a moment, then uninstall BouBou again.\n\nNothing was changed.",
+                Ended::Busy => Some(super::owner::IN_USE),
+                Ended::Elevated => Some(super::owner::REGULAR),
+                Ended::Unrecognized => Some(
+                    r"Check %LOCALAPPDATA%\BouBouApp. Move any files you added out of that folder, then try again. If needed, run Setup to repair BouBou.",
                 ),
                 Ended::Game => Some(
                     "A game is using BouBou. Close the game, then uninstall BouBou again.\n\nNothing was changed.",
@@ -141,16 +148,29 @@ pub(super) fn run(request: Result<Request, ()>) -> ExitCode {
 }
 
 fn uninstall(request: Request) -> Result<(), Ended> {
+    if !command::ordinary_user().unwrap_or(false) {
+        return Err(Ended::Elevated);
+    }
     let root = installed().map_err(|_| Ended::Unchanged)?;
     let data = data_folder().map_err(|_| Ended::Unchanged)?;
     let keep_models = (request.keep_models)
         .or_else(|| choose(models(&data)))
         .ok_or(Ended::Cancelled)?;
-    let owner = Owner::take(&data).map_err(|taken| match taken {
-        Taken::Game => Ended::Game,
-        Taken::Busy => Ended::Busy,
-        Taken::Failed => Ended::Unchanged,
+    // Keeps commands out until Velopack has started. Its hook then removes the lock.
+    let reserved = reserve()?;
+    if reserved.metadata().map_err(|_| Ended::Unchanged)?.len() != 0 {
+        return Err(Ended::Busy);
+    }
+    super::package::check(&root, env!("CARGO_PKG_VERSION"), true)
+        .map_err(|_| Ended::Unrecognized)?;
+    let removal = crate::Removal::reserve(&data, keep_models).map_err(|error| {
+        if crate::Removal::busy(&error) {
+            Ended::Busy
+        } else {
+            Ended::Unchanged
+        }
     })?;
+    let owner = Owner::take(&super::owner::known_folder().map_err(|_| Ended::Unchanged)?)?;
     let service = claim_service(&data).map_err(|error| {
         if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
             Ended::Busy
@@ -158,6 +178,8 @@ fn uninstall(request: Request) -> Result<(), Ended> {
             Ended::Unchanged
         }
     })?;
+    drop(removal.manual);
+    command::unregister(&data).map_err(|_| Ended::Unchanged)?;
     let keys = Keys::user();
     // Without these, the program must not go either, or Windows would look for it at each sign-in.
     startup::command()
@@ -165,15 +187,18 @@ fn uninstall(request: Request) -> Result<(), Ended> {
         .map_err(|_| Ended::Unchanged)?;
     delete(RUN, RECOVERY).map_err(|_| Ended::Unchanged)?;
     forget(&keys);
-    let left = remove(&data, keep_models, FILE_WAIT, owner, service);
+    let left = remove(&data, removal.models, FILE_WAIT, owner, service);
     if !left.is_empty() {
         report(&left, &data, request.silent);
     }
     // It ends every program in this folder, so this one cannot wait for it.
+    boubou_runtime::installation::remove_on_close(&reserved).map_err(|_| Ended::Program)?;
     let velopack = Command::new(root.join("Update.exe"))
         // By default it leaves a log in the user's folder and writes the same to our output.
         .args(["--uninstall", "--silent", "--log", "NUL"])
-        .stdin(Stdio::null())
+        // Windows duplicates stdin into the child. The handle keeps new
+        // commands and setups out even when Velopack terminates this process.
+        .stdin(Stdio::from(reserved))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         // The working directory cannot be deleted.
@@ -218,7 +243,8 @@ fn choose(models: u64) -> Option<bool> {
             &format!("Uninstall BouBou?\n\n{REST}"),
             MB_OKCANCEL | MB_ICONQUESTION,
         );
-        return (answer == IDOK).then_some(false);
+        // A zero count can mean an empty, unavailable or redirected library.
+        return (answer == IDOK).then_some(true);
     }
     let text = format!(
         "Keep the downloaded models ({})?\n\nYes: they stay on this PC, and BouBou needs a smaller download if you install it again.\nNo: they are deleted too.\n\n{REST}",
@@ -325,7 +351,7 @@ mod tests {
             }
             voice::store(keys, "com.example.reader", Some(Path::new("C:\\r.exe"))).unwrap();
             if foreign {
-                write_text(&keys.own, "Foreign", "x").unwrap();
+                startup::write_text(&keys.own, "Foreign", "x").unwrap();
             }
             forget(keys);
             for name in [startup::OFFERED, pause::NAME] {

@@ -17,14 +17,14 @@ use std::{
 /// Only read-only model files reach an isolated reader.
 pub(super) const FILES: &str = "BOUBOU_MODEL_FDS";
 
-/// The shell uses 3 for the watcher, 4 for the channel and 5 for the charge.
-/// Keep private duplicates above all three fixed descriptors.
+/// The shell uses 3 for the watcher, 4 for the channel 5 for the charge and 6 for the release.
+/// Keep private duplicates above these fixed descriptors.
 pub(super) fn inherit(
     command: &mut Command,
     source: RawFd,
     target: Option<RawFd>,
 ) -> io::Result<RawFd> {
-    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 6) };
+    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 7) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -59,7 +59,7 @@ pub(super) fn inherit(
 
 /// Keep files and sockets that reached the host without close-on-exec, from its
 /// launcher or a library, out of the worker. Handles for the worker are private
-/// in the host, and the launch script replaces descriptors 0 to 5.
+/// in the host, and the launch script reserves descriptors 0 to 6.
 fn withhold_leaks(command: &mut Command) -> io::Result<()> {
     let mut leaks: Vec<RawFd> = Vec::new();
     let dir = if cfg!(target_os = "linux") {
@@ -126,7 +126,7 @@ trap '' TERM
     kill -KILL "$$" "-$$"
 ) <&3 4<&- >/dev/null 2>&1 &
 trap - TERM
-exec 3<&-
+exec 3<&- 6<&-
 # The host and watcher retain the charge. The reader never needs to write it.
 if [ "$2" = "--bb1" ]; then exec 5>&-; fi
 exec "$@" </dev/null
@@ -144,6 +144,10 @@ exec "$@" </dev/null
         host.set_write_timeout(Some(Duration::from_millis(40)))?;
         if command.get_envs().any(|(key, _)| key == FILES) {
             withhold_leaks(&mut command)?;
+        }
+        if let Some(release) = crate::installation::pin() {
+            // The watcher retains the release. Never expose the program to a model reader.
+            inherit(&mut command, release.as_raw_fd(), Some(6))?;
         }
         #[cfg(target_os = "linux")]
         let before = crate::platform::group(std::process::id());

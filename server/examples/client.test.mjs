@@ -203,6 +203,20 @@ test("a standalone check gates the upload and never receives the pin", async (t)
   assert.deepEqual(paths(), [CAPABILITIES, CHECK, TRANSCRIBE]);
 });
 
+test("opening the Linux panel switches from a saved ID to its pin on the same listener", async (t) => {
+  const { address, replies, seen, paths } = await host(t, {
+    [CAPABILITIES]: [200, standalone],
+    [CHECK]: [503, refusal("missing_files")],
+  });
+  const client = createClient(address);
+  await assert.rejects(client.transcribe(record, audio), { code: "missing_files" });
+  assert.deepEqual(paths(), [CAPABILITIES, CHECK]);
+  replies[CAPABILITIES] = [200, desktop];
+  await client.transcribe(record, audio);
+  assert.equal(JSON.parse(seen[1].body).model, record.pin);
+  assert.deepEqual(paths(), [CAPABILITIES, PREPARE, TRANSCRIBE]);
+});
+
 test("each call captures its backend and cancellation signal once", async (t) => {
   const { address, seen, paths } = await host(t, { [CAPABILITIES]: [200, standalone] });
   const client = createClient(address);

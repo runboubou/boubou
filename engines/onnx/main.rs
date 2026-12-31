@@ -25,6 +25,9 @@ mod zipformer;
 
 fn main() -> std::process::ExitCode {
     use anyhow::{Context, ensure};
+    if worker::probing() && probe_runtime().is_err() {
+        return std::process::ExitCode::FAILURE;
+    }
     worker::main(|| {
         #[cfg(windows)]
         load_runtime()?;
@@ -119,6 +122,14 @@ fn main() -> std::process::ExitCode {
             Ok((text, None))
         })
     })
+}
+
+// Without a graph, only a session builder proves that ONNX Runtime initializes.
+fn probe_runtime() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    load_runtime()?;
+    ort::session::Session::builder()?;
+    Ok(())
 }
 
 // Only the exact signed-package companion is accepted, including in source builds.

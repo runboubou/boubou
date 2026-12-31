@@ -18,24 +18,28 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging/windows"))
 import stage
-from stage import APP, PACKAGE, TITLE, require
+from stage import APP, CLI, LAUNCHER, PACKAGE, TITLE, require
 
 UNINSTALL = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PACKAGE}"
 APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 LOCAL_APP_DATA = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
 START_MENU = "625b53c3-ab48-4ec1-ba1f-a1ef4146fc19"
 RECOVERY = "BouBouRecovery"
+USER_PATH = ("Environment", "Path")
+IMAGE_SUBSYSTEM_WINDOWS_CUI = 3
 IDCANCEL, IDYES, IDNO = 2, 6, 7
 # desktop/windows/uninstall.rs
 LEFT, CANCELLED = 3, 5
 
 # In the data folder. desktop/data/tests.rs has the complete list.
-OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe", "previous/current/boubou-desktop.exe",
-        "logs/boubou.log", "reports/game-link-1766600000.txt", "cuda-cache/index"]
+OURS = ["setup.log", "velopack-setup.exe", "BouBou-Setup.exe",
+        "release.json", "logs/boubou.log", "reports/game-link-1766600000.txt",
+        "cuda-cache/index"]
 SNAPSHOT = "models/hub/models--ggerganov--whisper.cpp/snapshots/5359861c739e955e79d9a303bcbc70fb988958b1"
 MODELS = [f"{SNAPSHOT}/ggml-base.bin", f"{SNAPSHOT}/ggml-tiny.bin.part"]
 OTHERS = ["notes.txt", "voices/mine.wav", "reports/mine.txt", "models/proof.gguf", "models/hub/other.gguf",
-          "models/install.lock", "api-key", "qwen/hub/other.gguf"]
+          "models/install.lock", "api-key", "qwen/hub/other.gguf", "bin/other.exe",
+          "previous/current/boubou-desktop.exe", "old/mine.txt"]
 
 
 def known_folder(guid):
@@ -121,6 +125,30 @@ def verify_installation(root, files):
     for entry in files.values():
         if installed := entry.get("installed_path"):
             verify_file(root, installed, entry)
+
+
+@contextmanager
+def command_lock(folder):
+    """The lock that the installed CLI needs in the data folder `folder`. BouBou Setup makes it, Velopack's does not."""
+    lock = folder / "command.lock"
+    folder.mkdir(exist_ok=True)
+    made = not os.path.lexists(lock)
+    if made:
+        lock.touch(exist_ok=False)
+    try:
+        yield lock
+    finally:
+        if made:
+            lock.unlink()
+
+
+def verify_cli(program, version, env):
+    """`program` is the CLI of `version`, or starts it with the same output and exit code."""
+    for argument, expected in (("--version", (0, f"boubou {version}\n")), ("no-such-command", (2, ""))):
+        result = subprocess.run([program, argument], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                encoding="utf-8", timeout=60)
+        require((result.returncode, result.stdout) == expected,
+                f"{program} {argument} ended with {result.returncode} and {result.stdout!r}: {result.stderr}")
 
 
 def run_uninstaller(root, files, log, env):
@@ -257,13 +285,16 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
     data = scratch / "local-data"
     env = dict(os.environ, LOCALAPPDATA=str(data), TEMP=str(temp), TMP=str(temp))
     exe, update = root / "current" / APP, root / "Update.exe"
-    lock = data / "BouBou/desktop.lock"
+    lock = root.parent / "BouBou/desktop.lock"
     run, own, name = smoke.RUN, smoke.OWN, "BouBou"
     settings = [(run, name), (own, smoke.OFFERED), (APPROVED, name),
                 (own, smoke.PAUSE), (run, RECOVERY)]
     # This user's own programs with voice go and come back too.
     settings += [(smoke.PROGRAMS, app) for app in {smoke.READER} | value_names(reg, smoke.PROGRAMS)]
-    saved = [(key, name, smoke.value(key, name)) for key, name in settings]
+    command_folder = data / "BouBou/bin"
+    settings.append((rf"{own}\Path", str(command_folder)))  # desktop/windows/command.rs
+    user_path = smoke.value(*USER_PATH)
+    saved = [(key, name, smoke.value(key, name)) for key, name in settings] + [(*USER_PATH, user_path)]
     log = scratch / "setup.log"
     uninstall_log = scratch / "uninstall.log"
     velopack_log = root.parent / f"velopack/velopack_{PACKAGE}.log"
@@ -326,6 +357,10 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
             smoke.restore(smoke.PROGRAMS, smoke.READER, (r"C:\Reader\Reader.exe", reg.REG_SZ))
             smoke.restore(run, RECOVERY, (f'"{home / "BouBou-Setup.exe"}" --recover', reg.REG_SZ))
             smoke.restore(APPROVED, name, disabled)
+            # What BouBou Setup registers, between folders of the user.
+            shutil.copyfile(exe.with_name(LAUNCHER), command_folder / "boubou.exe")
+            smoke.restore(rf"{own}\Path", str(command_folder), (1, reg.REG_DWORD))
+            smoke.restore(*USER_PATH, (rf"%USERPROFILE%\bin;{command_folder};C:\Other tools", reg.REG_EXPAND_SZ))
             before = files_in(home)
             require(set(OURS + MODELS + OTHERS) <= set(before), f"The data folder has only {before}")
             if press == IDYES:
@@ -353,6 +388,8 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
                 require(path.read_bytes() == contents, f"{what} changed {path}")
             left = [entry for entry in settings if smoke.value(*entry) is not None]
             require(left == [(APPROVED, name)], f"{what} left the settings {left}")
+            require(smoke.value(*USER_PATH) == (r"%USERPROFILE%\bin;C:\Other tools", reg.REG_EXPAND_SZ),
+                    f"{what} left the PATH {smoke.value(*USER_PATH)}")
             shutil.rmtree(data)
 
     try:
@@ -368,7 +405,29 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
         verify_installation(root, files)
         require(smoke.subsystem(exe) == smoke.IMAGE_SUBSYSTEM_WINDOWS_GUI,
                 "Installed desktop is not a GUI executable")
-        manifest_level(mt, update, scratch)
+        # Not `env`: the launcher and the CLI ask Windows for this user's own folder.
+        with command_lock(root.parent / "BouBou") as command:
+            for program in (CLI, LAUNCHER):
+                require(smoke.subsystem(exe.with_name(program)) == IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                        f"Installed {program} is not a console executable")
+                verify_cli(exe.with_name(program), version, os.environ)
+            with command.open("r+b"):
+                refused = subprocess.run([exe.with_name(CLI), "--version"], stdin=subprocess.DEVNULL,
+                                         capture_output=True, timeout=60)
+            require((refused.returncode, refused.stdout) == (1, b""), "The installed CLI ran while its lock was taken")
+        subprocess.run([exe, "--setup-check", version], env=env, check=True, timeout=90)
+        worker = exe.with_name("boubou-whisper.exe")
+        hidden = worker.with_suffix(".absent")
+        worker.rename(hidden)
+        try:
+            partial = subprocess.run([exe, "--setup-check", version], env=env, timeout=90)
+            require(partial.returncode != 0, "A desktop without a required worker passed its trial")
+        finally:
+            hidden.rename(worker)
+        mixed = subprocess.run([exe, "--setup-check", "0.0.0-wrong-version"], env=env, timeout=30)
+        require(mixed.returncode != 0, "The installed desktop passed another release's trial")
+        for program in (update, exe.with_name(LAUNCHER)):
+            manifest_level(mt, program, scratch)
         for program in (exe, root / stage.STUB):
             verify_icon(program)
         verify_receipt(lambda key: smoke.value(UNINSTALL, key), root, exe, update, version)
@@ -379,6 +438,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
                 "Start Menu shortcut does not launch the installed desktop directly")
         require(all(smoke.value(key, entry) is None for key, entry in settings),
                 "Silent Setup changed desktop settings")
+        require(smoke.value(*USER_PATH) == user_path, "Velopack's own Setup changed the user's PATH")
         verify_no_desktop()
 
         foreign = (f'"{scratch / "other boubou.exe"}"', reg.REG_SZ)
@@ -522,7 +582,7 @@ def check(inventory, root, shortcut, scratch, mt, smoke, reg):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("exe", type=Path)
+    parser.add_argument("programs", type=Path, help="Cargo's output folder with the debug programs")
     parser.add_argument("--workers", type=Path, required=True)
     parser.add_argument("--inventory-output", type=Path, help="copy only the verified payload inventory JSON here")
     args = parser.parse_args()
@@ -530,14 +590,14 @@ def main():
     import winreg
     import check_windows_desktop as smoke
 
-    exe = args.exe.resolve(strict=True)
+    programs = args.programs.resolve(strict=True)
     root = known_folder(LOCAL_APP_DATA).resolve(strict=True) / PACKAGE
     shortcut = known_folder(START_MENU) / "Programs" / f"{TITLE}.lnk"
     sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin"
     mt = max(sdk.glob("10.*/x64/mt.exe"), key=lambda path: tuple(map(int, path.parents[1].name.split("."))))
     with TemporaryDirectory(prefix="boubou-setup-proof-", dir=os.environ["RUNNER_TEMP"]) as folder:
         scratch = Path(folder).resolve(strict=True)
-        inventory = stage.build(exe, scratch, args.workers)
+        inventory = stage.build(programs, scratch, args.workers)
         with chdir(scratch):
             check(inventory, root, shortcut, scratch, mt, smoke, winreg)
         if args.inventory_output is not None:

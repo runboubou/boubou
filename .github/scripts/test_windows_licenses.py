@@ -104,6 +104,20 @@ class LicensesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, gaps):
             self.collect(crates, OTHERS)
 
+    def test_the_package_has_the_texts_of_the_desktop_and_the_cli(self):
+        shared, own = ({"id": name} for name in ("shared", "ctrlc"))
+
+        def crates(target, *programs, features):
+            self.assertEqual((target, programs), (licenses.TARGET, ("boubou-desktop", "boubou")))
+            self.assertIn("boubou-runtime/cuda", features)
+            return [shared, own]
+
+        with patch.dict(licenses.NATIVE, reachable_packages=crates), \
+                patch.object(subprocess, "run"), patch.object(subprocess, "check_output", return_value=""), \
+                patch.object(licenses, "collect") as collect:
+            licenses.build(self.root / "licenses")
+        self.assertEqual(collect.call_args.args[0], [shared, own])
+
     def test_an_entry_that_nothing_needs_is_refused(self):
         crate = self.crate("one", {"LICENSE": b"a"})
         with self.assertRaisesRegex(ValueError, r"not needed: \['one-1.0.0'\]"):

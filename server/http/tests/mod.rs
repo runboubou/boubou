@@ -131,6 +131,7 @@ fn at_lan(cache: &Path) -> Door {
     };
     let desk = Arc::new(Desk {
         key: credentials::key(cache).unwrap(),
+        _service: fs::File::open(cache.join("serve")).unwrap(),
         local: credentials::identity(cache, Ipv4Addr::LOCALHOST, None).unwrap(),
         network: Some((LAN, credentials::identity(cache, LAN, None).unwrap())),
         runtime: local_service(cache),

@@ -155,6 +155,12 @@ unsafe extern "C" fn menu_open(context: *mut c_void) {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn menu_can_stop(context: *mut c_void) -> bool {
+    // SAFETY: AppKit sends termination requests on the main thread.
+    unsafe { &mut *context.cast::<Context>() }.app.can_stop()
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn menu_shutdown(context: *mut c_void) {
     // SAFETY: called by AppKit before the application exits.
     unsafe { &mut *context.cast::<Context>() }.app.shutdown();

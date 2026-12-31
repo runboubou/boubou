@@ -169,3 +169,49 @@ fn playback_and_overlapping_stages_only_light_their_own_operation() {
     assert!(view()[0].connected && !view()[0].active);
     assert!(current().is_none());
 }
+
+#[test]
+fn detaching_ends_open_questions_and_keeps_approved_work() {
+    let host = Activity::default();
+    let ops = [(); 4].map(|()| host.admit(Source::Preparation, None).unwrap());
+    let [running, paused, asking, idle] = &ops;
+    let button = |i: usize| host.snapshot().entries[i].control;
+    let ask = |op: &Operation| op.commit(None, Transition::Consent(3));
+    for op in [running, paused, asking] {
+        assert!(ask(op).unwrap());
+    }
+    assert!(host.control(button(0).unwrap().token, Command::Approve));
+    assert!(host.control(button(1).unwrap().token, Command::Approve));
+    assert!(host.control(button(1).unwrap().token, Command::Pause));
+    let ticket = button(0);
+    let old = [0, 1, 2].map(|i| button(i).unwrap());
+
+    host.set_controls_available(false);
+    assert!(!host.controls_available());
+    assert!((0..4).all(|i| button(i).is_none()));
+    assert!(asking.cancelled());
+    assert!(asking.ready(&|| Ok(()), false, || false).is_err());
+    let unseen = host.admit(Source::Preparation, None).unwrap();
+    assert!(ask(&unseen).unwrap_err().is::<crate::Cancelled>());
+
+    host.set_controls_available(true);
+    for control in old {
+        assert!(!host.control(control.token, control.action));
+        assert!(!host.control(control.token, Command::Cancel));
+    }
+    // The writer never notices that its button was replaced.
+    running.check_ticket(ticket).unwrap();
+    assert!(running.commit(ticket, Transition::Retry).unwrap());
+    assert_eq!(paused.phase(), Phase::Paused);
+    assert!(host.control(button(0).unwrap().token, Command::Pause));
+    assert!(host.control(button(1).unwrap().token, Command::Resume));
+    // Work that had not asked yet can still get an answer.
+    assert!(ask(idle).unwrap());
+    assert!(host.control(button(3).unwrap().token, Command::Approve));
+
+    // Approval of a smaller amount does not answer a larger question.
+    let ticket = button(3);
+    host.set_controls_available(false);
+    assert!(idle.commit(ticket, Transition::Consent(6)).is_err());
+    assert!(idle.cancelled() && !running.cancelled() && !paused.cancelled());
+}

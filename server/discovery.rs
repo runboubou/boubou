@@ -105,7 +105,7 @@ pub(crate) fn capabilities(req: &Request<'_, '_>) -> Value {
     });
     if req.prepares() {
         capabilities["prepare"] = PREPARE.into();
-    } else if !req.runtime().is_desktop() {
+    } else {
         capabilities["check"] = CHECK.into();
     }
     capabilities

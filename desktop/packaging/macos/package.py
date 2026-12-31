@@ -1,4 +1,4 @@
-"""Sign the workers, app and disk image in order. Local builds require --ad-hoc."""
+"""Sign the command line, workers, app and disk image in order. Local builds require --ad-hoc."""
 import argparse
 import hashlib
 import json
@@ -50,32 +50,36 @@ def package(app, output, identity, profile):
         entitlement = ["--entitlements", Path(__file__).with_name("BouBou.entitlements")] if path == app else []
         run("codesign", "--force", *options, *entitlement, "--sign", identity, path)
 
-    # The input archive is pinned by the trusted build job. Sign exactly the workers it staged.
-    helpers = sorted((app / "Contents/MacOS").glob("boubou-*"))
-    if not helpers or any(path.is_symlink() or not path.is_file() for path in helpers):
-        raise ValueError("Missing or invalid inference workers")
+    # The input archive is pinned by the trusted build job. Sign exactly the programs it staged.
+    programs = sorted((app / "Contents/MacOS").iterdir())
+    helpers = [path for path in programs if path.name != "BouBou"]
+    workers = [path for path in helpers if path.name != "boubou-cli"]
+    if len(programs) != len(workers) + 2 or not workers:
+        raise ValueError("Missing desktop, command line or inference workers")
+    if any(path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK) for path in programs):
+        raise ValueError("Every bundled program must be an executable file")
     for helper in helpers:
         sign(helper)
+        run("codesign", "--verify", "--strict", helper)
     sign(app)
     if profile:
         notarize(app, profile, output)
         run("spctl", "--assess", "--type", "execute", app)
     run("codesign", "--verify", "--deep", "--strict", app)
-    files = {}
-    for path in sorted([*helpers, app / "Contents/MacOS/BouBou"]):
-        run("codesign", "--verify", "--strict", path)
-        files[str(path.relative_to(app))] = digest(path)
+    files = {str(path.relative_to(app)): digest(path) for path in programs}
 
     image = output / ("BouBou.dmg" if profile else "BouBou-local.dmg")
+    import dmgbuild
     with tempfile.TemporaryDirectory(dir=app.parent) as tmp:
-        folder = Path(tmp)
-        (folder / "Applications").symlink_to("/Applications")
-        moved = app.rename(folder / app.name)
-        try:
-            run("hdiutil", "create", "-fs", "HFS+", "-format", "UDZO", "-volname",
-                "BouBou", "-srcfolder", folder, image)
-        finally:
-            moved.rename(app)
+        # Set Finder's view in the image, without opening Finder or requesting Automation.
+        arrow = Path(tmp) / "arrow.png"
+        run("sips", "-s", "format", "png", Path(__file__).with_name("arrow.svg"), "--out", arrow)
+        dmgbuild.build_dmg(str(image), "BouBou", settings={
+            "format": "UDZO", "files": [str(app)], "symlinks": {"Applications": "/Applications"},
+            "background": str(arrow), "window_rect": ((160, 140), (660, 360)),
+            "icon_locations": {app.name: (180, 176), "Applications": (480, 176)},
+            "icon_size": 128, "text_size": 13,
+        })
     if profile:
         run("codesign", "--timestamp", "--sign", identity, image)
         notarize(image, profile, output)

@@ -6,6 +6,7 @@ extern void menu_render(void *context, void *view);
 extern bool menu_activate(void *context, int index, bool submenu);
 extern void menu_open(void *context);
 extern void menu_shutdown(void *context);
+extern bool menu_can_stop(void *context);
 
 enum { KindHeader, KindConnected, KindActive, KindTransfer, KindText, KindItem, KindMore,
        KindCheck, KindDestructive, KindDisabled, KindSeparator };
@@ -221,9 +222,10 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     self.root.autoenablesItems = NO;
     self.root.delegate = self;
     self.item.menu = self.root;
-    BOOL login = [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent
-                  paramDescriptorForKeyword:keyAELaunchedAsLogInItem] != nil;
-    if (self.preview || !login) {
+    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    BOOL login = event.eventID == kAEOpenApplication &&
+        [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
+    if (self.preview || (!login && ![NSProcessInfo.processInfo.arguments containsObject:@"--background"])) {
         self.launching = YES;
         // AppKit can resize the item at the screen origin before moving it
         // into the menu bar. Opening there would anchor the menu on the left.
@@ -328,6 +330,14 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
         modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
 }
 
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    // The OS also uses this callback for session termination. Never veto logout or shutdown.
+    AEKeyword reason = [[event attributeDescriptorForKeyword:kAEQuitReason] typeCodeValue];
+    if (reason == kAEReallyLogOut || reason == kAERestart || reason == kAEShutDown) return NSTerminateNow;
+    return self.preview || menu_can_stop(self.context) ? NSTerminateNow : NSTerminateCancel;
+}
+
 - (void)applicationWillTerminate:(NSNotification *)note {
     [self stop];
     menu_shutdown(self.context);
@@ -419,14 +429,57 @@ void menu_run(void *context, const void *svg, size_t length, bool preview) {
     }
 }
 
-bool bou_installed(void) {
+// Match the installed copy by URL. Never send a termination request to an
+// unrelated program, including another installer running from its disk image.
+bool bou_running(const char *path, bool stop) {
     @autoreleasepool {
-        NSURL *url = NSBundle.mainBundle.bundleURL.URLByResolvingSymlinksInPath;
-        NSString *folder = url.URLByDeletingLastPathComponent.path;
-        NSFileManager *fm = NSFileManager.defaultManager;
-        return ([folder isEqual:@"/Applications"] ||
-                [folder isEqual:[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]])
-                && [fm isWritableFileAtPath:folder] && [fm isWritableFileAtPath:url.path];
+        for (NSRunningApplication *app in
+             [NSRunningApplication runningApplicationsWithBundleIdentifier:@"ai.entropy.boubou"]) {
+            if ([app.bundleURL.URLByResolvingSymlinksInPath.path isEqual:String(path)] &&
+                app.processIdentifier != NSRunningApplication.currentApplication.processIdentifier) {
+                return !stop || [app terminate];
+            }
+        }
+        return false;
+    }
+}
+
+void bou_error(const char *message) {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = String(message);
+        [alert runModal];
+    }
+}
+
+// A modal alert must not run a nested event loop inside the menu callback.
+void bou_path_error(const char *message) {
+    NSString *text = String(message);
+    dispatch_async(dispatch_get_main_queue(), ^{ bou_error(text.UTF8String); });
+}
+
+// The Finder handles Trash and any system confirmation. Do not remove the
+// account's settings until the application has actually left Applications.
+bool bou_trash(const char *path, bool uninstall) {
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithPath:String(path)];
+        __block BOOL done = NO, removed = NO;
+        [NSWorkspace.sharedWorkspace recycleURLs:@[url] completionHandler:^(NSDictionary *items, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                removed = error == nil && items[url] != nil;
+                done = YES;
+            });
+        }];
+        while (!done) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        if (removed && uninstall) {
+            [SMAppService.mainAppService unregisterAndReturnError:NULL];
+            NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+            [prefs removeObjectForKey:@"OfferedLogin"];
+            [prefs removeObjectForKey:@"Paused"];
+        }
+        return removed;
     }
 }
 
@@ -469,6 +522,15 @@ void bou_reports(void) {
 }
 
 void bou_prepare(void) {
+    // Offer once. A later launch must never undo the person's login setting.
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    if (![prefs boolForKey:@"OfferedLogin"]) {
+        SMAppService *service = SMAppService.mainAppService;
+        if (service.status == SMAppServiceStatusNotRegistered) {
+            [service registerAndReturnError:NULL];
+        }
+        [prefs setBool:YES forKey:@"OfferedLogin"];
+    }
     // CLI diagnostics can include conversation text.
     freopen("/dev/null", "w", stdout);
     freopen("/dev/null", "w", stderr);

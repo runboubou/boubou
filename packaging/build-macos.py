@@ -113,15 +113,15 @@ def build_workers(command, env):
         raise SystemExit("Japanese dictionary checksum mismatch")
 
 
-def build(program, key):
+def build(program, key, *extra, **environment):
     """Build the app and every worker without tuning them for the build machine."""
     target = NATIVE_TARGETS[key]
-    names = (program, *WORKERS)
+    names = (program, *extra, *WORKERS)
     build_workers(
         ["cargo", "build", "--release", "--locked", "--offline", "--target", target,
          "--target-dir", str(ROOT / "target"), *(flag for name in names for flag in ("--bin", name))],
         env={**os.environ, "MACOSX_DEPLOYMENT_TARGET": "15.0", "CMAKE_OSX_DEPLOYMENT_TARGET": "15.0",
-             "GGML_NATIVE": "OFF"},
+             "GGML_NATIVE": "OFF", **environment},
     )
     release = ROOT / "target" / target / "release"
     if key == "darwin-arm64":
@@ -141,7 +141,7 @@ def build_linux(folder):
     checksums(folder)
 
 
-def reachable_packages(target, package="boubou", *, features=()):
+def reachable_packages(target, package="boubou", *extra, features=()):
     """Cargo packages compiled into the binary for this target, other than Boubou itself."""
     flags = ["--features", ",".join(features)] if features else []
     # When assembling a Linux archive on a Mac, Cargo resolves build tools for the host.
@@ -149,7 +149,7 @@ def reachable_packages(target, package="boubou", *, features=()):
                                  "--filter-platform", target, "--filter-platform", "host-tuple", *flags))
     # Metadata also resolves feature combinations enabled only by tests.
     # Ask Cargo for the normal and build edges of the packaged binaries.
-    programs = [arg for name in (package, *WORKERS) for arg in ("-p", name)]
+    programs = [arg for name in (package, *extra, *WORKERS) for arg in ("-p", name)]
     tree = output("cargo", "tree", "--locked", "--offline", "--target", target,
                   "--prefix", "none", "--edges", "normal,build", *programs, *flags)
     selected = {tuple(line.split()[:2]) for line in tree.splitlines() if line.strip()}

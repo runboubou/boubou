@@ -46,7 +46,7 @@ fn owned(file: &File) -> io::Result<fs::Metadata> {
 }
 
 #[cfg(unix)]
-fn lock_file(folder: &Path) -> Result<File> {
+fn lock_file(folder: &Path, name: &str) -> Result<File> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -61,14 +61,40 @@ fn lock_file(folder: &Path) -> Result<File> {
     }
     // Never follow a link or block on a pipe in place of the lock.
     let lock = fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(folder.join("lock"))?;
+        .open(folder.join(name))?;
     owned(&lock)?;
     Ok(lock)
+}
+
+/// Desktop and standalone servers share the credentials. Only standalone
+/// servers must be excluded *before* asking the desktop to shut down.
+pub(crate) fn manual_service(cache: &Path) -> Result<File> {
+    let folder = cache.join("serve");
+    let file = lock_file(&folder, "manual.lock").map_err(|e| start_error(&folder, e))?;
+    file.try_lock_shared()?;
+    Ok(file)
+}
+
+/// A source build or a second CLI may be serving the account on any port.
+/// Keep this guard until the final credential claim can exclude every server.
+pub fn reserve_removal(cache: &Path) -> Result<Option<File>> {
+    use boubou_runtime::platform::files::is_folder;
+    let folder = cache.join("serve");
+    if !is_folder(cache).unwrap_or(false)
+        || !is_folder(&folder).unwrap_or(false)
+        || !folder.join("lock").try_exists()?
+    {
+        return Ok(None);
+    }
+    let file = lock_file(&folder, "manual.lock")?;
+    file.try_lock()?;
+    Ok(Some(file))
 }
 
 /// Another process kept a cache folder locked past [`HOLDING`]. Its message is the whole
@@ -92,7 +118,7 @@ impl std::error::Error for Stalled {}
 /// Makes `folder` and holds it until the returned file is dropped, so that two starts at once
 /// do not both write a secret there. A start gives up after [`HOLDING`].
 pub(super) fn hold(folder: &Path) -> Result<File> {
-    let lock = lock_file(folder)?;
+    let lock = lock_file(folder, "lock")?;
     let until = Instant::now() + HOLDING;
     while let Err(error) = lock.try_lock() {
         if let fs::TryLockError::Error(error) = error {
@@ -110,7 +136,7 @@ pub(super) fn hold(folder: &Path) -> Result<File> {
 /// lose what it is about to save.
 #[cfg(unix)]
 pub(super) fn hold_until_free(folder: &Path) -> Result<File> {
-    let lock = lock_file(folder)?;
+    let lock = lock_file(folder, "lock")?;
     lock.lock()?;
     Ok(lock)
 }
@@ -231,20 +257,22 @@ pub(super) fn read_secret(path: &Path) -> Result<Vec<u8>> {
 /// Serialize binding the socket through publishing a ready connection. A
 /// concurrent start can then verify the owner even on the first launch.
 pub(super) fn start(folder: &Path) -> Result<File> {
-    hold(folder).map_err(|error| {
-        if error
-            .downcast_ref::<io::Error>()
-            .is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
-        {
-            error.context(format!(
-                "Boubou cannot use the folder {}. Make sure the user running Boubou owns that \
+    hold(folder).map_err(|e| start_error(folder, e))
+}
+
+fn start_error(folder: &Path, error: anyhow::Error) -> anyhow::Error {
+    if error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+    {
+        error.context(format!(
+            "Boubou cannot use the folder {}. Make sure the user running Boubou owns that \
                  folder and everything in it, then retry.",
-                folder.display()
-            ))
-        } else {
-            error
-        }
-    })
+            folder.display()
+        ))
+    } else {
+        error
+    }
 }
 
 #[cfg(test)]

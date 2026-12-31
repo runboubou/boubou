@@ -36,6 +36,8 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/quality.yml/runs?event=push&branch=main&head_sha=$(git rev-parse HEAD)&status=success" --jq '.total_count' | grep -Eq '^[1-9]'
       - name: Assemble without signing credentials
         id: build
+        env:
+          BOUBOU_RELEASE_KEY: ${{ vars.BOUBOU_RELEASE_KEY }}
         run: |
           set -euo pipefail
           rustup toolchain install stable --profile minimal
@@ -70,10 +72,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "$DIGEST  app.tar" | shasum -a 256 -c -
-          for file in package.py BouBou.entitlements; do
+          for file in package.py BouBou.entitlements arrow.svg requirements.txt; do
             gh api "repos/$GITHUB_REPOSITORY/contents/desktop/packaging/macos/$file?ref=$GITHUB_SHA" \
               -H 'Accept: application/vnd.github.raw+json' > "$file"
           done
+          python -m pip install --only-binary=:all: --require-hashes -r requirements.txt
           tar -xf app.tar BouBou.app
       - name: Prepare a temporary signing keychain
         env:
@@ -101,7 +104,7 @@ jobs:
           printf '%s' "$P8" | base64 -D > "$RUNNER_TEMP/auth.p8"
           xcrun notarytool store-credentials boubou --key "$RUNNER_TEMP/auth.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
           rm -f "$RUNNER_TEMP/identity.p12" "$RUNNER_TEMP/auth.p8"
-      - name: Sign the workers and app, then notarize and staple the app and DMG
+      - name: Sign the programs and app, then notarize and staple the app and DMG
         env:
           SIGN_IDENTITY: ${{ vars.APPLE_SIGN_IDENTITY }}
         run: python -I package.py BouBou.app signed --notary-profile boubou
@@ -147,9 +150,9 @@ jobs:
           spctl --assess --type open --context context:primary-signature BouBou.dmg
           mkdir mounted
           hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mounted" BouBou.dmg
-          trap 'hdiutil detach "$PWD/mounted"' EXIT
+          trap 'diskutil eject "$PWD/mounted"' EXIT
           ditto mounted/BouBou.app BouBou.app
-          hdiutil detach "$PWD/mounted"
+          diskutil eject "$PWD/mounted"
           trap - EXIT
           codesign --verify --deep --strict BouBou.app
           xcrun stapler validate BouBou.app
@@ -164,4 +167,7 @@ jobs:
           if actual != expected:
               raise SystemExit("The signed app does not match its executable inventory")
           PY
+          version=$(jq -r .version macos-arm64.json)
+          test "$(BouBou.app/Contents/MacOS/boubou-cli --version)" = "boubou $version"
+          BouBou.app/Contents/MacOS/BouBou --setup-check
           echo "sha256=$(shasum -a 256 BouBou.dmg | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

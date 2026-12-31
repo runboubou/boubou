@@ -115,7 +115,9 @@ def collect(packages, reviewed, rust, output, extra=()):
 
 def build(output):
     subprocess.run(["cargo", "fetch", "--locked", "--target", TARGET], cwd=ROOT, check=True, timeout=300)
-    packages = NATIVE["reachable_packages"](TARGET, "boubou-desktop", features=["boubou-runtime/cuda", "llama-cpp-2/cuda"])
+    # The launcher is in the desktop's Cargo package.
+    packages = NATIVE["reachable_packages"](TARGET, "boubou-desktop", "boubou",
+                                             features=["boubou-runtime/cuda", "llama-cpp-2/cuda"])
     sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=ROOT, text=True).strip()
     reviewed = json.loads(LIST.read_bytes())
     if any(item.get("missing") for item in reviewed.values()):

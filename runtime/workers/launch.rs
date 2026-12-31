@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::{
+    collections::BTreeSet,
     env,
     fs::File,
     path::PathBuf,
@@ -25,6 +26,8 @@ use std::{
 #[cfg(unix)]
 use std::{fs, os::fd::AsRawFd, path::Path};
 
+/// Process startup alone, before any time to read weights.
+const STARTUP: Duration = Duration::from_secs(30);
 const UNPREPARED: &str = "Prepare this selection before opening it";
 
 impl Model {
@@ -341,6 +344,92 @@ pub(super) fn ready(server: &Server, model: &Model, check: &dyn Fn() -> Result<(
     Ok(())
 }
 
+/// Reject a shorter worker banner at the first mismatch.
+fn expect(
+    server: &Server,
+    banner: &[u8],
+    deadline: Instant,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    for &byte in banner {
+        let mut status = [0];
+        receive_until(server.stream(), &mut status, deadline, check)?;
+        ensure!(status[0] == byte, "Incompatible inference worker");
+    }
+    Ok(())
+}
+
+/// Start each worker installed beside this program once, without a model.
+/// An installation trial fails if one is missing, damaged or from another version.
+pub fn verify_workers() -> Result<()> {
+    verify_within(STARTUP)
+}
+
+fn verify_within(limit: Duration) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    // Live workers share their verified libraries. Stop them together.
+    let mut workers = Vec::new();
+    for model in Model::catalogued() {
+        if seen.insert(model.worker())
+            && let Some(worker) = start_probe(&model, limit)
+                .with_context(|| format!("Cannot verify boubou-{}", model.worker()))?
+        {
+            workers.push(worker);
+        }
+    }
+    workers.iter_mut().try_for_each(Server::stop)
+}
+
+fn start_probe(model: &Model, limit: Duration) -> Result<Option<Server>> {
+    let check = || Ok(());
+    let mut command = Server::command(Executor::check_executable(model, &check)?);
+    command.env_clear().arg("--probe");
+    let launch = Launch {
+        #[cfg(windows)]
+        guard: Guard::verify(model, &command)?,
+        command,
+        #[cfg(windows)]
+        files: Vec::new(),
+        #[cfg(target_os = "macos")]
+        scratch: None,
+    };
+    // Verify the shipped executable and all libraries even when this
+    // Windows device cannot run CUDA. Audio remains available without it.
+    #[cfg(all(windows, feature = "cuda"))]
+    if model.uses_vram()
+        && let Err(error) = crate::platform::device()
+    {
+        eprintln!("{}", crate::platform::cuda_error(&error));
+        return Ok(None);
+    }
+    let server = launch.start(unreserved()?)?;
+    let identity = format!("boubou-{} {}\n", model.worker(), env!("CARGO_PKG_VERSION"));
+    expect(&server, identity.as_bytes(), Instant::now() + limit, &check)?;
+    #[cfg(windows)]
+    if let Some(guard) = &server.guard {
+        guard.loaded();
+    }
+    Ok(Some(server))
+}
+
+/// A worker that never loads a model needs no memory claim in the account.
+fn unreserved() -> Result<File> {
+    #[cfg(unix)]
+    let record = File::open("/dev/null")?;
+    #[cfg(windows)]
+    let record = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+        let name = format!("boubou-{}.probe", crate::platform::random_hex::<16>()?);
+        File::options()
+            .create_new(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(env::temp_dir().join(name))?
+    };
+    Ok(record)
+}
+
 fn banner(
     server: &Server,
     model: &Model,
@@ -350,18 +439,10 @@ fn banner(
     // Readiness includes hashing and loading the selected weights. Allow
     // 128 MiB/s of cold I/O on top of startup, once for the entire banner.
     let bytes = model.assets().iter().map(|a| a.size).sum::<u64>();
-    let deadline = Instant::now() + Duration::from_secs(30 + bytes.div_ceil(128 << 20));
-    // Reject a shorter worker banner at the first mismatch.
+    let deadline = Instant::now() + STARTUP + Duration::from_secs(bytes.div_ceil(128 << 20));
     let socket = server.stream();
-    let prefix = if model.pin().is_some() {
-        &b"bb1\n"[..]
-    } else {
-        &[]
-    };
-    for &byte in prefix {
-        let mut status = [0];
-        receive_until(socket, &mut status, deadline, check)?;
-        ensure!(status[0] == byte, "Incompatible inference worker");
+    if model.pin().is_some() {
+        expect(server, b"bb1\n", deadline, check)?;
     }
     let ready = if probe {
         llama::PROBE_READY
@@ -429,6 +510,8 @@ impl Executor {
                     .context("Missing application bundle")?,
             )?;
         } else {
+            #[cfg(target_os = "linux")]
+            crate::installation::verify_linux(&exe, false)?;
             let receipt = exe.with_file_name("BUILD.json");
             if receipt.try_exists()? || exe.with_file_name("SHA256SUMS").try_exists()? {
                 let build: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
@@ -604,20 +687,7 @@ pub(crate) fn test_worker(
         ready(&server, &model, &|| Ok(()))?;
         return Ok(server);
     }
-    #[cfg(unix)]
-    let record = File::open("/dev/null")?;
-    #[cfg(windows)]
-    let record = {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
-        let name = format!("boubou-{}.test", crate::platform::random_hex::<16>()?);
-        File::options()
-            .create_new(true)
-            .write(true)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-            .open(std::env::temp_dir().join(name))?
-    };
-    launch.start(record)
+    launch.start(unreserved()?)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -706,6 +776,49 @@ mod tests {
         executor.pool.acquire(&idle, 1, || Ok(exited))?.release();
         executor.check_preparation(std::slice::from_ref(&model), &check)?;
         executor.probe(&model, &file, &check)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_installation_starts_every_worker_of_this_version() -> Result<()> {
+        let Some(dir) = test_support::isolated_host()? else {
+            return Ok(());
+        };
+        let install = |name: &str, version: &str| {
+            test_support::write_program(
+                &dir.join(format!("boubou-{name}")),
+                &format!(
+                    "#!/bin/sh\n[ \"$*\" = --probe ] || exit 1\n\
+                     printf 'boubou-{name} {version}\\n' >&4\nread -r line <&4\n"
+                ),
+            );
+        };
+        let current = env!("CARGO_PKG_VERSION");
+        let workers = ["candle", "llama", "onnx", "pocket", "whisper"];
+        for name in workers {
+            install(name, current);
+        }
+        verify_workers()?;
+        let refused = |limit| format!("{:#}", verify_within(limit).unwrap_err());
+        for name in workers {
+            fs::remove_file(dir.join(format!("boubou-{name}")))?;
+            let error = refused(STARTUP);
+            assert!(error.contains(&format!("Missing boubou-{name}")), "{error}");
+            install(name, current);
+        }
+        install("onnx", "0.0.0");
+        let error = refused(STARTUP);
+        assert!(error.contains("Incompatible"), "{error}");
+        // A loader that cannot find a library exits before the worker runs.
+        let onnx = dir.join("boubou-onnx");
+        test_support::write_program(&onnx, "#!/bin/sh\nexit 127\n");
+        let error = refused(STARTUP);
+        assert!(error.contains("worker exited"), "{error}");
+        test_support::write_program(&onnx, "#!/bin/sh\nread -r line <&4\n");
+        let error = refused(Duration::from_secs(1));
+        assert!(error.contains("stopped making progress"), "{error}");
+        // No probe left a claim, a model or any other account data.
+        assert!(!dir.join(".boubou").exists());
         Ok(())
     }
 

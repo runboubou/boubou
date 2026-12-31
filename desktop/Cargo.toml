@@ -18,16 +18,35 @@ path = "main.rs"
 name = "boubou-setup"
 path = "setup.rs"
 
+[[bin]]
+name = "boubou-launcher"
+path = "launcher.rs"
+
 [dependencies]
+anyhow.workspace = true
+base64.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+ring = "0.17"
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
 boubou-runtime.workspace = true
 boubou-game-link.workspace = true
 
-[target.'cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 boubou-server.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ctrlc.workspace = true
+libloading = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 clap.workspace = true
-dirs.workspace = true
+zip.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -35,6 +54,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
@@ -42,6 +65,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+base64.workspace = true
 
 [dev-dependencies]
 boubou-runtime = { workspace = true, features = ["test-support"] }
