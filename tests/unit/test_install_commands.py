@@ -209,8 +209,21 @@ class InstallCommands(unittest.TestCase):
         shell = release["scripts"]["install.sh"]
         script = self.home / "install.sh"
         program(self.tools / "curl", '#!/bin/sh\ncase "$*" in *https://runboubou.com/install.sh) '
-                'cat "$HOME/install.sh"; exit;; esac\n' + CURL)
+                'cat "$HOME/install.sh"; exit "${FETCH_STATUS:-0}";; esac\n' + CURL)
         ran = self.home / "installer-ran"
+        shells = [("/bin/bash", "--norc", "--noediting", "-i")]
+        if shutil.which("zsh"):
+            shells.append(("zsh", "-fi"))
+        for body, status in [("", "22"), ("", "0"), (shell, "18")]:
+            script.write_text(body)
+            for caller in shells:
+                with self.subTest(shell=caller[0], fetch_status=status):
+                    output = self.paste(line + " && echo continued", before="bb=keep", after='echo "left=$bb"',
+                                        shell=caller, FETCH_STATUS=status)
+                    self.assertIn("status=1", output)
+                    self.assertNotIn("\ncontinued\n", output)
+                    self.assertIn("left=keep\n", output)
+                    self.assertFalse(ran.exists())
         script.write_text(shell.rsplit("esac", 1)[0])
         self.assertNotIn("status=0", self.paste(line))
         self.assertFalse(ran.exists())

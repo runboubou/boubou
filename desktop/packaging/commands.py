@@ -299,7 +299,9 @@ case "$(uname -s)" in
   *) echo "BouBou requires macOS or Linux." >&2; false ;;
 esac
 """
-    unix = 'eval "$(curl -qfsS https://runboubou.com/install.sh)"'
+    # Keep the response in the subshell. Even a failed transfer can produce
+    # a complete script, and evaluating an empty string would report success.
+    unix = 'eval "$(bb=$(curl -qfsS https://runboubou.com/install.sh) || bb=; printf %s "${bb:-false}")"'
     return {
         "offer_sha256": digest,
         "commands": {"macos-arm64": unix, "linux-x64": unix,
