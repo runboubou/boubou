@@ -303,6 +303,7 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
                 let local = listener.local_addr()?;
                 let mut client = local_tls(&link.replace(address(link), &local.to_string()));
                 let socket = listener.accept()?.0;
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
                 let mut session = ServerConnection::new(desk.local.clone())?;
                 let text = post("no audio", false) + &"\r\n".repeat(2048);
                 thread::scope(|scope| -> io::Result<()> {
@@ -314,15 +315,10 @@ fn native_audio_commits_after_pcm_and_finishes_only_after_reset() -> Result<()> 
                     session.complete_io(&mut &socket)?;
                     sent.join().unwrap()
                 })?;
-                // Wait for the alert to reach the server. Leave the request
-                // buffered for answer() and the TCP connection open.
-                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                // A client flush need not reach the server immediately. Leave the plaintext
+                // buffered for answer, but wait until TLS has seen the close notification.
                 while !session.process_new_packets()?.peer_has_closed() {
-                    assert_ne!(
-                        session.read_tls(&mut &socket)?,
-                        0,
-                        "TCP closed before close_notify"
-                    );
+                    ensure!(session.read_tls(&mut &socket)? > 0);
                 }
                 let transport = Transport {
                     peer: socket.peer_addr()?.ip(),
