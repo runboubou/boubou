@@ -44,6 +44,9 @@ both conversations must have passed on the team's Mac for the same commit
 
 ### Manual checks
 
+- For a full installer rehearsal, run `gh workflow run clean-install.yml --ref <branch>`.
+  [Clean install](.github/workflows/clean-install.yml) uses eight fresh hosted machines,
+  development builds and a local offer. Signed releases have [separate checks](#acceptance-and-recovery).
 - Use **Native CLI acceptance** for standalone speech, transcription or both.
   Each selection runs with its own cache. Linux can also test a cold Pocket start.
 - After changing Windows playback or interruption, run

@@ -1,13 +1,7 @@
 name: Clean install
 
-# One disposable machine per entry point. Never run these installs on a team desktop.
-on:
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - '.github/workflows/clean-install.yml'
-      - '.github/scripts/clean_install.py'
-      - '.github/scripts/check_installed.py'
+# Run on demand, outside PR and release checks. Each installation needs a fresh machine.
+on: workflow_dispatch
 
 permissions:
   contents: read
