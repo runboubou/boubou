@@ -457,6 +457,20 @@ pub(super) struct Installed {
     needs_path: bool,
 }
 
+// An ordinary second launch leaves the existing owner alone. A launch
+// requested by the installer must outwait its brief shared lock probe.
+fn claim(app: &Path, relaunched: bool) -> Result<Option<File>> {
+    let acquire = if relaunched {
+        unix::wait
+    } else {
+        unix::reserve
+    };
+    match acquire(app) {
+        Err(e) if e.is::<unix::Busy>() => Ok(None),
+        result => result.map(Some),
+    }
+}
+
 // A rejected launch must release its pin before the installer can restore
 // the backup. Hand it to workers only after the bundle passes verification.
 fn verify_launch(app: &Path, data: &Path) -> Result<()> {
@@ -521,13 +535,9 @@ impl Installed {
         }
         let admission = File::open(programs(&app))?;
         admission.try_lock_shared().map_err(|_| unix::Busy)?;
-        let owner = File::open(&app)?;
-        if let Err(e) = owner.try_lock() {
-            return match e {
-                fs::TryLockError::WouldBlock => Ok(None),
-                fs::TryLockError::Error(e) => Err(e.into()),
-            };
-        }
+        let Some(owner) = claim(&app, relaunched)? else {
+            return Ok(None);
+        };
         verify_launch(&app, &data)?;
         let needs_path = register(&home, &app, matches!(mode, Mode::Silent));
         Ok(Some(Self {
@@ -600,6 +610,23 @@ mod tests {
         fs::write(program.with_extension("fail"), "")?;
         assert!(ready(data, &app, &digest, false, offline)?);
         assert!(!ready(data, &app, &digest, true, offline)?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_installer_probe_cannot_turn_a_relaunch_into_a_duplicate() -> Result<()> {
+        let app = tempfile::tempdir()?;
+        let probe = File::open(app.path())?;
+        probe.try_lock_shared()?;
+        assert!(claim(app.path(), false)?.is_none());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(probe);
+        });
+        let owner = claim(app.path(), true)?;
+        release.join().unwrap();
+        assert!(owner.is_some());
+        assert!(claim(app.path(), false)?.is_none());
         Ok(())
     }
 
