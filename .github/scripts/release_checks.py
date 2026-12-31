@@ -1,18 +1,77 @@
-"""Require the team's Mac, Windows and Linux proof for one exact release record.
+"""Match the trusted controller's observations to a single release attempt.
 
 Usage: release_checks.py private|public|live <SHA-256 of the candidate stable.json>
 Each platform reports its app and terminal routes on GITHUB_SHA. No hosted job replaces them.
 """
 
+import json
 import os
 import re
 import sys
 import time
 
+import release_offer as channel
+from release_source import require
 from team_ci import statuses, trusted
+from trusted_review_gate import REPO, SHA
 
-PLATFORMS = "mac", "windows", "linux"
+PLATFORMS = {"mac": "macos-arm64", "windows": "windows-x64", "linux": "linux-x64"}
 WAIT = 45 * 60
+
+
+def attempt_url(run, attempt):
+    return f"https://github.com/{REPO}/actions/runs/{run}/attempts/{attempt}"
+
+
+def request(run, job):
+    """Called by the controller on jobs of the official release workflow. A withdrawal has no checks."""
+    match = re.fullmatch(r"Verify (and publish|live) ([0-9a-f]{64})", job["name"])
+    if (not match or run["event"] != "release" or run["status"] != "in_progress"
+            or job["status"] != "in_progress" or job["run_id"] != run["id"]
+            or job["run_attempt"] != run["run_attempt"] or job["head_sha"] != run["head_sha"]
+            or not SHA.fullmatch(job["head_sha"])):
+        return None
+    phases = {"Accept live": "live"} if match[1] == "live" else {"Accept private": "private", "Accept public": "public"}
+    for step in job["steps"]:
+        if step["status"] == "in_progress" and step["name"] in phases:
+            return dict(run=run["id"], attempt=run["run_attempt"], commit=job["head_sha"],
+                        job=job["id"], phase=phases[step["name"]], digest=match[2])
+    return None
+
+
+def verify(request, platform, observed, public, previous=None):
+    """Check what the device saw, after its trusted native suite exits successfully."""
+    require(observed["request"] == request, "Result belongs to another check")
+    record = observed["record"].encode()
+    require(channel.sha256(record) == request["digest"], "Unexpected record on the device")
+    offer = channel.verified(record, public)
+    channel.check(offer)
+    require(offer["commit"] == request["commit"] and offer["artifacts"], "Unexpected release")
+    commands = channel.verified(observed["commands"].encode(), public)
+    target = PLATFORMS[platform]
+    require(commands["offer_sha256"] == request["digest"] and observed["copied"] == commands["commands"][target],
+            "Wrong install command on the download page")
+    links = {name: item["url"] for name, item in offer["artifacts"].items()
+             if name == target or name.startswith(target + "-")}
+    require(observed["links"] == links, "Wrong download links")
+    if request["phase"] == "live":
+        return
+
+    if request["phase"] == "public":
+        require(previous, "Missing private installation identities")
+    installed = observed["installed"]
+    require(installed.keys() == links.keys() | {"terminal"}, "Missing installation path")
+    # release.json records the signed payload, not its envelope. An existing installation can skip
+    # activation, so distinguish independent accounts by the certificate used to probe their APIs.
+    release = [offer["sequence"], channel.sha256(channel.decode(json.loads(record)["signed"]))]
+    certificates = set(previous or ())
+    for result in installed.values():
+        require(result["version"] == "boubou " + offer["version"] and result["release"] == release,
+                "Wrong installed release")
+        cert = result["certificate_sha256"]
+        require(channel.SHA256.fullmatch(cert) and cert not in certificates, "Missing or reused installation identity")
+        certificates.add(cert)
+    return certificates
 
 
 def contexts(channel, digest):
@@ -21,15 +80,21 @@ def contexts(channel, digest):
     return [f"team-{platform}/release/{channel}/{digest}" for platform in PLATFORMS]
 
 
+def states(names, latest, url):
+    current = [s for s in latest if s.get("target_url") == url]
+    found = {name: trusted(name, current) for name in names}
+    return {name: status["state"] if status else "missing" for name, status in found.items()}
+
+
 def results(names, polls, clock=time.monotonic, sleep=time.sleep, *, wait=WAIT):
     """Each context's newest trusted state once all pass, one fails or time runs out."""
     deadline = clock() + wait
+    url = attempt_url(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     for latest in polls:
-        found = {name: trusted(name, latest) for name in names}
-        states = {name: status["state"] if status else "missing" for name, status in found.items()}
-        seen = set(states.values())
+        found = states(names, latest, url)
+        seen = set(found.values())
         if seen == {"success"} or seen & {"failure", "error"} or clock() >= deadline:
-            return states
+            return found
         sleep(15)
 
 
@@ -37,10 +102,10 @@ def main(channel, digest, *, wait=WAIT):
     names = contexts(channel, digest)
     if channel == "public":
         names += contexts("private", digest)  # A prior pass may have been revoked.
-    states = results(names, statuses(commit=os.environ["GITHUB_SHA"]), wait=wait)
-    for name, state in states.items():
+    found = results(names, statuses(commit=os.environ["GITHUB_SHA"]), wait=wait)
+    for name, state in found.items():
         print(f"{name}: {state}")
-    if any(state != "success" for state in states.values()):
+    if any(state != "success" for state in found.values()):
         sys.exit("Release proof is incomplete.")
 
 

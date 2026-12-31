@@ -30,12 +30,12 @@ short test on a real Mac.
 | After a merge | The team Mac checks Realtime on the latest main commit at most once per half hour. [Windows native speech](.github/workflows/windows-native-speech.yml) runs Pocket, Whisper and Parakeet on relevant changes |
 | Published stable GitHub Release | [Release](.github/workflows/release.yml) verifies the source, builds the installers and changes the download offer after acceptance |
 
-[Team checks](.github/workflows/team.yml) cover Quality, archive builds and
+[Team checks](.github/workflows/team.yml) cover Quality, Linux packages and
 Windows Clippy and tests for `main` and same-repository PRs from
 [trusted maintainers](.github/scripts/trusted_review_gate.py#L13-L18). Only
 a pass for the same commit, platform and check replaces a hosted job.
-GitHub runs the checks for other contributors and fills any gaps. Worker
-isolation and interactive Windows checks stay on hosted runners.
+GitHub runs the checks for other contributors and fills any gaps. Mac disk
+images, worker isolation and interactive Windows checks use hosted runners.
 
 Realtime exercises Whisper Base and Large V3 Turbo with Qwen and Pocket,
 including interruption. If a conversation exceeds the hosted Mac's memory,
@@ -77,15 +77,16 @@ Merge a new `X.Y.Z` workspace version and wait for Quality on that `main` commit
 ### One-time setup
 
 - Protect `main` and the release tags. Restrict `release-build`, `macos-signing` and `windows-signing` to protected version tags. Configure Developer ID and notarization in the [Mac environment](.github/workflows/macos-installer.yml) and Azure OIDC in the [Windows environment](.github/workflows/windows-installer.yml). Only the signing jobs need their respective identities.
-- Define `R2_ENDPOINT`, `STAGE_BUCKET` and `DOWNLOAD_BUCKET` as repository variables. Keep staging private. Expire `runs/` and `candidates/` after the rerun window. Retain `versions/` reservations. Keep the last signed `stable.json` recoverable and never delete it. Serve the separate downloads bucket at `dl.runboubou.com` over HTTPS. Preserve bytes, allow reads from `https://runboubou.com` and bypass caching for `stable.json` and misses.
-- Restrict `release-authority` and `downloads` to those tags and protected `main`. Limit manual operations to authorized release maintainers. Give each participating environment only its [named secrets](.github/workflows/release.yml). Scope `STAGE_*` to staging. Give the publisher read access there and `DOWNLOAD_*` access for read, list and conditional writes on downloads. Keep `BOUBOU_SIGNING_KEY` (Ed25519 PEM) only in `release-authority`. Pin the corresponding public `BOUBOU_RELEASE_KEY` in the repository and on the site.
-- Connect the [platform checks](.github/scripts/release_checks.py) before enabling distribution. For each phase the trusted controller reports `team-{mac,windows,linux}/release/<phase>/<sha256>` statuses on the workflow commit. Read the digest of the exact signed `stable.json` from the publish job name. A missing platform blocks that phase.
+- Restrict `release-authority` and `downloads` to the same tags and protected `main`. Limit manual operations to release maintainers. Store `BOUBOU_SIGNING_KEY` (Ed25519 PEM) only in `release-authority`. Pin the public key in the repository variable `BOUBOU_RELEASE_KEY` and on the site. The workflow checks the pair before building.
+- Set repository variables `R2_ENDPOINT`, `STAGE_BUCKET` and `DOWNLOAD_BUCKET`. Stage the production files privately. Expire only `runs/` and `candidates/` after the rerun window. Keep `versions/` reservations. Serve the separate downloads bucket over HTTPS at `dl.runboubou.com`. Preserve bytes, allow reads from `https://runboubou.com` and bypass caching for `stable.json` and misses. Keep the last signed record recoverable and never delete it.
+- Set `STAGE_ACCESS_KEY_ID` and `STAGE_SECRET_ACCESS_KEY` in each environment. Grant object read/write on staging to the build, signing and authority jobs. Give `downloads` read-only access there. Only `downloads` gets `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for reading, listing and conditionally writing public files.
+- Run the [platform checks](.github/scripts/release_checks.py) on the trusted controller from a reviewed copy. During each `Accept` step, match the signed record digest in the job name to the devices' observations. Keep device reports private. Post `team-{mac,windows,linux}/release/<phase>/<sha256>` on the workflow commit with the current attempt URL as `target_url`. All three platforms must pass in this attempt.
 
 ### Acceptance and recovery
 
-1. In `private`, route the page and downloads on isolated machines to the candidate at `candidates/<run-id>/<sha256>/`. Use the normal URLs and trust roots. Exercise the graphical and shell routes, applicable Linux wrappers, default voice and changed models on each platform. Verify each Linux download against its signed size and SHA-256 before saving it.
+1. In `private`, route the page and downloads on isolated machines to the candidate at `candidates/<run-id>/<sha256>/`. Use the normal URLs and trust roots. Restore a clean image for each graphical, shell and Linux wrapper install. Verify each Linux download against its signed size and SHA-256 before saving it. Check the installed version, authenticated API, default voice and changed models on each platform.
 2. In `public`, repeat with the final immutable download URLs and the privately routed candidate record. After both checks the workflow rechecks the source and replaces `stable.json` only if the previous revision still matches.
-3. In `live`, verify the real download page, links and copied commands. Verify both signatures against the pinned authority key and require `commands/<sha256>.json` to name that offer. If the live check fails, the switch has already happened. A retry verifies the same record without advancing the sequence.
+3. In `live`, verify the real download page, links and copied commands. Verify both signatures against the pinned authority key and require `commands/<sha256>.json` to name that offer. The switch has already happened. Retrying this read-only job skips installation and publication.
 
 Rerun only failed jobs. Each producer pins its final files to the tag before handing them off. Changed bytes require a new version. If the channel advanced during a release, rerun the candidate job and its dependents. For a withdrawal, review the new record before starting another workflow with its digest.
 

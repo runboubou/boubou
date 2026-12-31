@@ -196,6 +196,11 @@ def publish(folder, public, action, *, promote):
 def main(task):
     action = operation()
     public = os.environ["BOUBOU_RELEASE_KEY"]
+    if task == "check":
+        channel.verified(channel.seal({}, os.environ.pop("BOUBOU_SIGNING_KEY").encode()), public)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"public_key={public}", file=output)
+        return
     folder = Path(os.environ["RUNNER_TEMP"]) / "delivery"
     if task in ("prepare", "fetch"):
         folder.mkdir()
@@ -206,7 +211,7 @@ def main(task):
     elif task in ("upload", "promote"):
         publish(folder, public, action, promote=task == "promote")
     else:
-        sys.exit("Expected prepare, fetch, upload or promote")
+        sys.exit("Expected check, prepare, fetch, upload or promote")
 
 
 if __name__ == "__main__":
