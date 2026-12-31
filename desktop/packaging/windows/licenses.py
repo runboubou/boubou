@@ -2,14 +2,13 @@
 
 licenses.json is the reviewed list of the texts that Velopack does not bring itself. Missing texts stop the build. No check here approves redistribution.
 
-`build` runs code of the crates on its machine. The job that signs therefore takes the texts only through `unpack`.
+Only the build job runs crate code. Verify the transferred texts before signing and when checking the package.
 """
 
 import argparse
 import json
 from pathlib import Path
 import subprocess
-import tarfile
 
 import notices
 from notices import NAMES, NATIVE, accept
@@ -31,24 +30,6 @@ def verify(texts):
             raise ValueError(f"Not a file: {path.name}")
         if path.is_file():
             accept(path.relative_to(texts).as_posix(), path.read_bytes())
-
-
-def unpack(archive, output):
-    """Write the texts of an archive from another job to the new directory `output`, and nothing else."""
-    output.mkdir()
-    with tarfile.open(archive, "r:") as members:
-        for member in members:
-            if member.isdir():
-                continue
-            root, _, name = member.name.partition("/")
-            if root != "licenses" or not member.isreg():
-                raise ValueError(f"Unexpected archive member: {member.name}")
-            data = members.extractfile(member).read()
-            accept(name, data)
-            path = output / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("xb") as file:
-                file.write(data)
 
 
 def collect(packages, reviewed, rust, output, extra=()):
@@ -127,14 +108,5 @@ def build(output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = parser.add_subparsers(dest="command", required=True)
-    command = commands.add_parser("build")
-    command.add_argument("output", type=Path, help="New directory for the texts")
-    command = commands.add_parser("unpack")
-    command.add_argument("archive", type=Path, help="A tar archive of the output of `build`, named licenses")
-    command.add_argument("output", type=Path, help="New directory for the texts")
-    args = parser.parse_args()
-    if args.command == "build":
-        build(args.output)
-    else:
-        unpack(args.archive, args.output)
+    parser.add_argument("output", type=Path, help="New directory for the texts")
+    build(parser.parse_args().output)

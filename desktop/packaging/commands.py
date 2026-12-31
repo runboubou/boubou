@@ -5,24 +5,14 @@ shell's PATH. Refuse a stale paste before executing downloaded code. The install
 verifies the current signature, sequence and payload before activation.
 """
 
-import base64
-import hashlib
-import json
-import re
 import shlex
 
 from windows.signer import SIGNER
 
-NUMBER = r"(?:0|[1-9][0-9]*)"
-LABEL = rf"(?:{NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-SEMVER = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-{LABEL}(?:\.{LABEL})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
-# No empty or dot-only path segments, escapes, queries or fragments.
-URL = re.compile(r"https://dl\.runboubou\.com(?:/[0-9A-Za-z_+-][0-9A-Za-z._+-]*)+")
-SHA256 = re.compile(r"[0-9a-f]{64}")
-
 DEVELOPER_ID = ("anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
                 "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
 
+# Check the pasted offer before a large download and again before running it. A withdrawal can land in between.
 # A clean Bash runs the steps, so the caller's aliases, functions and options cannot change them. The caller passes what
 # `boubou` means there, because only its own shell knows. Neither script contains a single quote.
 UNIX = """
@@ -35,15 +25,19 @@ trap "echo; echo \\"BouBou: Cancelled. Nothing was changed.\\" >&2; exit 130" HU
 @REQUIRE@
 dir=$(mktemp -d "$HOME/.boubou-install.XXXXXX") || fail "Cannot write to your home folder. Nothing was changed.";
 file=$dir/download;
-echo "Downloading BouBou @VERSION@ (@MB@ MB)";
 fetch() { @DOWNLOAD@; };
-fetch "$file" @SIZE@ "@URL@" || fail "The download failed. Check your connection and free space, then try again. Nothing was changed.";
+current() {
+fetch "$dir/offer" 65536 "@CHANNEL@" -s --max-time 15 --retry-max-time 15 || fail "@FAILED@";
+[ "$(@SHA256SUM@ <"$dir/offer")" = "@OFFER@  -" ] || fail "@STALE@";
+};
+echo "Downloading BouBou @VERSION@ (@MB@ MB)";
+current;
+fetch "$file" @SIZE@ "@URL@" || fail "@FAILED@";
 [ "$(wc -c <"$file")" -eq @SIZE@ ] || fail "The download is incomplete. Try again. Nothing was changed.";
 [ "$(@SHA256SUM@ <"$file")" = "@SHA256@  -" ] ||
 fail "The download does not match this release. Copy a new command from runboubou.com/download. Nothing was changed.";
 @OPEN@
-fetch "$dir/offer" 65536 "@CHANNEL@" && [ "$(@SHA256SUM@ <"$dir/offer")" = "@OFFER@  -" ] &&
-[ "$(date +%s)" -lt @EXPIRES@ ] || fail "@STALE@";
+current;
 echo "Installing BouBou";
 trap : HUP INT TERM;
 "$app" --install --silent </dev/null; status=$?;
@@ -120,8 +114,8 @@ command -v curl >/dev/null || command -v wget >/dev/null ||
 fail "Install curl or wget, then try again. Nothing was changed.";
 """,
     "DOWNLOAD": f"""
-if command -v curl >/dev/null; then curl {CURL} "$2" -o "$1" "$3";
-else wget --no-config --no-cache --max-redirect=0 --timeout=30 --tries=3 -O "$1" "$3"; fi
+if command -v curl >/dev/null; then curl {CURL} "$2" "${{@:4}}" -o "$1" "$3";
+else wget --no-config ${{4:+-q}} --no-cache --max-redirect=0 --timeout=30 --tries=3 -O "$1" "$3"; fi
 """,
     "SHA256SUM": "sha256sum",
     "OPEN": """
@@ -151,7 +145,7 @@ fi;
 [ "$(/usr/bin/sw_vers -productVersion | cut -d. -f1)" -ge 15 ] ||
 fail "This download needs a Mac with Apple silicon and macOS 15 or later. Nothing was changed.";
 """,
-    "DOWNLOAD": f'/usr/bin/curl {CURL} "$2" -o "$1" "$3"',
+    "DOWNLOAD": f'/usr/bin/curl {CURL} "$2" "${{@:4}}" -o "$1" "$3"',
     "SHA256SUM": "/usr/bin/shasum -a 256",
     "OPEN": f"""
 signed="={DEVELOPER_ID}";
@@ -205,20 +199,22 @@ throw 'This download needs 64-bit PowerShell on Windows 11 x64. Nothing was chan
 $dir = Join-Path $env:LOCALAPPDATA ('BouBou-Setup-' + [guid]::NewGuid());
 $null = New-Item -ItemType Directory -Path $dir;
 $setup = Join-Path $dir 'BouBou-Setup.exe';
-Write-Host 'Downloading BouBou @VERSION@ (@MB@ MB)';
+$fetch = { param($file, $limit, $url)
 Push-Location -LiteralPath $dir;
-try { & "$env:SystemRoot\System32\curl.exe" @CURL_OPTIONS@ @SIZE@ -o BouBou-Setup.exe '@URL@' } finally { Pop-Location };
-if ($LASTEXITCODE -ne 0) {
-throw 'The download failed. Check your connection and free space, then try again. Nothing was changed.' };
+try { & "$env:SystemRoot\System32\curl.exe" @CURL_OPTIONS@ $limit @args -o $file $url } finally { Pop-Location };
+if ($LASTEXITCODE -ne 0) { throw '@FAILED@' } };
+$checkOffer = {
+& $fetch 'stable.json' 65536 '@CHANNEL@' '-s' '--max-time' 15 '--retry-max-time' 15;
+if ((& $digest (Join-Path $dir 'stable.json')) -ne '@OFFER@') { throw '@STALE@' } };
+Write-Host 'Downloading BouBou @VERSION@ (@MB@ MB)';
+& $checkOffer;
+& $fetch 'BouBou-Setup.exe' @SIZE@ '@URL@';
 if ((Get-Item -LiteralPath $setup).Length -ne @SIZE@) {
 throw 'The download is incomplete. Try again. Nothing was changed.' };
 if ((& $digest $setup) -ne '@SHA256@') {
 throw 'The download does not match this release. Copy a new command from runboubou.com/download. Nothing was changed.' };
 if (-not (& $signed $setup)) { throw 'Windows could not verify the publisher of BouBou Setup. Nothing was changed.' };
-Push-Location -LiteralPath $dir;
-try { & "$env:SystemRoot\System32\curl.exe" @CURL_OPTIONS@ 65536 -o stable.json '@CHANNEL@' } finally { Pop-Location };
-if ($LASTEXITCODE -ne 0 -or [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge @EXPIRES@ -or
-(& $digest (Join-Path $dir 'stable.json')) -ne '@OFFER@') { throw '@STALE@' };
+& $checkOffer;
 Write-Host 'Installing BouBou';
 $stopped = 'Stopped after Setup started. Run the command again to check the installation.';
 $process = Start-Process -FilePath $setup -ArgumentList '--silent' -PassThru; $null = $process.Handle;
@@ -231,7 +227,7 @@ switch ($process.ExitCode) {
 4 { throw 'The new version did not start. You have the version from before.' }
 5 { throw 'BouBou did not start on this PC, so Setup removed it again.' }
 6 { throw 'Installation is incomplete. Run BouBou Setup again to recover.' }
-7 { throw 'BouBou could not verify this version. Connect to the internet and try again.' }
+7 { throw 'BouBou could not verify this version. Check your connection or get a new installer at runboubou.com/download.' }
 8 { throw 'Open BouBou as a regular user and try again.' }
 9 { throw 'Setup cannot identify %LOCALAPPDATA%\BouBouApp. Close BouBou, rename that folder to keep its files, then run Setup again.' }
 10 { throw '@STALE@' }
@@ -276,8 +272,6 @@ if ($stopped) { $host.UI.WriteErrorLine('BouBou: ' + $stopped) }
 } }
 """
 
-SUFFIXES = {"macos-arm64": ".dmg", "linux-x64": ".tar.gz", "windows-x64": ".exe"}
-
 
 def fill(text, values):
     for name, value in values.items():
@@ -285,36 +279,14 @@ def fill(text, values):
     return " ".join(line for line in text.splitlines() if line)
 
 
-def command(target, verified_envelope):
-    """Pass the exact stable.json bytes after the release authority has verified their signature."""
-    if len(verified_envelope) > 65536:
-        raise ValueError("The signed release offer exceeds the installer limit")
-    envelope = json.loads(verified_envelope)
-    if not envelope.get("signature"):
-        raise ValueError("The release offer needs a signature")
-    signed = envelope["signed"]
-    offer = json.loads(base64.urlsafe_b64decode(signed + "==="))
-    version, expires, artifact = offer["version"], offer["expires"], offer["artifacts"][target]
+def command(target, version, artifact, offer_sha256):
+    """Render only the values checked by release_offer.read against the canonical download paths."""
     url, size, sha256 = artifact["url"], artifact["size"], artifact["sha256"]
-    payload = artifact["payload_sha256"]
-    if not SHA256.fullmatch(payload) or (target == "windows-x64" and payload != sha256):
-        raise ValueError("Invalid release payload digest")
-    if (type(offer.get("sequence")) is not int or offer["sequence"] <= 0
-            or type(expires) is not int or expires <= 0
-            or any(digest in offer["withdrawn"] for digest in (sha256, payload))):
-        raise ValueError("Unavailable release offer")
-    if not SEMVER.fullmatch(version):
-        raise ValueError(f"Not a SemVer version: {version!r}")
-    if not URL.fullmatch(url) or not url.endswith(SUFFIXES[target]):
-        raise ValueError(f"Not a BouBou download for {target}: {url!r}")
-    if type(size) is not int or size <= 0 or not SHA256.fullmatch(sha256):
-        raise ValueError("The artifact needs its size in bytes and lowercase SHA-256")
-    if version not in url and sha256 not in url:
-        raise ValueError(f"An immutable URL names its version or SHA-256: {url!r}")
     values = {"VERSION": version, "MB": str(-(-size // 1_000_000)), "SIZE": str(size), "SHA256": sha256, "URL": url}
-    values.update(CHANNEL="https://dl.runboubou.com/stable.json", EXPIRES=str(expires),
-                  OFFER=hashlib.sha256(verified_envelope).hexdigest(),
-                  STALE="Cannot confirm this release. Copy a fresh command from runboubou.com/download.")
+    values.update(CHANNEL="https://dl.runboubou.com/stable.json",
+                  FAILED="The download failed. Check your connection and free space, then try again. Nothing was changed.",
+                  OFFER=offer_sha256,
+                  STALE="Cannot confirm this release. Check runboubou.com/download for a new command.")
     if target == "windows-x64":
         return fill(WINDOWS, {"CURL_OPTIONS": CURL, "PUBLISHER": SIGNER["publisher"].replace("'", "''"), **values})
     platform = LINUX if target == "linux-x64" else MAC

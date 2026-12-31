@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from release_store import digest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "desktop/packaging"))
 import commands
 
+SHA256 = re.compile("[0-9a-f]{64}")
 ORIGIN = "https://dl.runboubou.com/"
 FILES = {
     "macos-arm64": "BouBou.dmg",
@@ -116,10 +118,10 @@ def check(offer):
     """A new release is complete. Withdrawal may deliberately leave no downloads."""
     version = offer["version"]
     require(VERSION.fullmatch(version) and offer["tag"] == "v" + version, "Invalid stable version")
-    for name in ("sequence", "expires", "release_id"):
+    for name in ("sequence", "release_id"):
         require(type(offer[name]) is int and 0 < offer[name] < 2**64, f"Invalid {name}")
     removed = offer["withdrawn"]
-    require(isinstance(removed, list) and all(commands.SHA256.fullmatch(item) for item in removed),
+    require(isinstance(removed, list) and all(SHA256.fullmatch(item) for item in removed),
             "Invalid withdrawals")
     entries = offer["artifacts"]
     if entries == {} and removed:
@@ -129,7 +131,7 @@ def check(offer):
         require(item["url"] == url(target, version) and type(item["size"]) is int and item["size"] > 0,
                 f"Invalid download for {target}")
         for sha in (item["sha256"], item["payload_sha256"]):
-            require(commands.SHA256.fullmatch(sha) and sha not in removed, f"Invalid or withdrawn {target}")
+            require(SHA256.fullmatch(sha) and sha not in removed, f"Invalid or withdrawn {target}")
     windows = entries["windows-x64"]
     require(windows["sha256"] == windows["payload_sha256"], "Windows must deliver the outer Setup")
     for wrapper in ("linux-x64-deb", "linux-x64-rpm"):
@@ -137,35 +139,32 @@ def check(offer):
                 "Linux packages must install the same payload")
 
 
-def next_offer(source, artifacts, previous, expires, *, action="release"):
-    """Advance the channel independently of the product version. Never downgrade an installation."""
+def next_offer(source, artifacts, previous):
+    """An ordinary release always advances the product version and channel sequence."""
     old = previous or {"sequence": 0, "withdrawn": []}
-    removed = set(old["withdrawn"])
-    if action == "release":
-        require(artifacts and (not previous or tuple(map(int, source["version"].split("."))) >
-                               tuple(map(int, old["version"].split(".")))), "Use a new, higher product version")
-    else:
-        require(previous and action in ("renew", "withdraw"), "No current release")
-        require(all(source[k] == old[k] for k in source), "Channel operation changed release identity")
-        artifacts = old["artifacts"]
-        if action == "withdraw":
-            require(artifacts, "This release is already withdrawn")
-            for item in artifacts.values():
-                removed.update((item["sha256"], item["payload_sha256"]))
-            artifacts = {}
-        else:
-            require(artifacts, "A withdrawn release cannot be renewed")
-            require(expires > old["expires"], "A renewal must extend the current validity")
-    offer = dict(source, sequence=old["sequence"] + 1, expires=expires,
-                 withdrawn=sorted(removed), artifacts=artifacts)
+    if previous:
+        version = tuple(map(int, source["version"].split(".")))
+        require(version > tuple(map(int, old["version"].split("."))), "Use a new, higher product version")
+    offer = dict(source, sequence=old["sequence"] + 1, withdrawn=old["withdrawn"], artifacts=artifacts)
     check(offer)
     return offer
+
+
+def withdraw(current):
+    require(current["artifacts"], "This release is already withdrawn")
+    removed = set(current["withdrawn"])
+    for item in current["artifacts"].values():
+        removed.update((item["sha256"], item["payload_sha256"]))
+    return dict(current, sequence=current["sequence"] + 1, artifacts={}, withdrawn=sorted(removed))
 
 
 def read(envelope, public):
     """Commands pin the envelope itself. Sign them separately to avoid a circular digest."""
     offer = verified(envelope, public)
     check(offer)
-    targets = commands.SUFFIXES if offer["artifacts"] else ()
-    lines = {target: commands.command(target, envelope) for target in targets}
-    return offer, {"offer_sha256": sha256(envelope), "commands": lines}
+    if not offer["artifacts"]:
+        return offer, None
+    digest = sha256(envelope)
+    lines = {target: commands.command(target, offer["version"], offer["artifacts"][target], digest)
+             for target in ("macos-arm64", "windows-x64", "linux-x64")}
+    return offer, {"offer_sha256": digest, "commands": lines}

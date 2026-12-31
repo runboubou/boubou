@@ -19,7 +19,7 @@ on:
     outputs:
       bundle:
         description: Digest of the staged archive with only BouBou-Setup.exe and windows-signatures.json
-        value: ${{ jobs.public.outputs.bundle }}
+        value: ${{ jobs.check.outputs.bundle }}
 
 permissions:
   contents: read
@@ -111,8 +111,7 @@ jobs:
           cargo build --locked --release --target "$TARGET" --features boubou-runtime/cuda \
             --bin boubou-desktop --bin boubou --bin boubou-launcher
           mv "target/$TARGET/release/"{boubou-desktop,boubou,boubou-launcher}.exe .
-          python -B desktop/packaging/windows/licenses.py build licenses
-          tar -cf licenses.tar licenses
+          python -B desktop/packaging/windows/licenses.py licenses
       - name: Send the programs and their license texts
         id: send
         env: &stage
@@ -120,7 +119,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
           AWS_ENDPOINT_URL_S3: ${{ vars.R2_ENDPOINT }}
           STAGE_BUCKET: ${{ vars.STAGE_BUCKET }}
-        run: python -B .github/scripts/release_store.py put . boubou-desktop.exe boubou.exe boubou-launcher.exe licenses.tar
+        run: python -B .github/scripts/release_store.py put . boubou-desktop.exe boubou.exe boubou-launcher.exe licenses
 
   # Velopack signs our three programs, the updater and its launcher stub before it packs them, and then its own Setup.
   pack:
@@ -153,8 +152,6 @@ jobs:
           set -euo pipefail
           python -B desktop/packaging/windows/runtime.py receipt tree --cuda
           echo "$RECEIPT  tree/BUILD.json" | sha256sum -c -
-      - name: Validate license texts
-        run: python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -175,7 +172,7 @@ jobs:
               "SharedTokenCacheCredential", "VisualStudioCredential", "VisualStudioCodeCredential",
               "AzurePowerShellCredential", "AzureDeveloperCliCredential", "InteractiveBrowserCredential"]
           }' > metadata.json
-          python -B desktop/packaging/windows/release.py --workers tree pack input "$RUNNER_TEMP/licenses" packed \
+          python -B desktop/packaging/windows/release.py --workers tree pack input input/licenses packed \
             --azure metadata.json
       - name: Send Velopack's signed Setup and package
         id: send
@@ -268,7 +265,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     outputs:
-      transfer: ${{ steps.send.outputs.digest }}
+      bundle: ${{ steps.send.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -296,17 +293,21 @@ jobs:
           SETUP: ${{ needs.sign.outputs.sha256 }}
         run: |
           set -euo pipefail
-          python -B desktop/packaging/windows/licenses.py unpack input/licenses.tar "$RUNNER_TEMP/licenses"
           echo "$SETUP  setup/BouBou-Setup.exe" | sha256sum -c -
           python -B desktop/packaging/windows/release.py --workers tree lay-out setup/BouBou-Setup.exe packed input \
-            "$RUNNER_TEMP/licenses" layout
+            input/licenses layout
           python -B desktop/packaging/windows/verify_signatures.py --root layout/tree --policy layout/policy.json \
             --source-commit "$(git rev-parse HEAD)" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --output windows-signatures.json
-      - name: Send the verified signatures
+          python -B desktop/packaging/windows/public_files.py setup \
+            --target "$DOWNLOADS/${GITHUB_REF_NAME#v}/BouBou-Setup.exe" \
+            --signatures windows-signatures.json --approved "BouBou-Setup.exe=$SETUP" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Send only the verified outer Setup and its inventory
         id: send
         env: *stage
-        run: python -B .github/scripts/release_store.py put . windows-signatures.json
+        run: |
+          mv windows-signatures.json setup/
+          python -B .github/scripts/release_store.py put setup BouBou-Setup.exe windows-signatures.json
 
   # The signing job receives only the declared native programs and libraries.
   runtime:
@@ -407,42 +408,3 @@ jobs:
             --output windows-runtime-signatures.json
           python -B desktop/packaging/windows/runtime.py receipt signed/tree --cuda
           echo "receipt=$(sha256sum signed/tree/BUILD.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-
-  # Rehearses the choice of public files with the exact bytes of this run, then hands over the Setup and its evidence.
-  # A job that publishes must run this check on everything that the version's folder will hold, and on the address
-  # that the player's page is about to use.
-  public:
-    needs: [sign, check]
-    environment: release-build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      bundle: ${{ steps.send.outputs.digest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-      - name: Receive the signed BouBou Setup and its verified signatures
-        env: *stage
-        run: |
-          python -B .github/scripts/release_store.py get "${{ needs.sign.outputs.transfer }}" public
-          python -B .github/scripts/release_store.py get "${{ needs.check.outputs.transfer }}" evidence
-      - name: Check that players would get only the verified BouBou Setup
-        env:
-          SETUP: ${{ needs.sign.outputs.sha256 }}
-        run: |
-          set -euo pipefail
-          python -B desktop/packaging/windows/public_files.py public \
-            --target "$DOWNLOADS/${GITHUB_REF_NAME#v}/BouBou-Setup.exe" \
-            --signatures evidence/windows-signatures.json \
-            --approved "BouBou-Setup.exe=$SETUP" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Send the checked bundle
-        id: send
-        env: *stage
-        run: |
-          mv evidence/windows-signatures.json public/
-          python -B .github/scripts/release_store.py put public BouBou-Setup.exe windows-signatures.json

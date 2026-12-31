@@ -14,7 +14,6 @@ from release_source import Refused
 SOURCE = {"version": "1.2.3", "tag": "v1.2.3", "commit": "a" * 40, "tag_oid": "b" * 40, "release_id": 7,
           "notes_sha256": "c" * 64}
 RUN_ID = "123"
-EXPIRES, RENEWED = 4_000_000_001, 4_000_000_002
 MAC_PROGRAM, INVENTORY = "1" * 64, "2" * 64
 PACKAGES = {"BouBou.dmg": b"image", "BouBou-Setup.exe": b"outer setup", "BouBou-linux-x64.tar.gz": b"archive",
             "BouBou-linux-x64.deb": b"deb wrapper", "BouBou-linux-x64.rpm": b"rpm wrapper"}
@@ -74,7 +73,7 @@ class ReleaseOffer(unittest.TestCase):
         self.folder = Path(temporary.name)
         files(self.folder)
         self.artifacts = self.receipts()
-        self.offer = release_offer.next_offer(SOURCE, self.artifacts, None, EXPIRES)
+        self.offer = release_offer.next_offer(SOURCE, self.artifacts, None)
 
     def receipts(self):
         return release_offer.receipts(self.folder, SOURCE, RUN_ID)
@@ -96,7 +95,7 @@ class ReleaseOffer(unittest.TestCase):
                 ("linux-x64-rpm", "linux", "BouBou-linux-x64.rpm", INVENTORY)):
             expected[target] = {"url": f"https://dl.runboubou.com/{folder}/1.2.3/{name}", "size": len(PACKAGES[name]),
                                 "sha256": sha256(PACKAGES[name]), "payload_sha256": payload}
-        self.assertEqual(self.offer, {**SOURCE, "sequence": 1, "expires": EXPIRES, "withdrawn": [],
+        self.assertEqual(self.offer, {**SOURCE, "sequence": 1, "withdrawn": [],
                                       "artifacts": expected})
 
     def test_the_installer_fixture_matches_the_channel(self):
@@ -158,10 +157,12 @@ class ReleaseOffer(unittest.TestCase):
         for target in self.artifacts:
             with self.subTest(target):
                 partial = {key: item for key, item in self.artifacts.items() if key != target}
-                self.refuses("all platforms", release_offer.next_offer, SOURCE, partial, None, EXPIRES)
+                self.refuses("all platforms", release_offer.next_offer, SOURCE, partial, None)
         for target, field, value, message in (
                 ("macos-arm64", "url", "https://example.com/BouBou.dmg", "Invalid download"),
+                ("linux-x64", "url", release_offer.ORIGIN + "linux/1.2.3/$(id).tar.gz", "Invalid download"),
                 ("macos-arm64", "size", 0, "Invalid download"),
+                ("macos-arm64", "size", True, "Invalid download"),
                 ("macos-arm64", "sha256", "A" * 64, "Invalid or withdrawn"),
                 ("windows-x64", "payload_sha256", "6" * 64, "outer Setup"),
                 ("linux-x64-deb", "payload_sha256", "6" * 64, "same payload"),
@@ -169,10 +170,11 @@ class ReleaseOffer(unittest.TestCase):
             with self.subTest(target, field=field):
                 artifacts = copy.deepcopy(self.artifacts)
                 artifacts[target][field] = value
-                self.refuses(message, release_offer.next_offer, SOURCE, artifacts, None, EXPIRES)
-        self.refuses("stable version", release_offer.next_offer, {**SOURCE, "tag": "v1.2.4"}, self.artifacts, None,
-                     EXPIRES)
-        self.refuses("Invalid expires", release_offer.next_offer, SOURCE, self.artifacts, None, 0)
+                self.refuses(message, release_offer.next_offer, SOURCE, artifacts, None)
+        self.refuses("stable version", release_offer.next_offer, {**SOURCE, "tag": "v1.2.4"}, self.artifacts, None)
+        self.refuses("Invalid sequence", release_offer.check, {**self.offer, "sequence": 2**64})
+        injected = {**self.offer, "version": "1.2.3-$(id)", "tag": "v1.2.3-$(id)"}
+        self.refuses("stable version", release_offer.read, self.seal(injected), self.public)
 
     def test_signature_is_deterministic_and_covers_every_byte(self):
         envelope = self.seal(self.offer)
@@ -193,42 +195,23 @@ class ReleaseOffer(unittest.TestCase):
         self.refuses("Invalid release signature", release_offer.read, envelope, keys()[1])
         self.refuses("installer limit", release_offer.verified, envelope + b" " * 65536, self.public)
 
-    def test_commands_pin_the_exact_envelope_through_a_renewal(self):
+    def test_commands_pin_the_exact_signed_bytes(self):
         envelope = self.seal(self.offer)
-        renewal = release_offer.next_offer(SOURCE, None, self.offer, RENEWED, action="renew")
-        self.assertEqual(renewal, {**self.offer, "sequence": 2, "expires": RENEWED})
-        renewed = self.seal(renewal)
-        # The same signed offer in other bytes is another download.
-        spaced = json.dumps(json.loads(envelope), indent=2).encode()
-
-        _, first = release_offer.read(envelope, self.public)
-        self.assertEqual(first["commands"].keys(), {"macos-arm64", "windows-x64", "linux-x64"})
-        for current, expires in ((envelope, EXPIRES), (spaced, EXPIRES), (renewed, RENEWED)):
-            _, result = release_offer.read(current, self.public)
-            self.assertEqual(result["offer_sha256"], sha256(current))
-            for target, line in result["commands"].items():
-                with self.subTest(target, expires=expires):
-                    self.assertEqual(line.count(sha256(current)), 1)
-                    self.assertEqual(line, first["commands"][target].replace(sha256(envelope), sha256(current))
-                                     .replace(str(EXPIRES), str(expires)))
-
-    def test_renewal_only_extends_the_current_release(self):
-        renew = {"action": "renew"}
-        self.refuses("No current release", release_offer.next_offer, SOURCE, None, None, RENEWED, **renew)
-        self.refuses("must extend", release_offer.next_offer, SOURCE, None, self.offer, EXPIRES, **renew)
-        for field, value in (("version", "1.2.4"), ("commit", "f" * 40), ("tag_oid", "f" * 40), ("release_id", 8),
-                             ("notes_sha256", "f" * 64)):
-            for action in ("renew", "withdraw"):
-                with self.subTest(field, action=action):
-                    self.refuses("changed release identity", release_offer.next_offer, {**SOURCE, field: value}, None,
-                                 self.offer, RENEWED, action=action)
+        record, lines = release_offer.read(envelope, self.public)
+        self.assertEqual(record, self.offer)
+        self.assertEqual(lines["offer_sha256"], sha256(envelope))
+        self.assertEqual(lines["commands"].keys(), {"macos-arm64", "windows-x64", "linux-x64"})
+        for target, line in lines["commands"].items():
+            with self.subTest(target):
+                self.assertIn(sha256(envelope), line)
+                self.assertIn(self.artifacts[target]["sha256"], line)
 
     def test_versions_only_increase(self):
         def release(version, previous):
             source = {**SOURCE, "version": version, "tag": f"v{version}"}
             artifacts = {target: {**item, "url": item["url"].replace("1.2.3", version)}
                          for target, item in self.artifacts.items()}
-            return release_offer.next_offer(source, artifacts, previous, RENEWED)
+            return release_offer.next_offer(source, artifacts, previous)
 
         newer = release("1.10.0", self.offer)
         self.assertEqual((newer["sequence"], newer["version"]), (2, "1.10.0"))
@@ -238,25 +221,23 @@ class ReleaseOffer(unittest.TestCase):
 
     def test_withdrawal_removes_downloads_and_never_offers_their_bytes_again(self):
         digests = sorted({item[field] for item in self.artifacts.values() for field in ("sha256", "payload_sha256")})
-        withdrawn = release_offer.next_offer(SOURCE, None, self.offer, RENEWED, action="withdraw")
-        self.assertEqual(withdrawn, {**self.offer, "sequence": 2, "expires": RENEWED, "withdrawn": digests,
+        withdrawn = release_offer.withdraw(self.offer)
+        self.assertEqual(withdrawn, {**self.offer, "sequence": 2, "withdrawn": digests,
                                      "artifacts": {}})
         envelope = self.seal(withdrawn)
-        self.assertEqual(release_offer.read(envelope, self.public)[1],
-                         {"offer_sha256": sha256(envelope), "commands": {}})
+        self.assertIsNone(release_offer.read(envelope, self.public)[1])
 
-        self.refuses("already withdrawn", release_offer.next_offer, SOURCE, None, withdrawn, RENEWED,
-                     action="withdraw")
-        self.refuses("higher product version", release_offer.next_offer, SOURCE, self.artifacts, withdrawn, RENEWED)
+        self.refuses("already withdrawn", release_offer.withdraw, withdrawn)
+        self.refuses("higher product version", release_offer.next_offer, SOURCE, self.artifacts, withdrawn)
         source = {**SOURCE, "version": "1.2.4", "tag": "v1.2.4"}
         artifacts = {target: {**item, "url": item["url"].replace("1.2.3", "1.2.4")}
                      for target, item in self.artifacts.items()}
-        self.refuses("withdrawn macos-arm64", release_offer.next_offer, source, artifacts, withdrawn, RENEWED)
+        self.refuses("withdrawn macos-arm64", release_offer.next_offer, source, artifacts, withdrawn)
         for target, item in artifacts.items():
             item["sha256"] = sha256(target.encode())
             item["payload_sha256"] = "7" * 64
         artifacts["windows-x64"]["payload_sha256"] = artifacts["windows-x64"]["sha256"]
-        fixed = release_offer.next_offer(source, artifacts, withdrawn, RENEWED)
+        fixed = release_offer.next_offer(source, artifacts, withdrawn)
         self.assertEqual((fixed["sequence"], fixed["withdrawn"]), (3, digests))
 
 

@@ -71,26 +71,26 @@ A [trusted maintainer](.github/scripts/trusted_review_gate.py#L13-L18) must appr
 
 ## Releases
 
-Merge a new `X.Y.Z` workspace version and wait for Quality on that `main` commit. Create its protected `vX.Y.Z` tag and publish a stable GitHub Release with final notes. Publishing the notes starts delivery. The announcement can precede availability. Never attach standalone CLI archives, intermediate builds or checksums to a Release.
+Merge a new `X.Y.Z` workspace version and wait for Quality on that `main` commit. Create its protected `vX.Y.Z` tag and publish a stable GitHub Release with final notes. Publishing the notes starts delivery. The announcement can precede availability. See [which checks run](#which-checks-run) for the Windows speech and Mac conversation requirements. Never attach standalone CLI archives, intermediate builds or checksums to a Release.
 
 ### One-time setup
 
 - Protect `main` and the release tags. Restrict `release-build`, `macos-signing` and `windows-signing` to protected version tags. Configure Developer ID and notarization in the [Mac environment](.github/workflows/macos-installer.yml) and Azure OIDC in the [Windows environment](.github/workflows/windows-installer.yml). Only the signing jobs need their respective identities.
 - Define `R2_ENDPOINT`, `STAGE_BUCKET` and `DOWNLOAD_BUCKET` as repository variables. Keep staging private. Expire `runs/` and `candidates/` after the rerun window. Retain `versions/` reservations. Keep the last signed `stable.json` recoverable and never delete it. Serve the separate downloads bucket at `dl.runboubou.com` over HTTPS. Preserve bytes, allow reads from `https://runboubou.com` and bypass caching for `stable.json` and misses.
 - Restrict `release-authority` and `downloads` to those tags and protected `main`. Limit manual operations to authorized release maintainers. Give each participating environment only its [named secrets](.github/workflows/release.yml). Scope `STAGE_*` to staging. Give the publisher read access there and `DOWNLOAD_*` access for read, list and conditional writes on downloads. Keep `BOUBOU_SIGNING_KEY` (Ed25519 PEM) only in `release-authority`. Pin the corresponding public `BOUBOU_RELEASE_KEY` in the repository and on the site.
-- Connect the [platform checks](.github/scripts/release_checks.py) before enabling distribution. For each phase the trusted controller reports `team-{mac,windows,linux}/release/<phase>/<sha256>` statuses on the workflow commit. Read the digest of the exact signed `stable.json` from the publish job name. On renewal, report against the `main` commit that generated the new commands. A missing platform blocks that phase.
+- Connect the [platform checks](.github/scripts/release_checks.py) before enabling distribution. For each phase the trusted controller reports `team-{mac,windows,linux}/release/<phase>/<sha256>` statuses on the workflow commit. Read the digest of the exact signed `stable.json` from the publish job name. A missing platform blocks that phase.
 
 ### Acceptance and recovery
 
 1. In `private`, route the page and downloads on isolated machines to the candidate at `candidates/<run-id>/<sha256>/`. Use the normal URLs and trust roots. Exercise the graphical and shell routes, applicable Linux wrappers, default voice and changed models on each platform. Verify each Linux download against its signed size and SHA-256 before saving it.
 2. In `public`, repeat with the final immutable download URLs and the privately routed candidate record. After both checks the workflow rechecks the source and replaces `stable.json` only if the previous revision still matches.
-3. In `live`, verify the real download page, links and copied commands. Verify both signatures against the pinned authority key and require `commands/<sha256>.json` to name that offer. On failure check which record is live before retrying. The switch may already have succeeded.
+3. In `live`, verify the real download page, links and copied commands. Verify both signatures against the pinned authority key and require `commands/<sha256>.json` to name that offer. If the live check fails, the switch has already happened. A retry verifies the same record without advancing the sequence.
 
-Rerun only failed jobs. Each producer pins its final files to the tag before handing them off. Changed bytes require a new version. If the channel advanced during a release, rerun the candidate job and its dependents. For a renewal or withdrawal, review the new record and start a fresh workflow with its digest.
+Rerun only failed jobs. Each producer pins its final files to the tag before handing them off. Changed bytes require a new version. If the channel advanced during a release, rerun the candidate job and its dependents. For a withdrawal, review the new record before starting another workflow with its digest.
 
-Use **Release → Run workflow** on `main` with the current record's SHA-256. Choose `renew` before the 30-day expiry to refresh the offer and its commands without rebuilding. Test the new commands in both rehearsals against the existing public installers. Choose `withdraw` to stop new installations even if the old tag or a test machine is unavailable. Existing installations keep working. Ship a higher version to restore downloads.
+An unchanged offer remains installable without periodic signing. To stop new installations, use **Release → Run workflow** on `main`. Type `withdraw` and enter the SHA-256 of the exact current `stable.json`. This works even if the original Release or a test machine is unavailable. Existing installations keep working. Ship a higher version to restore downloads.
 
-Rehearse key changes before use. Pin the new public key on the site and in the new release, set `PREVIOUS_RELEASE_KEY` to verify the previous record, then remove it after promotion. Renewal requires the original signing key. Older installers cannot authorize a release signed only by the new key.
+Rehearse key changes before use. Pin the new public key on the site and in the new release, set `PREVIOUS_RELEASE_KEY` to verify the previous record, then remove it after promotion. Older installers cannot authorize a release signed only by the new key.
 
 ## Privacy
 

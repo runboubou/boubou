@@ -6,10 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Maintain the current signed record without rebuilding or releasing a version
-        type: choice
+        description: Type withdraw to stop new installations of the current release
+        type: string
         required: true
-        options: [renew, withdraw]
       expected:
         description: SHA-256 of the current stable.json
         required: true
@@ -56,6 +55,7 @@ jobs:
             identity=$(python3 -B .github/scripts/release_source.py)
             echo "identity=$identity" >> "$GITHUB_OUTPUT"
           else
+            [[ $OPERATION == withdraw ]]
             [[ $EXPECTED_OFFER =~ ^[0-9a-f]{64}$ ]]
           fi
 
@@ -130,7 +130,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify receipts and stage the signed record and commands
+      - name: Stage the signed record and any new downloads
         id: sign
         env:
           RELEASE_SOURCE: ${{ needs.source.outputs.identity }}
@@ -171,7 +171,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Require both installation paths on all three platforms
-        if: github.event_name == 'release' || inputs.operation == 'renew'
+        if: github.event_name == 'release'
         run: python3 -B .github/scripts/release_checks.py private "$CANDIDATE"
       - name: Retrieve only the tested downloads
         env:
@@ -179,16 +179,17 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
         run: python3 -B .github/scripts/release_channel.py fetch
       - name: Write immutable downloads and verify their public bytes
+        if: github.event_name == 'release'
         env: &publish
           AWS_ACCESS_KEY_ID: ${{ secrets.DOWNLOAD_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.DOWNLOAD_SECRET_ACCESS_KEY }}
         run: python3 -B .github/scripts/release_channel.py upload
       - name: Require the rehearsal with the final URLs before activation
-        if: github.event_name == 'release' || inputs.operation == 'renew'
+        if: github.event_name == 'release'
         run: python3 -B .github/scripts/release_checks.py public "$CANDIDATE"
       - name: Recheck the release and promote the exact record
         env: *publish
         run: python3 -B .github/scripts/release_channel.py promote
       - name: Confirm the live page and commands on all platforms
-        if: github.event_name == 'release' || inputs.operation == 'renew'
+        if: github.event_name == 'release'
         run: python3 -B .github/scripts/release_checks.py live "$CANDIDATE"

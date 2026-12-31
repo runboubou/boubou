@@ -1,7 +1,6 @@
 """Rehearse the release.yml commands offline. Only aws, gh and HTTPS are simulated. Git, OpenSSL and keys are real."""
 
 import contextlib
-from datetime import datetime, timezone
 from email.message import Message
 import hashlib
 import io
@@ -20,7 +19,7 @@ from urllib.response import addinfourl
 
 import release_channel
 import release_checks
-from release_offer import FILES, ORIGIN, verified
+from release_offer import FILES, ORIGIN, read, verified
 import release_source
 from release_source import REPO, Refused
 from release_store import Bucket, transfer
@@ -36,7 +35,6 @@ BUNDLES = {"MAC": ["BouBou.dmg", "macos-arm64.json"], "WINDOWS": ["BouBou-Setup.
            "LINUX": [*list(FILES.values())[2:], "linux-x64.json", "linux-wrappers.sha256"]}
 STABLE = ("download", "stable.json")
 REPOSITORY = {"id": REPO_ID, "full_name": REPO}
-NOW = int(time.time())
 run, Popen = subprocess.run, subprocess.Popen
 
 
@@ -150,8 +148,6 @@ class ReleaseChannel(unittest.TestCase):
 
     def start(self, number, action="release", *, build="", **values):
         """Run the source, native build and candidate jobs. Return the environment of the publish job."""
-        created = datetime.fromtimestamp(NOW + number * 60, timezone.utc).isoformat()
-        self.gh[f"actions/runs/{number}"] = {"created_at": created}
         env = {**self.base, "GITHUB_RUN_ID": str(number), "BOUBOU_RELEASE_KEY": self.public, "GITHUB_SHA": self.sha}
         stage = {"AWS_ACCESS_KEY_ID": "stage"}
         folder = Path(tempfile.mkdtemp(dir=self.root))
@@ -182,11 +178,8 @@ class ReleaseChannel(unittest.TestCase):
     def publish(self, env, before_promote=lambda: None):
         folder = tempfile.mkdtemp(dir=self.root)
         for script, arguments in PUBLISH:
-            if script == "release_checks":
-                self.assertIn("if: github.event_name == 'release' || inputs.operation == 'renew'\n"
-                              "        run: python3 -B .github/scripts/release_checks.py " + arguments, WORKFLOW)
-                if env.get("OPERATION") == "withdraw":
-                    continue
+            if env.get("OPERATION") == "withdraw" and (script == "release_checks" or arguments == "upload"):
+                continue
             if arguments == "promote":
                 before_promote()
             bucket = "stage" if arguments == "fetch" else "download"
@@ -201,23 +194,34 @@ class ReleaseChannel(unittest.TestCase):
             function(*args, **options)
         self.assertEqual(self.objects.get(STABLE), before)
 
-    def test_release_renew_withdraw_and_fix(self):
+    def test_a_release_stays_available_until_withdrawn_or_replaced(self):
         self.tag("1.2.3")
         first = self.start(1)
         self.assertEqual({bucket for bucket, _ in self.writes}, {"stage"})
         released = self.publish(first)
         self.assertEqual((released["sequence"], released["previous_sha256"], self.writes[-1]), (1, None, STABLE))
-        renewed = self.publish(self.start(2, "renew"))
-        self.assertEqual(renewed, {**released, "sequence": 2, "expires": released["expires"] + 60,
-                                   "previous_sha256": first["CANDIDATE"]})
+        self.gh.clear()  # Installation and withdrawal must work even if the old Release is gone.
+        with patch("time.time", return_value=time.time() + 366 * 86400):
+            current, commands = read(self.objects[STABLE], self.public)
+            saved = self.objects["download", f"commands/{first['CANDIDATE']}.json"]
+            self.assertEqual(current, released)
+            self.assertEqual(verified(saved, self.public), commands)
+        with patch.dict(self.states, private="failure", public="failure", live="failure"):
+            withdrawn = self.publish(self.start(2, "withdraw"))
+        self.assertEqual((withdrawn["sequence"], withdrawn["artifacts"]), (2, {}))
         self.refuses("channel advanced", self.publish, first)
-        self.gh.clear()  # Withdrawal works even after the GitHub Release and its tag are gone.
-        withdrawn = self.publish(self.start(3, "withdraw"))
-        self.assertEqual((withdrawn["sequence"], withdrawn["artifacts"]), (3, {}))
         self.tag("1.2.4")
-        fixed = self.publish(self.start(4))
-        self.assertEqual((fixed["sequence"], fixed["version"]), (4, "1.2.4"))
+        fixed = self.publish(self.start(3))
+        self.assertEqual((fixed["sequence"], fixed["version"]), (3, "1.2.4"))
         self.assertEqual(fixed["withdrawn"], withdrawn["withdrawn"])
+
+    def test_only_explicit_withdrawal_of_the_current_offer_is_allowed(self):
+        self.tag("1.2.3")
+        self.publish(self.start(1))
+        for operation in ("", "renew", "other"):
+            with self.subTest(operation):
+                self.refuses("Explicit withdrawal required", self.start, 2, operation)
+        self.refuses("Review the current record", self.start, 3, "withdraw", EXPECTED_OFFER="0" * 64)
 
     def test_failed_evaluation_never_reaches_the_channel(self):
         self.tag("1.2.3")
@@ -231,36 +235,9 @@ class ReleaseChannel(unittest.TestCase):
         corrupt = {"macos/1.2.3/BouBou.dmg": b"corrupt"}
         self.refuses("Public bytes differ", self.publish, env, lambda: self.cdn.update(corrupt))
         self.cdn.clear()
-        with patch("time.time", return_value=NOW + 31 * 86400):
-            self.refuses("candidate expired", self.publish, env)
-        self.assertEqual(self.publish(env)["sequence"], 1)
-
-    def test_late_revocation_or_expiry_stops_the_final_write(self):
-        self.tag("1.2.3")
-        env = self.start(1)
         with patch.dict(self.states):
             self.refuses("incomplete", self.publish, env, lambda: self.states.update(public="failure"), error=SystemExit)
-
-        def final_lookup():
-            result = release_source.source()
-            now.return_value = NOW + 31 * 86400
-            return result
-
-        with patch("time.time", return_value=NOW) as now:
-            def delay():
-                self.enterContext(patch.object(release_channel, "source", final_lookup))
-
-            self.refuses("candidate expired", self.publish, env, delay)
-
-    def test_renewal_checks_its_new_commands_but_withdrawal_needs_no_machines(self):
-        self.tag("1.2.3")
-        self.publish(self.start(1))
-        renewal = self.start(2, "renew")
-        for phase in ("private", "public"):
-            with self.subTest(phase), patch.dict(self.states, {phase: "failure"}):
-                self.refuses("incomplete", self.publish, renewal, error=SystemExit)
-        with patch.dict(self.states, private="failure", public="failure", live="failure"):
-            self.assertFalse(self.publish(self.start(3, "withdraw"))["artifacts"])
+        self.assertEqual(self.publish(env)["sequence"], 1)
 
     def test_unapproved_windows_files_block_promotion(self):
         self.tag("1.2.3")
@@ -291,41 +268,35 @@ class ReleaseChannel(unittest.TestCase):
         self.assertEqual(self.writes, writes)
         self.refuses("higher product version", self.start, 1)
 
-    def test_key_rotation_preserves_the_old_installers_until_replacement_or_withdrawal(self):
+    def test_key_rotation_verifies_the_previous_record_and_requires_the_new_key(self):
         self.tag("1.2.3")
         self.publish(self.start(1))
         old, retired = self.public, self.private
         self.private, self.public = fixtures.keys()
         self.tag("1.2.4")
         self.refuses("Invalid release signature", self.start, 2)
-        self.refuses("Invalid release signature", self.start, 3, "renew", PREVIOUS_RELEASE_KEY=old)
-        withdrawal = self.start(4, "withdraw", PREVIOUS_RELEASE_KEY=old)
         with patch.object(self, "private", retired):
-            self.refuses("Invalid release signature", self.start, 5, PREVIOUS_RELEASE_KEY=old)
-        self.assertEqual(self.publish(self.start(6, PREVIOUS_RELEASE_KEY=old))["sequence"], 2)
+            self.refuses("Invalid release signature", self.start, 3, PREVIOUS_RELEASE_KEY=old)
+        self.assertEqual(self.publish(self.start(4, PREVIOUS_RELEASE_KEY=old))["sequence"], 2)
         self.refuses("Invalid release signature", verified, self.objects[STABLE], old)
-        self.assertEqual(self.publish(self.start(7, "renew", PREVIOUS_RELEASE_KEY=old))["sequence"], 3)
-        self.refuses("channel advanced", self.publish, withdrawal)
-        self.tag("1.2.5")
-        self.assertEqual(self.publish(self.start(8, PREVIOUS_RELEASE_KEY=old))["sequence"], 4)
 
-    def test_restage_the_same_installers_after_a_concurrent_renewal(self):
+    def test_a_concurrent_withdrawal_requires_a_new_rehearsal_of_the_same_installers(self):
         self.tag("1.2.3")
         self.publish(self.start(1))
-        renewal = self.start(2, "renew")
+        withdrawal = self.start(2, "withdraw")
         self.tag("1.2.4")
         first = self.start(3)
-        self.publish(renewal)
+        self.publish(withdrawal)
         self.refuses("channel advanced", self.publish, first)
         second = self.start(3)
         self.assertNotEqual(second["CANDIDATE"], first["CANDIDATE"])
         self.assertEqual(self.publish(second)["sequence"], 3)
+        self.refuses("channel advanced", self.publish, withdrawal)
 
     def test_only_one_writer_advances_the_channel(self):
-        self.tag("1.2.3")
-        first = self.start(1)
-        for env in (first, None):  # Another writer wins between our read of the origin and our write.
-            env, before = env or self.start(2, "renew"), self.objects.get(STABLE)
+        for run, version in enumerate(("1.2.3", "1.2.4"), 1):
+            self.tag(version)
+            env, before = self.start(run), self.objects.get(STABLE)
             self.rival = b"another record"
             with self.assertRaisesRegex(RuntimeError, "PreconditionFailed"):
                 self.publish(env)
@@ -333,10 +304,6 @@ class ReleaseChannel(unittest.TestCase):
             if before:
                 self.objects[STABLE] = before
             self.publish(env)
-        renew, withdraw = self.start(3, "renew"), self.start(4, "withdraw")
-        self.assertEqual(self.publish(withdraw)["sequence"], 3)
-        self.refuses("channel advanced", self.publish, renew)
-        self.refuses("Review the current record", self.start, 5, "renew", EXPECTED_OFFER=first["CANDIDATE"])
 
 
 if __name__ == "__main__":

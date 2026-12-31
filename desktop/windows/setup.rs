@@ -77,9 +77,7 @@ impl Trouble {
                 "A game is using BouBou. Close the game, then open BouBou Setup again.\n\nNothing was changed."
             }
             Self::Busy => IN_USE,
-            Self::Verify => {
-                "BouBou could not verify this version. Connect to the internet and try again."
-            }
+            Self::Verify => install::VERIFY,
             Self::Elevated => REGULAR,
             Self::Unrecognized => {
                 r"Setup cannot identify %LOCALAPPDATA%\BouBouApp. Close BouBou, rename that folder to keep its files, then run Setup again."
