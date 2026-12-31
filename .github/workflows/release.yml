@@ -104,6 +104,7 @@ jobs:
     secrets:
       STAGE_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
       STAGE_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
+      CUDA_CACHE_KEY: ${{ secrets.CUDA_CACHE_KEY }}
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
