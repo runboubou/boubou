@@ -346,6 +346,8 @@ jobs:
           CUDA_CACHE_KEY: ${{ secrets.CUDA_CACHE_KEY }}
         run: python -B .github/scripts/windows_cuda_cache.py restore
       - name: Build the native workers against the pinned CUDA toolkit
+        id: workers
+        timeout-minutes: 225
         shell: pwsh
         run: |
           . ./.github/scripts/windows_toolchain.ps1
@@ -355,7 +357,9 @@ jobs:
         id: send
         env: *stage
         run: python -B .github/scripts/release_store.py put plan tree policy.json sign.txt
-      - name: Save CUDA objects for subsequent releases
+      # Keep completed compiler outputs even if a later file or the handoff failed.
+      - name: Save CUDA objects for retries and subsequent releases
+        if: ${{ !cancelled() && steps.workers.outcome != 'skipped' }}
         continue-on-error: true
         timeout-minutes: 3
         env: *cuda-cache

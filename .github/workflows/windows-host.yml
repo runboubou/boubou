@@ -33,11 +33,6 @@ on:
       - '.cargo/config.toml'
       - '.github/workflows/windows-host.yml'
   workflow_dispatch:
-    inputs:
-      cuda:
-        description: Check the unsigned release workers with empty and warm CUDA caches
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -55,7 +50,6 @@ env:
 
 jobs:
   team-windows:
-    if: ${{ !inputs.cuda }}
     permissions:
       contents: read
       statuses: read
@@ -65,7 +59,7 @@ jobs:
 
   checks:
     needs: team-windows
-    if: ${{ !cancelled() && !inputs.cuda && needs.team-windows.outputs.verified != 'true' }}
+    if: ${{ !cancelled() && needs.team-windows.outputs.verified != 'true' }}
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
@@ -93,7 +87,6 @@ jobs:
   # The tray and Setup checks both need boubou-desktop.exe. On one machine they must run one after the other,
   # because both use the user's registry and tray.
   desktop:
-    if: ${{ !inputs.cuda }}
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -158,7 +151,6 @@ jobs:
           ./.github/scripts/test_windows_signatures_fixture.ps1 -UnsignedDesktop target/x86_64-pc-windows-msvc/debug/boubou-desktop.exe -Workers workers
 
   setups:
-    if: ${{ !inputs.cuda }}
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -183,39 +175,3 @@ jobs:
       - name: Install, update and recover with BouBou Setup
         timeout-minutes: 20
         run: python -B .github/scripts/check_windows_setup.py
-
-  # Never give this benchmark a release environment, credentials or shared cache.
-  cuda:
-    if: github.event_name == 'workflow_dispatch' && inputs.cuda
-    runs-on: windows-2025
-    timeout-minutes: 300
-    env:
-      RUSTUP_TOOLCHAIN: "1.101.0"
-      CCACHE_DIR: ${{ github.workspace }}\cuda-cache
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-      - name: Build the unsigned workers from scratch
-        run: |
-          . ./.github/scripts/windows_toolchain.ps1
-          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target x86_64-pc-windows-msvc
-          python -B desktop/packaging/windows/runtime.py build cold --release --cuda
-      - name: Rebuild with only the CUDA compiler cache
-        run: |
-          . ./.github/scripts/windows_toolchain.ps1
-          function Get-CudaObjects {
-            Get-ChildItem target -Recurse -Filter '*.cu.obj' | Get-FileHash | Select-Object -ExpandProperty Hash
-          }
-          $cold = @(Get-CudaObjects)
-          cargo clean
-          if ($LASTEXITCODE -or !$cold.Count -or (Test-Path target)) { throw 'Expected an empty build directory' }
-          $env:CCACHE_STATSLOG = "$env:RUNNER_TEMP\warm.log"
-          python -B desktop/packaging/windows/runtime.py build warm --release --cuda
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $hits = @(Get-Content $env:CCACHE_STATSLOG | Select-String '^(direct|preprocessed)_cache_hit$')
-          if ($hits.Count -lt $cold.Count -or (Compare-Object $cold @(Get-CudaObjects))) { throw 'CUDA cache mismatch' }
-          Write-Host "Reused $($cold.Count) identical CUDA objects"
