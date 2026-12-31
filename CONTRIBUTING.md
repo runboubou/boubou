@@ -1,6 +1,7 @@
 # Contributing
 
-Keep each pull request focused on one change. Check existing issues and agree on command, model or audio changes before coding. Include the model card and license for model requests.
+Read the [repository rules](AGENTS.md) and check existing issues before starting.
+Agree on command, model or audio changes before coding. Include the model card and license for model requests.
 
 ## Development
 
@@ -63,11 +64,11 @@ The checks start a temporary API and probe eligible workers without models. Only
 
 ## Pull requests
 
-Describe what changed and why, any change to commands, downloads or privacy,
-and how you tested it. Say which device checks you ran and which you did not.
-Write in English. More conventions are in [AGENTS.md](AGENTS.md).
+Keep each pull request focused on one change. Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
 
-A [trusted maintainer](.github/scripts/trusted_review_gate.py#L13-L18) must approve the latest commit. Trusted maintainers can merge their own branches in this repository after required checks pass.
+A [trusted maintainer](.github/scripts/trusted_review_gate.py#L13-L18) must approve the latest commit.
+Only PRs opened by trusted maintainers from branches in this repository are exempt.
+In either case, required checks must pass and trusted maintainers' requests for changes must be resolved.
 
 ## Releases
 
