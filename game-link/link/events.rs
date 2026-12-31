@@ -150,10 +150,13 @@ impl Binding {
                 let mut session = self.setup.as_ref().unwrap().models.fields();
                 description.write_parameters(&mut session);
                 self.ready = Some(session);
+                if let Some(operation) = &self.operation {
+                    operation.set_phase(Phase::Idle);
+                }
                 if !self.out.configure(&self.load, &self.host, self.state()) {
                     self.ready = None;
                     self.setup = Err(json!({"code":"invalid_request","field":"config"}));
-                    self.activated = false;
+                    self.connection = Connection::Idle;
                 }
                 self.dirty = true;
                 return Ok(());
@@ -168,8 +171,22 @@ impl Binding {
             if let Output::Refused { code, field, .. } = kind
                 && self.ready.is_none()
             {
-                self.setup = Err(json!({"code":code,"field":field}));
-                self.activated = false;
+                self.connection = Connection::Idle;
+                self.voice = Voice::default();
+                // The workers opened, but the initial settings did not apply.
+                // Only a deliberate retry can start another session.
+                match code {
+                    "missing_files" => self.halted = Some(Waiting::MissingFiles),
+                    "busy" | "insufficient_capacity" | "inference_failed" => {
+                        if code == "insufficient_capacity" {
+                            self.check_capacity();
+                        }
+                        if self.setup.is_ok() {
+                            self.halted = Some(Waiting::Failed);
+                        }
+                    }
+                    _ => self.setup = Err(json!({"code":code,"field":field})),
+                }
                 self.dirty = true;
             }
             return Ok(());

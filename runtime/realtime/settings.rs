@@ -53,7 +53,7 @@ impl Detection {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Setting {
     Instructions(Arc<str>),
     StopNote(Option<Arc<str>>),
@@ -74,14 +74,14 @@ enum Setting {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct InputEdit {
     rate: Option<u32>,
     language: Option<Option<String>>,
     detection: Option<Option<DetectionEdit>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct DetectionEdit {
     enable: bool,
     threshold: Option<Option<f32>>,
@@ -177,7 +177,7 @@ impl InputEdit {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Update(Vec<Setting>);
 
 impl TryFrom<Value> for Update {

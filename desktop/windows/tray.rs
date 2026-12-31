@@ -119,12 +119,12 @@ pub(super) fn show(status: Status) {
         Status::Interrupted => return explain(Trouble::Interrupted),
         Status::ModelFailed => return explain(Trouble::Model),
         Status::Standby => Setup::Standby,
-        Status::Checking => Setup::Checking,
+        Status::Checking | Status::Loading => Setup::Checking,
         Status::Download(done, total) => Setup::Downloading { done, total },
         Status::WaitingForMemory => Setup::WaitingForMemory,
         Status::Paused => Setup::Paused,
         Status::MissingFiles => Setup::MissingFiles,
-        Status::Ready | Status::Loading | Status::Connected(_) => Setup::Ready,
+        Status::Ready | Status::Connected(_) => Setup::Ready,
     };
     // A new epoch may prepare different models after an earlier request failed.
     TROUBLE
@@ -873,6 +873,8 @@ mod tests {
             show(Status::WaitingForMemory);
             assert_eq!(problem(), None);
             assert_eq!(setup(), Some(Setup::WaitingForMemory));
+            show(Status::Loading);
+            assert_eq!(setup(), Some(Setup::Checking));
             show(Status::Ready);
             assert_eq!(setup(), Some(Setup::Ready));
         }

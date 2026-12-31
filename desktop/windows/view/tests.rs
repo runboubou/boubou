@@ -57,6 +57,11 @@ fn the_window_shows_each_step_until_nothing_is_left_to_prepare() {
             step("Checking files", keep, Bar::Busy, true, None),
         ),
         (
+            Some(Setup::Checking),
+            Some(State::Preparing),
+            step("Checking files", keep, Bar::Busy, true, None),
+        ),
+        (
             Some(half),
             None,
             Page {
