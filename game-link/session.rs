@@ -95,6 +95,10 @@ impl Host for Live {
         Ok(())
     }
 
+    fn blocks_capture(&self, press: std::time::Instant) -> bool {
+        self.audio.blocks_capture(press)
+    }
+
     fn playing(&self) -> bool {
         self.audio.playing()
     }

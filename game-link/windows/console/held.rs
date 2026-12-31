@@ -402,7 +402,6 @@ impl<H: Hands> Held<H> {
     pub(super) fn accept(&mut self, talk: &mut impl Talk, at: Instant) -> Result<()> {
         self.muted = true;
         self.released = None;
-        log::released(None);
         let after = talk.capture_after().filter(|&end| end > at);
         let Some((start, ceiling)) = self.interval(at, after) else {
             // A new press ends any earlier hold, as an accepted press would.
@@ -515,9 +514,7 @@ impl<H: Hands> Held<H> {
         if let Outcome::Recording(recording) = outcome
             && recording.samples() >= TAP
         {
-            // Nothing else runs during the send, so the press stays current.
-            // `send_recording` checks the permit's revocation itself.
-            if talk.send_recording(recording, || Some(press))? == Delivery::Written {
+            if talk.send_recording(recording)? == Delivery::Written {
                 log::released(self.released);
             } else {
                 trace_unsent("Revoked", self.hands.losses());

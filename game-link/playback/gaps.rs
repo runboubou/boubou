@@ -70,8 +70,6 @@ pub struct Reply {
     /// The least that was queued while more of the reply was to come. For a reply that was
     /// queued whole, its length.
     pub low: usize,
-    /// Device underruns are distinct from an empty queue. Windows does not report them.
-    device_xruns: Option<usize>,
 }
 
 impl std::fmt::Display for Reply {
@@ -83,11 +81,7 @@ impl std::fmt::Display for Reply {
             self.gap / MS,
             self.longest / MS,
             self.low / MS
-        )?;
-        if let Some(xruns) = self.device_xruns {
-            write!(f, " device_xruns={xruns}")?;
-        }
-        Ok(())
+        )
     }
 }
 
@@ -129,7 +123,6 @@ impl Drop for Tail {
 /// only updates counts.
 pub struct Meter {
     replies: VecDeque<Playing>,
-    reports_xruns: bool,
 }
 
 #[derive(Default)]
@@ -163,7 +156,6 @@ impl Default for Meter {
         Self {
             // Rarely grows, and then only on the session's thread.
             replies: VecDeque::with_capacity(16),
-            reports_xruns: false,
         }
     }
 }
@@ -175,9 +167,7 @@ impl Meter {
             return;
         }
         if self.replies.back().is_none_or(|reply| reply.finished) {
-            let mut reply = Playing::default();
-            reply.stats.device_xruns = self.reports_xruns.then_some(0);
-            self.replies.push_back(reply);
+            self.replies.push_back(Playing::default());
         }
         let reply = self.replies.back_mut().expect("an open reply");
         if reply.first.is_none() {
@@ -225,17 +215,6 @@ impl Meter {
             if reply.began {
                 reply.dry += dry;
             }
-        }
-    }
-
-    /// The device got audio too late this often, whatever was queued.
-    #[cfg(test)]
-    fn underran(&mut self, count: usize) {
-        let playing = |reply: &&mut Playing| reply.began && (reply.queued > 0 || !reply.finished);
-        if let Some(reply) = self.replies.iter_mut().find(playing)
-            && let Some(xruns) = &mut reply.stats.device_xruns
-        {
-            *xruns += count;
         }
     }
 
@@ -420,28 +399,5 @@ mod tests {
         meter.played(TICK, 0);
         assert!(matches!(meter.take(), Some(Stats::Reply(_))));
         assert_eq!(meter.take(), None);
-    }
-
-    #[test]
-    fn device_underruns_count_only_during_a_reply() {
-        let mut meter = Meter {
-            reports_xruns: true,
-            ..Meter::default()
-        };
-        meter.underran(5);
-        meter.push(&[1; 2 * TICK]);
-        meter.underran(5);
-        meter.played(TICK, 0);
-        meter.underran(2);
-        meter.finish();
-        meter.played(TICK, 0);
-        meter.underran(5);
-        assert_eq!(
-            lines(&mut meter),
-            [
-                "first",
-                "gaps=0 gap_ms=0 longest_ms=0 low_ms=20 device_xruns=2"
-            ]
-        );
     }
 }

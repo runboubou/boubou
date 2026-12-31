@@ -205,13 +205,9 @@ impl Active {
         {
             return Some(CaptureError::InvalidClock);
         }
-        let endpoint = self
-            .release
-            .map_or(self.deadline, |release| release.at.min(self.deadline));
-        if now
-            .checked_duration_since(endpoint)
-            .is_some_and(|elapsed| elapsed >= DRAIN_WAIT)
-        {
+        if self.release.is_some_and(|release| {
+            release.at < self.deadline && now.duration_since(release.at) >= DRAIN_WAIT
+        }) {
             return Some(CaptureError::DrainExpired);
         }
         None
@@ -447,10 +443,15 @@ impl Hold {
     /// including applying all relevant queued control edges and invalidations.
     /// This poll can return the auto-limit recording, which is consumed once.
     pub fn poll(&mut self, now: Instant) -> Outcome<'_> {
-        if let Some(active) = &self.active
-            && let Some(error) = active.time_error(now, self.processed_through)
-        {
-            self.discard(active.press, Some(error));
+        if let Some(active) = &self.active {
+            if let Some(error) = active.time_error(now, self.processed_through) {
+                self.discard(active.press, Some(error));
+            } else if now.saturating_duration_since(active.deadline) >= DRAIN_WAIT
+                && !self.reached(active.press)
+            {
+                // Apply the limit timeout after feeding already confirmed audio.
+                self.discard(active.press, Some(CaptureError::DrainExpired));
+            }
         }
         if self
             .processed_through

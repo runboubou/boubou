@@ -130,16 +130,12 @@ pub(in crate::windows) trait Holds {
         }
     }
 
-    fn send_recording(
-        &mut self,
-        recording: Recording<'_>,
-        current: impl Fn() -> Option<Press>,
-    ) -> Result<Delivery> {
+    fn send_recording(&mut self, recording: Recording<'_>) -> Result<Delivery> {
         let (press, samples) = recording.into_audio();
         let Some(permit) = self.permit().take_if(|expected| expected.press() == press) else {
             return Ok(Delivery::Discarded);
         };
-        if current() != Some(press) || permit.revoked() {
+        if permit.revoked() {
             return Ok(Delivery::Discarded);
         }
         // A fast microphone clock can yield slightly more than 30 seconds of PCM.
@@ -238,7 +234,11 @@ impl<H: Host> Talk for Talker<'_, H> {
     }
 
     fn press(&mut self) -> Result<bool> {
-        self.game.accept_press(self.host)
+        let accepted = self.game.accept_press(self.host)?;
+        if accepted {
+            super::log::released(None);
+        }
+        Ok(accepted)
     }
 
     fn capture_after(&self) -> Option<Instant> {
@@ -277,15 +277,22 @@ pub(in crate::windows) struct FakeSink {
     pub(in crate::windows) writes: Vec<usize>,
     pub(in crate::windows) pending: usize,
     pub(in crate::windows) dropped: usize,
-    pub(in crate::windows) instant: bool,
+    pub(in crate::windows) play_on_look: bool,
     pub(in crate::windows) lost: bool,
     pub(in crate::windows) capture_after: Option<Instant>,
-    /// Hears audio as it plays: at once if `instant`, or when the test plays it.
     pub(in crate::windows) meter: Meter,
 }
 
 #[cfg(test)]
 impl Sink for FakeSink {
+    fn look(&mut self, _now: Instant) -> bool {
+        // Simulate a device callback between checking the stream and reading its depth.
+        if self.play_on_look {
+            self.meter.played(std::mem::take(&mut self.pending), 0);
+        }
+        false
+    }
+
     fn capture_after(&self) -> Option<Instant> {
         self.capture_after
     }
@@ -296,11 +303,7 @@ impl Sink for FakeSink {
         self.writes.push(pcm.len());
         self.dropped = 0;
         self.meter.push(pcm);
-        if self.instant {
-            self.meter.played(pcm.len(), 0);
-        } else {
-            self.pending += pcm.len();
-        }
+        self.pending += pcm.len();
         Ok(())
     }
 

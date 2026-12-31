@@ -202,12 +202,7 @@ fn an_unavailable_speaker_stops_synthesis_but_keeps_the_complete_answer() {
     };
     voice.send(ResultPart::Pcm(vec![1; 480]));
     c.step();
-    c.player.reports.push(Playback {
-        item: c.player.items[0].item.clone(),
-        rate: 24000,
-        samples: 0,
-        status: DeliveryStatus::TextOnly,
-    });
+    c.player.silent = true;
     let mail = c.step();
     assert!(
         !mail["records"]
@@ -217,7 +212,6 @@ fn an_unavailable_speaker_stops_synthesis_but_keeps_the_complete_answer() {
             .any(|r| r["type"] == "playback")
     );
     assert!(voice.cancelled());
-    c.player.items.clear();
     voice.send(ResultPart::Failed);
     generate.send(ResultPart::Text(" sentence.".into()));
     generate.send(ResultPart::Finished(Decoded::Stop));

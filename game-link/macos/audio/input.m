@@ -93,20 +93,35 @@ static bool observeChanges(void) {
     return listening;
 }
 
+// GLFW places fullscreen games just above the menu. Ordinary status
+// windows use this level too, so check window alpha and exact display bounds.
+static bool fullscreen(NSDictionary *window) {
+    NSDictionary *bounds = window[(__bridge NSString *)kCGWindowBounds];
+    CGRect frame;
+    if (!bounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &frame) ||
+        [window[(__bridge NSString *)kCGWindowAlpha] doubleValue] != 1) return false;
+    CGDirectDisplayID display;
+    uint32_t count;
+    return CGGetDisplaysWithRect(frame, 1, &display, &count) == kCGErrorSuccess &&
+        count == 1 && CGRectEqualToRect(frame, CGDisplayBounds(display));
+}
+
 // AppKit's activation snapshot can lag while its main loop is busy. Require the
-// Window Server's frontmost normal window to agree. No window names or images.
-static bool ownsWindow(pid_t process) {
-    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+// Window Server to agree. No window names or images.
+static bool ownsWindow(NSArray *windows, pid_t process) {
     for (NSDictionary *window in windows) {
-        if ([window[(__bridge NSString *)kCGWindowLayer] intValue] == 0)
+        int layer = [window[(__bridge NSString *)kCGWindowLayer] intValue];
+        if (layer == NSNormalWindowLevel || (layer == NSMainMenuWindowLevel + 1 && fullscreen(window)))
             return [window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == process;
     }
     return false;
 }
 
 static bool verifiedWindow(NSRunningApplication *app, NSString *identifier, const char *program, const char *pin) {
-    return app.active && verified(app, identifier, program, pin) && ownsWindow(app.processIdentifier);
+    if (!app.active || !verified(app, identifier, program, pin)) return false;
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    return ownsWindow(windows, app.processIdentifier);
 }
 
 bool bou_input_available(const char *bundle, const char *program, const char *pin) {

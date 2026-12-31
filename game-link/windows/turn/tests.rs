@@ -99,24 +99,32 @@ fn a_text_only_reply_reports_why_it_was_silent() {
 
 #[test]
 fn first_audio_is_timed_once_from_the_latest_release() {
-    use crate::windows::log::{released, tests::logged};
+    use crate::windows::log::{self, tests::logged};
     let events = logged("first-audio", || {
         let mut queue = Queue::default();
         let mut sink = FakeSink {
-            instant: true,
+            play_on_look: true,
             ..FakeSink::default()
         };
         let start = Instant::now();
-        released(Some(start));
-        for offset in [400, 800] {
+        let mut play = |request, alone, ms| {
+            log::audio(request, alone);
             queue.push("a", vec![1000; 4800]);
             queue.finish();
-            for _ in 0..2 {
+            for offset in [ms, ms + 100] {
                 queue
                     .refill(&mut sink, start + Duration::from_millis(offset))
                     .unwrap();
             }
-        }
+            assert_eq!(queue.take_due().len(), 1);
+        };
+        log::released(Some(start));
+        play(1, true, 0);
+        log::answering(1);
+        play(1, false, 150);
+        log::answering(2);
+        play(2, true, 300);
+        play(3, true, 700);
     });
     assert_eq!(events, ["first_audio_ms=400"]);
 }

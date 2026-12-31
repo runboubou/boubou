@@ -116,7 +116,9 @@ struct Player {
     items: VecDeque<Playback>,
     reports: Vec<Playback>,
     full: bool,
+    silent: bool,
     heard: u64,
+    last_sound: Option<Instant>,
     cuts: usize,
 }
 
@@ -129,7 +131,9 @@ impl Player {
             items: VecDeque::new(),
             reports: Vec::new(),
             full: false,
+            silent: false,
             heard: 0,
+            last_sound: None,
             cuts: 0,
         }
     }
@@ -144,6 +148,17 @@ impl Host for Player {
         &self.session
     }
     fn check(&mut self) -> Result<Vec<Playback>> {
+        if self.silent {
+            self.reports
+                .extend(self.items.drain(..).map(|item| Playback {
+                    status: DeliveryStatus::TextOnly,
+                    samples: 0,
+                    ..item
+                }));
+        }
+        if self.reports.iter().any(|report| report.samples > 0) {
+            self.last_sound = Some(Instant::now());
+        }
         Ok(std::mem::take(&mut self.reports))
     }
     fn silence(&mut self) -> Result<Vec<Playback>> {
@@ -173,11 +188,16 @@ impl Host for Player {
         Ok(())
     }
     fn finish(&mut self, item: &str) -> Result<()> {
-        assert_eq!(self.items.back().unwrap().item, item);
+        if !self.silent {
+            assert_eq!(self.items.back().unwrap().item, item);
+        }
         Ok(())
     }
     fn playing(&self) -> bool {
-        !self.items.is_empty()
+        self.items.iter().map(|item| item.samples).sum::<u64>() > self.heard
+    }
+    fn blocks_capture(&self, press: Instant) -> bool {
+        !self.items.is_empty() || self.last_sound.is_some_and(|end| press <= end)
     }
     fn full(&self) -> bool {
         self.full

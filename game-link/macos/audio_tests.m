@@ -24,6 +24,22 @@ static void checkLauncherIdentity(void) {
     require(!signedIdentity(bundle, @"other", "Game", pin), "accepted another signed bundle");
 }
 
+static void checkGameWindow(void) {
+    NSDictionary *normal = @{(__bridge NSString *)kCGWindowLayer: @0, (__bridge NSString *)kCGWindowOwnerPID: @42};
+    CGRect display = CGDisplayBounds(CGMainDisplayID());
+    NSMutableDictionary *game = [@{(__bridge NSString *)kCGWindowLayer: @(NSMainMenuWindowLevel + 1),
+        (__bridge NSString *)kCGWindowOwnerPID: @7, (__bridge NSString *)kCGWindowAlpha: @1,
+        (__bridge NSString *)kCGWindowBounds: CFBridgingRelease(CGRectCreateDictionaryRepresentation(display))} mutableCopy];
+    NSArray *windows = @[game, normal];
+    require(ownsWindow(windows, 7), "ignored a fullscreen GLFW game");
+    require(!ownsWindow(windows, 42), "accepted the window behind a fullscreen game");
+    game[(__bridge NSString *)kCGWindowAlpha] = @0;
+    require(!ownsWindow(windows, 7), "accepted a transparent window");
+    game[(__bridge NSString *)kCGWindowAlpha] = @1;
+    game[(__bridge NSString *)kCGWindowBounds] = CFBridgingRelease(CGRectCreateDictionaryRepresentation(CGRectInset(display, 1, 1)));
+    require(!ownsWindow(windows, 7) && ownsWindow(windows, 42), "a status window displaced the normal window");
+}
+
 static void waitFor(double seconds) {
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
 }
@@ -68,6 +84,7 @@ static void releaseAfterGap(bool gap, size_t limit) {
 int main(void) {
     @autoreleasepool {
         checkLauncherIdentity();
+        checkGameWindow();
         releaseAfterGap(false, 960);
         releaseAfterGap(true, 960);
         releaseAfterGap(false, 500); // The second packet crosses the cap. The third is too late.

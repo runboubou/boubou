@@ -8,21 +8,16 @@ use requests::Kind;
 pub(super) struct Deferred {
     item: String,
     rate: u32,
-    first: bool,
     pub pcm: Vec<i16>,
 }
 
 impl Binding {
-    /// A gap between chunks does not release the speaker. A deferred first
-    /// chunk is the only tracked item that has never reached the device.
-    pub(super) fn has_device_audio(&self) -> bool {
-        let waiting = self.requests.deferred.as_ref().is_some_and(|d| d.first);
-        self.requests.audio.len() > usize::from(waiting)
-    }
-
     pub(super) fn flush_audio(&mut self, host: &mut impl Host) -> Result<()> {
         if let Some(chunk) = self.requests.deferred.take() {
             host.play(&chunk.item, chunk.pcm, chunk.rate)?;
+            // Resolve a missing speaker before matching another press this tick.
+            let reports = host.check()?;
+            self.playback(host, reports, false)?;
         }
         Ok(())
     }
@@ -66,9 +61,6 @@ impl Binding {
             let Some(request) = self.requests.audio.remove(&report.item) else {
                 continue;
             };
-            if report.samples > 0 {
-                self.voice.last_sound = Some(Instant::now());
-            }
             self.playback = match report.status {
                 DeliveryStatus::Failed | DeliveryStatus::TextOnly => "unavailable",
                 DeliveryStatus::Completed | DeliveryStatus::Interrupted => "available",
@@ -264,13 +256,14 @@ impl Binding {
                         self.requests.deferred = Some(Deferred {
                             item: item_id.clone(),
                             rate,
-                            first,
                             pcm,
                         });
                     } else {
                         host.play(&item_id, pcm, rate)?;
                     }
                     if first {
+                        #[cfg(any(windows, all(test, target_os = "linux")))]
+                        crate::windows::log::audio(seq, self.requests.audio.len() == 1);
                         host.session().send(
                             None,
                             Command::Playback {

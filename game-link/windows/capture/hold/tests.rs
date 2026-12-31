@@ -970,7 +970,7 @@ fn thirty_second_limit_preserves_converter_output_under_bounded_drift() {
                 ..Script::default()
             };
             let prefix = &recording.samples[..count.min(MAX_TURN_SAMPLES)];
-            runner.send_recording(recording, || Some(PRESS)).unwrap();
+            runner.send_recording(recording).unwrap();
             assert_eq!(runner.recordings[0].len(), prefix.len());
             assert!(runner.recordings[0] == prefix);
         }

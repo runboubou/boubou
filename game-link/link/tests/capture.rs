@@ -34,6 +34,26 @@ fn queued_speech_waits_for_capture_and_playback_refuses_an_overlapping_hold() {
 }
 
 #[test]
+fn deferred_speech_without_a_speaker_does_not_block_the_next_press() {
+    let mut c = Client::open(json!({"stt":STT,"tts":TTS,"interrupt_response":false}));
+    c.player.silent = true;
+    c.arm();
+    c.hold(1, 20);
+    c.send(json!({"seq":2,"type":"reply","response":{"conversation":"none","say":"Hello."}}));
+    let (voice, Work::Speak(..)) = c.player.job() else {
+        panic!()
+    };
+    voice.send(ResultPart::Pcm(vec![1; 1024]));
+    c.step();
+    c.write(&[c.report(3, 230, 320)]);
+    c.transcribe("Wait.");
+    let edge = c.sample.unwrap().before + Duration::from_millis(290);
+    c.game.claim_talk_key(Some(edge), edge, None).unwrap();
+    assert!(c.game.accept_press(&mut c.player).unwrap());
+    assert!(voice.cancelled());
+}
+
+#[test]
 fn queued_audio_submitted_during_capture_waits_for_release() {
     for interrupt in [true, false] {
         let mut c = Client::open(json!({"stt":STT,"tts":TTS,"interrupt_response":interrupt}));
@@ -84,12 +104,11 @@ fn an_open_audio_item_is_still_in_use_between_chunks() {
     let edge = c.sample.unwrap().before + Duration::from_millis(90);
     c.game.claim_talk_key(Some(edge), edge, None).unwrap();
     // The speaker drained its samples but cannot report a still-open item.
-    let open = c.player.items.pop_front().unwrap();
+    c.player.heard = 2400;
     assert!(!c.player.playing());
     assert!(!c.game.accept_press(&mut c.player).unwrap());
     assert_eq!(record(&c.step(), 2, "done")["field"], "playback");
     assert!(!voice.cancelled());
-    c.player.items.push_back(open);
     voice.send(ResultPart::Pcm(vec![1; 2400]));
     voice.send(ResultPart::Spoken);
     assert_eq!(record(&c.step(), 1, "done")["status"], "completed");
@@ -232,7 +251,7 @@ fn a_non_interrupting_press_must_start_after_playback() {
         c.arm();
         let at = |ms| c.sample.unwrap().before + Duration::from_millis(ms);
         let (end, lo, hi) = (at(60), at(native_up), at(70));
-        c.game.binding.as_mut().unwrap().voice.last_sound = Some(end);
+        c.player.last_sound = Some(end);
         c.send(c.report(1, game_up, 110));
         c.game.claim_talk_key(Some(lo), hi, None).unwrap();
         assert_eq!(c.game.accept_press(&mut c.player).unwrap(), accepted);
