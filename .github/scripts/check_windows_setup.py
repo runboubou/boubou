@@ -29,6 +29,7 @@ kernel32.TerminateJobObject.argtypes = [smoke.wintypes.HANDLE, smoke.wintypes.UI
 RECOVERY = "BouBouRecovery"
 # desktop/windows/setup.rs
 DONE, GAME, BUSY, UNCHANGED, WENT_BACK, REMOVED, UNFINISHED, UNRECOGNIZED = 0, 1, 2, 3, 4, 5, 6, 9
+UNAVAILABLE = 10
 UNINSTALL_UNRECOGNIZED = 8  # desktop/windows/uninstall.rs
 BROKEN = "0.0.12-boubouproof"
 # Existing files must survive an update or rollback.
@@ -75,8 +76,8 @@ class Machine:
     def owner(self):
         return smoke.user32.FindWindowW(smoke.CLASS, None)
 
-    def setup(self, path, expected):
-        code = subprocess.run([path, "--silent"], env=self.env, timeout=150).returncode
+    def setup(self, path, expected, cwd=None):
+        code = subprocess.run([path, "--silent"], env=self.env, cwd=cwd, timeout=150).returncode
         if code != expected:
             log = self.data / "setup.log"
             print(log.read_text(encoding="utf-8", errors="replace") if log.exists() else "No log",
@@ -146,6 +147,24 @@ class Machine:
 
 def check(machine, a, b, broken, scratch):
     old, new = pair.VERSIONS
+
+    def trial():
+        # Setup has restored the guarded uninstall entry before the trial.
+        version = smoke.value(UNINSTALL, "DisplayVersion")
+        command = smoke.value(UNINSTALL, "UninstallString")
+        return version and version[0] == new.split("-")[0] and command and APP in command[0]
+
+    def withdraw():
+        marker = b.with_suffix(".withdrawn")
+        with subprocess.Popen([b, "--silent"], env=machine.env) as process:
+            try:
+                smoke.wait(lambda: trial() or process.poll() is not None, "the new trial", 90)
+                require(process.poll() is None, "Setup exited before withdrawal")
+                marker.touch()
+                require(process.wait(timeout=90) == UNAVAILABLE, "Setup accepted a withdrawn release")
+            finally:
+                marker.unlink(missing_ok=True)
+
     for name in PLAYER:
         proof = machine.data / name
         proof.parent.mkdir(parents=True, exist_ok=True)
@@ -164,6 +183,9 @@ def check(machine, a, b, broken, scratch):
             "Refusal started a recovery")
     require((saved / "Update.exe").read_bytes() == b"keep", "Setup changed an unrecognized installation")
 
+    withdraw()
+    require(machine.installed() is None and not machine.owner(), "A withdrawn first install ran")
+    machine.no_terminal("after withdrawal")
     machine.setup(broken, REMOVED)
     require(machine.installed() is None and smoke.value(UNINSTALL, "DisplayVersion") is None,
             "Setup kept a first version that does not start")
@@ -171,8 +193,10 @@ def check(machine, a, b, broken, scratch):
             "Setup left a log of Velopack")
     machine.untouched("after a first version that does not start")
     machine.no_terminal("after a first version that does not start")
-    machine.setup(a, DONE)
-    machine.settled(old, "after the first install")
+    # The tray must not keep the caller's working directory open.
+    with TemporaryDirectory(dir=scratch) as downloads:
+        machine.setup(a, DONE, cwd=downloads)
+        machine.settled(old, "after the first install")
     machine.quit()
 
     # A cut after the hook can leave the files and shortcut without an Installed apps entry.
@@ -215,6 +239,12 @@ def check(machine, a, b, broken, scratch):
     for missing in (machine.exe.with_name(LAUNCHER), machine.root / "Update.exe"):
         missing.unlink()
         if missing.name == LAUNCHER:
+            machine.terminal.unlink()
+            withdraw()
+            require(machine.installed() == old and not machine.terminal.exists(),
+                    "A withdrawn release supplied the missing launcher")
+            smoke.wait(machine.owner, "the damaged previous version to reopen")
+            machine.quit()
             machine.cut(a, machine.previous.exists, None, "during a repair with no launcher")
         machine.setup(a, DONE)
         machine.settled(old, f"after repairing {missing.name}")
@@ -252,12 +282,8 @@ def check(machine, a, b, broken, scratch):
     require(subprocess.run(command, env=machine.env, timeout=60).returncode == 0, "Recovery failed")
     machine.settled(old, "after a cut before the new version was there")
 
-    # Stop during the trial, after Setup has restored the guarded uninstall entry.
-    def trial():
-        version = smoke.value(UNINSTALL, "DisplayVersion")
-        command = smoke.value(UNINSTALL, "UninstallString")
-        return version and version[0] == new.split("-")[0] and command and APP in command[0]
-
+    withdraw()
+    machine.settled(old, "after withdrawal during the update trial")
     machine.cut(b, trial, new, "after the new version was there")
     refused = subprocess.run([machine.exe, "--uninstall", "--silent"], env=machine.env, timeout=25)
     require(refused.returncode and machine.previous.exists() and machine.installed() == new,

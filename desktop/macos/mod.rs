@@ -117,21 +117,12 @@ mod menu {
         menu
     }
 
-    fn retry(actions: &mpsc::Receiver<Command>) -> bool {
-        // Claiming the mailbox can fail before the host reads a saved Pause.
-        matches!(
-            actions
-                .iter()
-                .find(|a| matches!(a, Command::Start | Command::Quit)),
-            Some(Command::Start)
-        )
-    }
-
     struct Desktop {
         navigation: Navigation,
         display: Arc<Mutex<State>>,
         activity: Host,
         commands: mpsc::Sender<Command>,
+        restart: Option<mpsc::Sender<()>>,
         background: Option<Background>,
         installed: Option<install::Installed>,
         stopped: bool,
@@ -139,6 +130,43 @@ mod menu {
     }
 
     impl Desktop {
+        fn new(installed: Option<install::Installed>) -> (Self, mpsc::Receiver<Command>) {
+            let (commands, receive) = mpsc::channel();
+            let app = Self {
+                installed,
+                navigation: Navigation::default(),
+                display: Arc::new(Mutex::new(State {
+                    display: Ok(Status::Standby),
+                    retries: Vec::new(),
+                })),
+                activity: Host::default(),
+                commands,
+                restart: None,
+                background: None,
+                stopped: false,
+                closed: false,
+            };
+            (app, receive)
+        }
+
+        fn retry_host(&self, paused: bool) {
+            let mut state = self.display.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.display.is_err()
+                && let Some(restart) = &self.restart
+            {
+                // A failure after the claim may already have consumed the saved Pause.
+                if paused {
+                    let _ = self.commands.send(Command::Pause);
+                }
+                state.display = Ok(if paused {
+                    Status::Paused
+                } else {
+                    Status::Standby
+                });
+                let _ = restart.send(());
+            }
+        }
+
         fn start(&mut self, receive: mpsc::Receiver<Command>) {
             let display = self.display.clone();
             let publish = move |value| {
@@ -156,6 +184,9 @@ mod menu {
                 let _ = self.commands.send(Command::Pause);
                 publish(Ok(Status::Paused));
             }
+            // A failed claim may leave Pause unread. Wait for Retry without draining game commands.
+            let (restart, retries) = mpsc::channel();
+            self.restart = Some(restart);
             let runtime = Arc::new(boubou_runtime::Runtime::desktop(&root));
             self.activity = runtime.activity.clone();
             self.background = Some(Background::start(move |stopped| {
@@ -169,7 +200,7 @@ mod menu {
                     });
                     while host::run(&runtime, &receive, |status| publish(Ok(status))).is_err() {
                         publish(Err("Game Link stopped"));
-                        if !retry(&receive) {
+                        if retries.recv().is_err() {
                             break;
                         }
                     }
@@ -236,7 +267,8 @@ mod menu {
             // destination, copied before this call returns.
             unsafe {
                 match action {
-                    Action::PauseGame | Action::ResumeGame | Action::Retry(0) => {
+                    Action::Retry(0) => self.retry_host(bou_paused()),
+                    Action::PauseGame | Action::ResumeGame => {
                         let pause = matches!(action, Action::PauseGame);
                         if self
                             .commands
@@ -300,6 +332,7 @@ mod menu {
 
         fn shutdown(&mut self) {
             if let Some(background) = self.background.take() {
+                self.restart = None;
                 let _ = self.commands.send(Command::Quit);
                 self.stopped = background.stop(boubou_server::SHUTDOWN_WAIT);
             }
@@ -333,20 +366,7 @@ mod menu {
         };
         // SAFETY: run once before launching any threads.
         unsafe { bou_prepare() };
-        let (commands, receive) = mpsc::channel();
-        let mut app = Desktop {
-            installed: Some(installed),
-            navigation: Navigation::default(),
-            display: Arc::new(Mutex::new(State {
-                display: Ok(Status::Standby),
-                retries: Vec::new(),
-            })),
-            activity: Host::default(),
-            commands,
-            background: None,
-            stopped: false,
-            closed: false,
-        };
+        let (mut app, receive) = Desktop::new(Some(installed));
         app.start(receive);
         macos::run(&mut app, false);
         app.shutdown();
@@ -403,26 +423,13 @@ mod menu {
 
     #[test]
     fn retry_follows_the_failed_binding_while_a_different_game_is_playing() {
-        let (commands, receive) = mpsc::channel();
-        let display = Arc::new(Mutex::new(State {
-            display: Ok(Status::Standby),
-            retries: vec![],
-        }));
-        let activity = Host::default();
-        let game = activity
+        let (mut app, receive) = Desktop::new(None);
+        let display = app.display.clone();
+        let game = app
+            .activity
             .admit(boubou_runtime::activity::Source::Game, Some("Game".into()))
             .unwrap();
         game.set_connected(true);
-        let mut app = Desktop {
-            installed: None,
-            navigation: Navigation::default(),
-            display: display.clone(),
-            activity,
-            commands,
-            background: None,
-            stopped: false,
-            closed: false,
-        };
         let publish = |status| display.lock().unwrap().publish(status);
         publish(Ok(Status::Retries(vec![
             (2, "Mod".into()),
@@ -447,20 +454,36 @@ mod menu {
     }
 
     #[test]
-    fn an_unread_pause_does_not_disable_retry_or_quit() {
-        let (tx, rx) = mpsc::channel();
-        for action in [
-            Command::Pause,
-            Command::Start,
-            Command::Pause,
-            Command::Quit,
-        ] {
-            tx.send(action).unwrap();
+    fn retrying_the_host_preserves_pause_and_only_wakes_one_attempt() {
+        let (mut app, game) = Desktop::new(None);
+        let (restart, attempts) = mpsc::channel();
+        app.restart = Some(restart);
+        app.background = Some(Background::start(|_| {}));
+        for (saved, unread) in [(true, true), (true, false), (false, false)] {
+            if unread {
+                app.commands.send(Command::Pause).unwrap();
+            }
+            app.display
+                .lock()
+                .unwrap()
+                .publish(Err("Game Link stopped"));
+            app.retry_host(saved);
+            app.retry_host(saved);
+            assert_eq!(attempts.try_iter().count(), 1);
+            assert_eq!(
+                matches!(app.display.lock().unwrap().display, Ok(Status::Paused)),
+                saved
+            );
+            let pending: Vec<_> = game.try_iter().collect();
+            assert_eq!(!pending.is_empty(), saved);
+            assert!(pending.iter().all(|c| matches!(c, Command::Pause)));
         }
-        drop(tx);
-        assert!(retry(&rx));
-        assert!(!retry(&rx));
-        assert!(!retry(&rx));
+        app.shutdown();
+        assert!(matches!(game.try_recv(), Ok(Command::Quit)));
+        assert!(matches!(
+            attempts.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

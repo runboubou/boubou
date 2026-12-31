@@ -11,11 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APP,
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
+    SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_APP,
 };
 
 /// Tests, Setup and a second launch find the owner by this window class.
 pub(super) const CLASS: &str = "BouBou.Desktop";
+/// A second launch asks the owner to show itself.
+pub(super) const REVEAL: u32 = WM_APP + 2;
 /// Setup asks the owner to quit. It answers `LEAVING`, or stays: `BUSY` for other work, 0 for a
 /// game. An older Setup takes every answer but `LEAVING` for a game.
 pub(super) const LEAVE: u32 = WM_APP + 3;
@@ -127,7 +130,7 @@ impl Owner {
             match Self::claim(folder) {
                 Ok(Some(owner)) => return Ok(owner),
                 Ok(None) => {
-                    if let Some(taken) = ask_to_leave().and_then(refusal) {
+                    if let Some(taken) = ask(LEAVE).and_then(refusal) {
                         return Err(taken);
                     }
                     if Instant::now() >= deadline {
@@ -141,17 +144,33 @@ impl Owner {
     }
 }
 
-/// Asks a running desktop to quit. `None` if none answers.
-fn ask_to_leave() -> Option<isize> {
-    let class = wide(CLASS);
+/// Only a live owner's reply counts. A post can succeed during destruction, and without
+/// SMTO_ERRORONEXIT a window that vanished can look like a game refusing to leave.
+pub(super) fn ask(message: u32) -> Option<isize> {
     let mut answer = 0;
-    // SAFETY: the class name is NUL-terminated, and `answer` is writable. Both outlive the calls.
+    // SAFETY: the class name is NUL-terminated, and both outputs outlive the calls.
     let answered = unsafe {
-        let window = FindWindowW(class.as_ptr(), ptr::null());
-        !window.is_null()
-            && SendMessageTimeoutW(window, LEAVE, 0, 0, SMTO_ABORTIFHUNG, 5000, &mut answer) != 0
+        let window = FindWindowW(wide(CLASS).as_ptr(), ptr::null());
+        if window.is_null() {
+            return None;
+        }
+        if message == REVEAL {
+            // Hand the foreground to the owner so the menu closes on an outside click.
+            let mut owner = 0;
+            GetWindowThreadProcessId(window, &mut owner);
+            AllowSetForegroundWindow(owner);
+        }
+        SendMessageTimeoutW(
+            window,
+            message,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            5000,
+            &mut answer,
+        )
     };
-    answered.then_some(answer as isize)
+    (answered != 0).then_some(answer as isize)
 }
 
 /// Why the desktop stays, or `None` if it is leaving.

@@ -371,15 +371,16 @@ mod tests {
         assert!(selected(&base, "current", None).is_err());
         symlink("../mine", base.join("previous"))?;
         assert!(selected(&base, "previous", None).is_err());
-        drop(owner);
+        // A parallel test's child can retain either descriptor until exec.
+        owner.unlock()?;
         let launching = File::open(&base)?;
         launching.try_lock_shared()?;
         let release = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(40));
-            drop(launching);
+            launching.unlock()
         });
         let _next = writer(home.path(), false)?;
-        release.join().unwrap();
+        release.join().unwrap()?;
         assert_eq!(fs::read(foreign.join("proof"))?, b"keep");
         Ok(())
     }

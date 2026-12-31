@@ -222,14 +222,19 @@ mod tests {
                 .map(|item| item.split_once("</string>").unwrap().0)
                 .collect()
         } else {
-            include_str!("service/boubou.service")
+            include_str!("service/boubou-offline.service")
                 .lines()
                 .find_map(|line| line.strip_prefix("ExecStart="))
                 .unwrap()
                 .split_whitespace()
                 .collect()
         };
-        assert!(line[0].ends_with("/boubou"), "{line:?}");
+        let program = if cfg!(target_os = "macos") {
+            "/Users/USER/.local/bin/boubou"
+        } else {
+            "%h/.local/opt/boubou/boubou"
+        };
+        assert_eq!(line[0], program);
         let cli = Cli::try_parse_from(&line).unwrap();
         let Some(Action::Serve(serve)) = cli.command else {
             panic!("{line:?}")

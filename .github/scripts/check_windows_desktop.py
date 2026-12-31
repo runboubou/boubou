@@ -544,8 +544,8 @@ def check(exe, data):
     if command is None or command[1] != winreg.REG_SZ or \
             os.path.normcase(command[0]) != os.path.normcase(f'"{exe}" --background'):
         raise AssertionError(f"The first launch must start this executable with Windows: {command}")
-    if value(OWN, OFFERED) is None:
-        raise AssertionError("The first launch must remember that it turned Start with Windows on")
+    if value(OWN, OFFERED) != command:
+        raise AssertionError("The first launch must remember its exact Start with Windows command")
     # Otherwise Windows reports 96 DPI sizes and stretches the icon.
     awareness = user32.GetAwarenessFromDpiAwarenessContext(user32.GetWindowDpiAwarenessContext(window))
     if awareness != DPI_AWARENESS_SYSTEM_AWARE:

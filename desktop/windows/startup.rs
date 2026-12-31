@@ -15,10 +15,9 @@ use windows_sys::Win32::{
         ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
     },
     System::Registry::{
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_ROUTINE_FLAGS, REG_SZ, RRF_NOEXPAND,
-        RRF_RT_ANY, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW,
-        RegDeleteKeyW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW,
-        RegSetKeyValueW,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_ROUTINE_FLAGS, REG_SZ, RRF_NOEXPAND, RRF_RT_ANY,
+        RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW,
+        RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetKeyValueW,
     },
 };
 
@@ -26,7 +25,7 @@ use windows_sys::Win32::{
 const NAME: &str = "BouBou";
 /// Windows starts BouBou with this alone, and so does Setup if nobody asked. No window opens then.
 pub(super) const BACKGROUND: &str = "--background";
-/// Set once the first launch has turned Start with Windows on.
+/// The last command offered. Only that exact entry may follow a moved copy.
 pub(super) const OFFERED: &str = "StartWithWindowsOffered";
 
 /// Where the choice lives, relative to `HKEY_CURRENT_USER`.
@@ -92,19 +91,24 @@ pub(super) fn command() -> io::Result<String> {
 /// Returns whether to introduce the tray icon on this launch.
 pub(super) fn launch(keys: &Keys, command: &str) -> io::Result<bool> {
     let _lock = keys.lock_run()?;
-    let first = read(&keys.own, OFFERED, RRF_RT_ANY)?.is_none();
-    if first {
-        // Remember the offer before making it: if this fails, no later launch can repeat it.
-        write(&keys.own, OFFERED, REG_DWORD, &1u32.to_ne_bytes())?;
+    let previous = read(&keys.own, OFFERED, RRF_RT_REG_SZ | RRF_NOEXPAND)?;
+    if let Some(previous) = previous {
+        if previous != bytes(command) && runs(keys, &previous)? {
+            set_run(keys, command)?;
+        }
+        Ok(false)
+    } else {
+        // A name already in use still counts as an offer. Never retry it at login.
+        write_text(&keys.own, OFFERED, command)?;
+        if vacant(keys)? {
+            write_text(&keys.run, NAME, command)?;
+        }
+        Ok(true)
     }
-    if first || read(&keys.run, NAME, RRF_RT_REG_SZ)?.is_some() {
-        set_run(keys, command)?;
-    }
-    Ok(first)
 }
 
 pub(super) fn state(keys: &Keys) -> io::Result<Startup> {
-    if read(&keys.run, NAME, RRF_RT_REG_SZ)?.is_none() {
+    if !runs(keys, &bytes(command()?))? {
         return Ok(Startup::Off);
     }
     // Startup apps keeps a flag byte first: odd when the person turned the entry off.
@@ -116,27 +120,36 @@ pub(super) fn state(keys: &Keys) -> io::Result<Startup> {
 
 pub(super) fn turn_on(keys: &Keys, command: &str) -> io::Result<()> {
     let _lock = keys.lock_run()?;
+    if !vacant(keys)? && !runs(keys, &bytes(command))? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     set_run(keys, command)
 }
 
 pub(super) fn turn_off(keys: &Keys) -> io::Result<()> {
-    let _lock = keys.lock_run()?;
-    delete_run(keys)
+    remove_if_current(keys, &command()?)
+}
+
+fn vacant(keys: &Keys) -> io::Result<bool> {
+    Ok(read(&keys.run, NAME, RRF_RT_ANY | RRF_NOEXPAND)?.is_none())
 }
 
 fn set_run(keys: &Keys, command: &str) -> io::Result<()> {
-    write_text(&keys.run, NAME, command)
+    // If the move fails, keep the old command so the next launch can retry it.
+    write_text(&keys.run, NAME, command)?;
+    write_text(&keys.own, OFFERED, command)
 }
 
-fn delete_run(keys: &Keys) -> io::Result<()> {
-    delete(&keys.run, NAME)
+fn bytes(text: impl AsRef<OsStr>) -> Vec<u8> {
+    text.as_ref()
+        .encode_wide()
+        .chain([0])
+        .flat_map(u16::to_ne_bytes)
+        .collect()
 }
 
 pub(super) fn write_text(key: &str, name: &str, text: impl AsRef<OsStr>) -> io::Result<()> {
-    let text: Vec<u8> = (text.as_ref().encode_wide().chain([0]))
-        .flat_map(u16::to_ne_bytes)
-        .collect();
-    write(key, name, REG_SZ, &text)
+    write(key, name, REG_SZ, &bytes(text))
 }
 
 /// Removes the value, if there is one.
@@ -195,29 +208,23 @@ pub(super) fn delete_empty(key: &str) -> io::Result<()> {
     }
 }
 
-/// On uninstall, remove only this executable's registration, also one from before BouBou told
-/// Windows to pass `BACKGROUND`. Leave the offer and
-/// Windows Startup apps' approval intact, including a decision to disable BouBou.
+/// Keep the offer and any choice in Windows Startup apps. A sibling can own a different command.
 pub(super) fn remove_if_current(keys: &Keys, command: &str) -> io::Result<()> {
     // The lock would bring back the data folder that BouBou's own uninstall has just removed.
-    if !runs(keys, command)? {
+    let command = bytes(command);
+    if !runs(keys, &command)? {
         return Ok(());
     }
     let _lock = keys.lock_run()?;
-    if runs(keys, command)? {
-        delete_run(keys)?;
+    if runs(keys, &command)? {
+        delete(&keys.run, NAME)?;
     }
     Ok(())
 }
 
-fn runs(keys: &Keys, command: &str) -> io::Result<bool> {
-    let old = command.trim_end_matches(BACKGROUND).trim_end();
-    let bytes = |command| wide(command).into_iter().flat_map(u16::to_ne_bytes);
+fn runs(keys: &Keys, command: &[u8]) -> io::Result<bool> {
     match read(&keys.run, NAME, RRF_RT_REG_SZ | RRF_NOEXPAND) {
-        Ok(Some(data)) => Ok([command, old]
-            .iter()
-            .any(|own| bytes(own).eq(data.iter().copied()))),
-        Ok(None) => Ok(false),
+        Ok(data) => Ok(data.as_deref() == Some(command)),
         Err(error) if error.raw_os_error() == Some(ERROR_UNSUPPORTED_TYPE as i32) => Ok(false),
         Err(error) => Err(error),
     }
@@ -419,26 +426,25 @@ pub(super) mod tests {
         let scratch = Scratch::new("first");
         let keys = &scratch.keys;
         assert_eq!(state(keys).unwrap(), Startup::Off);
-        assert!(launch(keys, r#""C:\one\boubou-desktop.exe""#).unwrap());
+        let here = command().unwrap();
+        assert!(launch(keys, r#""C:\one\boubou-desktop.exe" --background"#).unwrap());
+        assert!(!launch(keys, &here).unwrap());
+        assert_eq!(scratch.command(), Some(here));
         assert_eq!(state(keys).unwrap(), Startup::On);
-        assert!(!launch(keys, r#""C:\two\boubou-desktop.exe""#).unwrap());
-        assert_eq!(
-            scratch.command().as_deref(),
-            Some(r#""C:\two\boubou-desktop.exe""#)
-        );
     }
 
     #[test]
     fn a_later_launch_never_turns_it_back_on() {
         let scratch = Scratch::new("off");
         let keys = &scratch.keys;
-        launch(keys, "boubou").unwrap();
+        let here = command().unwrap();
+        launch(keys, &here).unwrap();
         turn_off(keys).unwrap();
         turn_off(keys).unwrap();
-        launch(keys, "boubou").unwrap();
+        launch(keys, &here).unwrap();
         assert_eq!(state(keys).unwrap(), Startup::Off);
         assert_eq!(scratch.command(), None);
-        turn_on(keys, "boubou").unwrap();
+        turn_on(keys, &here).unwrap();
         assert_eq!(state(keys).unwrap(), Startup::On);
     }
 
@@ -446,8 +452,8 @@ pub(super) mod tests {
     fn uninstall_removes_only_its_command_and_keeps_startup_choices() {
         let scratch = Scratch::new("remove");
         let keys = &scratch.keys;
-        let installed = r#""C:\setup proof\current\boubou-desktop.exe""#;
-        let other = r#""C:\elsewhere\boubou-desktop.exe""#;
+        let installed = &command().unwrap();
+        let other = r#""C:\elsewhere\boubou-desktop.exe" --background"#;
         remove_if_current(keys, installed).unwrap();
         assert_eq!(state(keys).unwrap(), Startup::Off);
         // Velopack's uninstall calls this after BouBou has removed its folder.
@@ -456,18 +462,19 @@ pub(super) mod tests {
         scratch.approve(0x03);
         remove_if_current(keys, installed).unwrap();
         assert_eq!(scratch.command().as_deref(), Some(other));
-        assert_eq!(state(keys).unwrap(), Startup::Disabled);
-        let expanded: Vec<_> = wide(installed)
-            .into_iter()
-            .flat_map(u16::to_ne_bytes)
-            .collect();
+        assert_eq!(state(keys).unwrap(), Startup::Off);
+        let expanded = bytes(installed);
         let kind = windows_sys::Win32::System::Registry::REG_EXPAND_SZ;
         write(&keys.run, NAME, kind, &expanded).unwrap();
+        launch(keys, installed).unwrap();
+        assert!(turn_on(keys, installed).is_err());
+        assert_eq!(state(keys).unwrap(), Startup::Off);
         remove_if_current(keys, installed).unwrap();
         assert_eq!(
             read(&keys.run, NAME, RRF_RT_ANY | RRF_NOEXPAND).unwrap(),
             Some(expanded)
         );
+        delete(&keys.run, NAME).unwrap();
         turn_on(keys, installed).unwrap();
         remove_if_current(keys, installed).unwrap();
         launch(keys, installed).unwrap();
@@ -477,18 +484,30 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn an_entry_from_before_the_background_option_is_updated_or_removed() {
-        let scratch = Scratch::new("old");
-        let keys = &scratch.keys;
-        let new = command().unwrap();
-        let old = new.strip_suffix(" --background").unwrap();
-        launch(keys, old).unwrap();
-        launch(keys, &new).unwrap();
-        assert_eq!(scratch.command().as_ref(), Some(&new));
-        for own in [old, &new] {
-            turn_on(keys, own).unwrap();
-            remove_if_current(keys, &new).unwrap();
-            assert_eq!(state(keys).unwrap(), Startup::Off);
+    fn a_foreign_command_is_never_ours_even_if_it_appears_after_launch() {
+        let here = command().unwrap();
+        let bare = here.strip_suffix(" --background").unwrap();
+        for foreign in [
+            bare,
+            r#""C:\other\boubou-desktop.exe" --background"#,
+            "custom",
+            "",
+        ] {
+            for first in [true, false] {
+                let scratch = Scratch::new("foreign");
+                let keys = &scratch.keys;
+                if !first {
+                    launch(keys, &here).unwrap();
+                }
+                write_text(&keys.run, NAME, foreign).unwrap();
+                launch(keys, &here).unwrap();
+                launch(keys, "moved").unwrap();
+                assert_eq!(state(keys).unwrap(), Startup::Off);
+                assert!(turn_on(keys, &here).is_err());
+                turn_off(keys).unwrap();
+                remove_if_current(keys, &here).unwrap();
+                assert_eq!(scratch.command().as_deref(), Some(foreign));
+            }
         }
     }
 
@@ -496,13 +515,13 @@ pub(super) mod tests {
     fn windows_startup_apps_can_disable_and_approve_it() {
         let scratch = Scratch::new("approved");
         let keys = &scratch.keys;
-        launch(keys, "boubou").unwrap();
+        let here = command().unwrap();
+        launch(keys, "previous").unwrap();
         scratch.approve(0x03);
-        assert_eq!(state(keys).unwrap(), Startup::Disabled);
         // A later launch keeps the path current without overriding the person's choice.
-        launch(keys, "moved").unwrap();
+        launch(keys, &here).unwrap();
         assert_eq!(state(keys).unwrap(), Startup::Disabled);
-        assert_eq!(scratch.command().as_deref(), Some("moved"));
+        assert_eq!(scratch.command(), Some(here));
         scratch.approve(0x02);
         assert_eq!(state(keys).unwrap(), Startup::On);
     }

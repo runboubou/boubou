@@ -346,9 +346,8 @@ mod tests {
         let scratch = Scratch::new("forget");
         let keys = &scratch.keys;
         for foreign in [false, true] {
-            for name in [startup::OFFERED, pause::NAME] {
-                write(&keys.own, name, REG_DWORD, &1u32.to_ne_bytes()).unwrap();
-            }
+            startup::write_text(&keys.own, startup::OFFERED, startup::command().unwrap()).unwrap();
+            write(&keys.own, pause::NAME, REG_DWORD, &1u32.to_ne_bytes()).unwrap();
             voice::store(keys, "com.example.reader", Some(Path::new("C:\\r.exe"))).unwrap();
             if foreign {
                 startup::write_text(&keys.own, "Foreign", "x").unwrap();

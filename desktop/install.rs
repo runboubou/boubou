@@ -79,6 +79,11 @@ const TARGET: &str = "windows-x64";
 pub fn authorize(payload: &Path) -> Result<()> {
     #[cfg(windows)]
     if SETUP_FIXTURE {
+        // The unsigned Setup test can withdraw its candidate while the trial runs.
+        ensure!(
+            !payload.with_extension("withdrawn").try_exists()?,
+            Unavailable
+        );
         return Ok(());
     }
     let key = option_env!("BOUBOU_RELEASE_KEY").context("Missing BouBou release key")?;
