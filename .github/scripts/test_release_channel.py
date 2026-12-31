@@ -29,7 +29,7 @@ from trusted_review_gate import REPO_ID
 
 # Follow the order in the workflow itself, so that moving a check behind the promotion fails here.
 WORKFLOW = (Path(__file__).resolve().parents[1] / "workflows/release.yml").read_text()
-CHECK, PREPARE, *PUBLISH, LIVE = re.findall(r"run: python3 -B \.github/scripts/(release_ch\w+)\.py (.+)", WORKFLOW)
+CHECK, REHEARSE, PREPARE, *PUBLISH, LIVE = re.findall(r"run: python3 -B \.github/scripts/(release_ch\w+)\.py (.+)", WORKFLOW)
 COMMANDS = {"release_channel": release_channel.main, "release_checks": release_checks.main}
 BUNDLES = {"MAC": ["BouBou.dmg", "macos-arm64.json"], "WINDOWS": ["BouBou-Setup.exe", "windows-signatures.json"],
            "LINUX": [*list(FILES.values())[2:], "linux-x64.json", "linux-wrappers.sha256"]}
@@ -236,6 +236,22 @@ class ReleaseChannel(unittest.TestCase):
             with self.subTest(task):
                 self.refuses("Explicit withdrawal required", self.step, env, "release_channel", task)
         self.assertFalse(self.writes)
+
+    def test_rehearsal_checks_all_private_files_without_an_installable_record(self):
+        env = dict(self.base, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
+                   GITHUB_RUN_ID=fixtures.RUN_ID, OPERATION="rehearse", BOUBOU_RELEASE_KEY=self.public,
+                   BOUBOU_SIGNING_KEY=self.private.decode(), AWS_ACCESS_KEY_ID="stage",
+                   RELEASE_SOURCE=json.dumps({"commit": fixtures.SOURCE["commit"], "version": fixtures.SOURCE["version"]}))
+        fixtures.files(self.root)
+        with patch.dict(os.environ, env, clear=True):
+            for platform, files in BUNDLES.items():
+                env[platform + "_BUNDLE"] = transfer(Bucket("stage"), self.root, files)
+        before = self.writes.copy()
+        self.step(env, *REHEARSE)
+        self.assertEqual(self.writes, before)
+        self.refuses("Missing release transfer", self.step, env, *REHEARSE, LINUX_BUNDLE="", error=ValueError)
+        changed = json.dumps({"commit": "b" * 40, "version": fixtures.SOURCE["version"]})
+        self.refuses("Windows evidence", self.step, env, *REHEARSE, RELEASE_SOURCE=changed)
 
     def test_only_explicit_withdrawal_of_the_current_offer_is_allowed(self):
         self.tag("1.2.3")

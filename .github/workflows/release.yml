@@ -109,7 +109,7 @@ jobs:
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
     with:
       public_key: ${{ needs.source.outputs.public_key }}
-      version: ${{ fromJSON(needs.source.outputs.identity).version }}
+      version: ${{ needs.source.outputs.identity && fromJSON(needs.source.outputs.identity).version }}
 
   linux:
     needs: source
@@ -121,22 +121,33 @@ jobs:
     with:
       public_key: ${{ needs.source.outputs.public_key }}
 
-  # A skipped producer must not turn a private rehearsal green.
+  # Exercise the real private handoff. No offer is generated or saved.
   rehearsal:
     needs: [source, mac, windows, linux]
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearse' }}
+    if: >-
+      !cancelled() && needs.source.result == 'success' &&
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearse'
     runs-on: ubuntu-24.04
-    permissions: {}
+    environment: release-authority
+    timeout-minutes: 30
     steps:
-      - name: Require all three verified private bundles
-        env:
-          MAC: ${{ needs.mac.outputs.bundle }}
-          WINDOWS: ${{ needs.windows.outputs.bundle }}
-          LINUX: ${{ needs.linux.outputs.bundle }}
-        run: |
-          for bundle in "$MAC" "$WINDOWS" "$LINUX"; do
-            [[ "$bundle" =~ ^[0-9a-f]{64}$ ]] || exit 1
-          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the signature over all five private downloads
+        env: &private
+          RELEASE_SOURCE: ${{ needs.source.outputs.identity }}
+          MAC_BUNDLE: ${{ needs.mac.outputs.bundle }}
+          WINDOWS_BUNDLE: ${{ needs.windows.outputs.bundle }}
+          LINUX_BUNDLE: ${{ needs.linux.outputs.bundle }}
+          GH_TOKEN: ${{ github.token }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
+          BOUBOU_RELEASE_KEY: ${{ needs.source.outputs.public_key }}
+          PREVIOUS_RELEASE_KEY: ${{ vars.PREVIOUS_RELEASE_KEY }}
+          BOUBOU_SIGNING_KEY: ${{ secrets.BOUBOU_SIGNING_KEY }}
+        run: python3 -B .github/scripts/release_channel.py rehearse
 
   # Only the authority signs the channel. It never runs a candidate or writes public files.
   candidate:
@@ -158,17 +169,7 @@ jobs:
           persist-credentials: false
       - name: Stage the signed record and any new downloads
         id: sign
-        env:
-          RELEASE_SOURCE: ${{ needs.source.outputs.identity }}
-          MAC_BUNDLE: ${{ needs.mac.outputs.bundle }}
-          WINDOWS_BUNDLE: ${{ needs.windows.outputs.bundle }}
-          LINUX_BUNDLE: ${{ needs.linux.outputs.bundle }}
-          GH_TOKEN: ${{ github.token }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
-          BOUBOU_RELEASE_KEY: ${{ needs.source.outputs.public_key }}
-          PREVIOUS_RELEASE_KEY: ${{ vars.PREVIOUS_RELEASE_KEY }}
-          BOUBOU_SIGNING_KEY: ${{ secrets.BOUBOU_SIGNING_KEY }}
+        env: *private
         run: python3 -B .github/scripts/release_channel.py prepare
 
   # A withdrawal must not wait for an unavailable test machine. The final conditional

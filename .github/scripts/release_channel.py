@@ -56,7 +56,7 @@ def operation(task):
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["GITHUB_REPOSITORY"] == REPO
             and os.environ["GITHUB_REF"] == "refs/heads/main" and os.environ["GITHUB_REF_PROTECTED"] == "true",
             "Channel operations require protected main")
-    if task == "check" and os.environ.get("OPERATION") == "rehearse":
+    if task in ("check", "rehearse") and os.environ.get("OPERATION") == "rehearse":
         return "rehearse"
     require(os.environ.get("OPERATION") == "withdraw", "Explicit withdrawal required")
     return "withdraw"
@@ -81,6 +81,12 @@ def stage():
     return Bucket(os.environ["STAGE_BUCKET"])
 
 
+def installers(folder, bucket, identity):
+    for platform in ("MAC", "WINDOWS", "LINUX"):
+        receive(bucket, os.environ[platform + "_BUNDLE"], folder)
+    return channel.receipts(folder, identity, os.environ["GITHUB_RUN_ID"])
+
+
 def prepare(folder, public, action, private):
     """No production write permissions. The private origin serves the actual channel paths."""
     run = os.environ["GITHUB_RUN_ID"]
@@ -93,9 +99,7 @@ def prepare(folder, public, action, private):
         channel.check(old)
     if action == "release":
         identity = json.loads(os.environ["RELEASE_SOURCE"])
-        for platform in ("MAC", "WINDOWS", "LINUX"):
-            receive(bucket, os.environ[platform + "_BUNDLE"], folder)
-        offer = channel.next_offer(identity, channel.receipts(folder, identity, run), old)
+        offer = channel.next_offer(identity, installers(folder, bucket, identity), old)
         unchanged(offer)
     else:
         require(old and parent == os.environ["EXPECTED_OFFER"], "The channel changed. Review the current record.")
@@ -204,8 +208,16 @@ def main(task):
         require(channel.sha256(active() or b"") == sha, "Unexpected live release")
         return
     public = os.environ["BOUBOU_RELEASE_KEY"]
-    if task == "check":
-        channel.verified(channel.seal({}, os.environ.pop("BOUBOU_SIGNING_KEY").encode()), public)
+    if task in ("check", "rehearse"):
+        private = os.environ.pop("BOUBOU_SIGNING_KEY").encode()
+        if task == "rehearse":
+            require(action == "rehearse", "Private rehearsal only")
+            # Sign and verify the actual file inventory in memory. It has no offer, sequence or download authority.
+            with tempfile.TemporaryDirectory() as tmp:
+                files = installers(Path(tmp), stage(), json.loads(os.environ["RELEASE_SOURCE"]))
+                require(channel.verified(channel.seal(files, private), public) == files, "Private inventory mismatch")
+            return
+        channel.verified(channel.seal({}, private), public)
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"public_key={public}", file=output)
         return
@@ -219,7 +231,7 @@ def main(task):
     elif task in ("upload", "promote"):
         publish(folder, public, action, promote=task == "promote")
     else:
-        sys.exit("Expected check, prepare, fetch, upload, promote or live")
+        sys.exit("Expected check, rehearse, prepare, fetch, upload, promote or live")
 
 
 if __name__ == "__main__":
