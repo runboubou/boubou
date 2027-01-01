@@ -1,13 +1,11 @@
 # BouBou
 
-Transcribe recordings, locate speech, and run language models on your computer. The [skill](skills/boubou/SKILL.md) also helps you plan live speech input for apps, robots, and game mods.
+Transcribe recordings, find speech intervals, and run a language model offline. This [skill](skills/boubou/SKILL.md) requires the BouBou CLI and a suitable model already on your computer. It also explains how to plan speech input for an app, robot, or game mod.
 
-[Install BouBou](https://runboubou.com/download/) and use Claude Code with permission to run local commands. Try “Find the speech intervals in interview.wav, transcribe them in Spanish, and save the transcript with timestamps.” For an offline project, ask for models already on your computer.
-
-This edition treats recordings as input for analysis. It does not generate audio or reproduce anyone’s voice.
+Try “Find the speech intervals in interview.wav and tell me which local detector you used.” If there’s no matching model, the skill reports what’s missing. It does not install anything or generate audio.
 
 ## Privacy
 
-This plugin contains instructions only. It has no hosted service or analytics. Your agent can pass recordings and prompts to BouBou on your computer for local inference. You control how long to keep saved results and transcripts. Delete them from the output folder when you no longer need them.
+The plugin consists of written instructions. BouBou processes the recording or prompt on your computer. The skill uses offline commands and has no hosted service or analytics. It saves results only at your request. You control how long to keep those files.
 
-Your agent may send file contents and command output to its provider under that provider’s policies. Fetching guides or models contacts the documentation site or model host, which can see your IP address and the requested URL. Keep private content out of lookup requests.
+Your assistant may send file contents and command output to its provider under that provider’s policies. Use an assistant and settings appropriate for your data.

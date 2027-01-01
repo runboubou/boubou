@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "boubou",
-  "version": "1.0.1",
-  "description": "Transcribe recordings, detect speech, and run language models locally with BouBou.",
+  "version": "1.0.2",
+  "description": "Transcribe recordings, detect speech, and run cached language models offline with BouBou.",
   "author": { "name": "BouBou" },
   "license": "MIT",
   "homepage": "https://runboubou.com/",
