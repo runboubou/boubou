@@ -327,8 +327,12 @@ class ReleaseChannel(unittest.TestCase):
             self.refuses("reused", release_checks.verify, request, platform, observed, self.public)
             installed["terminal"]["certificate_sha256"] = "1" * 64
             private = release_checks.verify(request, platform, observed, self.public)
-        with patch.dict(installed["terminal"], version="boubou 1.2.2"):
-            self.refuses("Wrong installed", release_checks.verify, request, platform, observed, self.public)
+            # A failed pipe can exit zero and leave an older working command in place.
+            with patch.dict(observed, script=""):
+                self.refuses("Wrong hosted install script", release_checks.verify, request, platform, observed, self.public)
+            for old in (dict(version="boubou 1.2.2"), dict(release=[0, release[1]])):
+                with patch.dict(installed["terminal"], old):
+                    self.refuses("Wrong installed", release_checks.verify, request, platform, observed, self.public)
         request["phase"] = "public"
         self.refuses("Missing private", release_checks.verify, request, platform, observed, self.public)
         self.refuses("reused", release_checks.verify, request, platform, observed, self.public, private)

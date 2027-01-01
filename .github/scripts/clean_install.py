@@ -17,6 +17,7 @@ import time
 import tomllib
 
 import check_installed as installed
+import smoke_speech_api as speech
 from release_offer import canonical, encode, sha256, url
 from release_store import digest
 from smoke_transcription_api import require
@@ -33,7 +34,7 @@ def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
 
 
-def windows(work):
+def windows(work, route):
     sys.path.insert(0, str(PACKAGING / "windows"))
     import stage
 
@@ -41,7 +42,8 @@ def windows(work):
     folder = ROOT / "target" / target / "debug"
     workers = work / "workers"
     tool = PACKAGING / "windows/runtime.py"
-    run(sys.executable, "-B", tool, "build", workers)
+    # The terminal route runs real speech. Use optimized workers with the development Setup.
+    run(sys.executable, "-B", tool, "build", workers, *(["--release"] if route == "terminal" else []))
     run(sys.executable, "-B", tool, "receipt", workers / "tree", "--unsigned")
     os.environ["BOUBOU_WINDOWS_WORKERS_SHA256"] = digest(workers / "tree/BUILD.json")
     cargo = ["cargo", "build", "--locked", "--target", target]
@@ -58,7 +60,7 @@ def windows(work):
 def build(work, route):
     os.environ["GGML_NATIVE"] = "OFF"
     if installed.WINDOWS:
-        return windows(work)
+        return windows(work, route)
     # Keep the real stagers, but compile in the debug-only local offer source.
     os.environ.update(CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS="true", CARGO_PROFILE_RELEASE_LTO="off",
                       CARGO_PROFILE_RELEASE_OPT_LEVEL="1")
@@ -156,7 +158,8 @@ def install(package, route, record):
         program(Path.cwd() / "curl", '#!/bin/sh\ncase "$*" in *--cacert*) exec /usr/bin/curl "$@";; '
                 '*https://runboubou.com/install.sh) cat install.sh; exit;; esac\n' + CURL)
         # This shell did not search the personal bin when the installation started.
-        run("/bin/bash", "-c", line + ' && boubou --version && boubou run --help', timeout=180,
+        run("/bin/bash", "-o", "pipefail", "-c",
+            line + f' && v=$(boubou --version) && test "$v" = "boubou {VERSION}" && boubou run --help', timeout=180,
             env=dict(os.environ, PATH=f"{Path.cwd()}:{os.environ['PATH']}", CHANNEL=record.read_text(), DOWNLOAD=str(package)))
         require(Path(commands.SYSTEM_COMMAND).read_bytes() == commands.launcher(False).encode(),
                 "Unexpected system command")
@@ -239,6 +242,25 @@ def update(cli, first, release):
     return result
 
 
+def voice_sample(cli, folder, *, offline):
+    """Run the public example and verify the audio and the model files it actually used."""
+    args = [cli, "run", speech.POCKET, "The first boat leaves at sunrise."]
+    if offline:
+        args.append("--offline")
+    started = time.monotonic()
+    output = subprocess.check_output(args, cwd=folder, timeout=300, encoding="utf-8")
+    elapsed = time.monotonic() - started
+    path = folder / ("boubou-2.wav" if offline else "boubou.wav")
+    require(Path(output.strip()).samefile(path), "Unexpected voice output")
+    speech.check_audio(path.read_bytes())
+    print(f"{'Offline' if offline else 'First'} speech in {elapsed:.2f}s, {path.stat().st_size} WAV bytes")
+    if installed.WINDOWS:
+        from check_windows_host import inventory
+    else:
+        from smoke_transcription_api import inventory
+    return inventory(installed.DATA)
+
+
 def main(route):
     require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and os.getenv("GITHUB_ACTIONS") == "true",
             "Run only on a disposable GitHub-hosted machine")
@@ -262,8 +284,10 @@ def main(route):
         os.environ.pop("ZDOTDIR", None)
         os.environ.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin", SHELL="/bin/zsh" if installed.MAC else "/bin/bash")
     installed.require_clean()
+    started = time.monotonic()
     with chdir(download):
         install(package, route, stable)
+    print(f"{package.stat().st_size} package bytes, local installation in {time.monotonic() - started:.2f}s")
     cli = installed.command(route == "terminal")
     stable.unlink()  # Observe the installed service with no offer.
     headless = sys.platform == "linux" and route == "terminal"
@@ -273,6 +297,9 @@ def main(route):
     require(result["version"] == f"boubou {version}", "Wrong installed version")
     require(result["release"] == expected, "Wrong installed release")
     print(f"{sys.platform} {route}: installed {version}, CLI and authenticated HTTPS passed")
+    if route == "terminal":
+        files = voice_sample(cli, download, offline=False)
+        require(len(files) == 3, "Expected just the Pocket voice files")
     if route == "app":
         result = update(cli, result, releases[1])
         package = releases[1][1]  # Repeat with the version now installed.
@@ -286,10 +313,14 @@ def main(route):
         with chdir(download):
             install(package, "app" if route == "terminal" else "terminal", stable)
         current = installed.command(True)
-        require(cli.samefile(current) and installed.observe(current, headless=False) == result,
+        after = installed.observe(current, headless=False, before_run=route != "terminal")
+        require(cli.samefile(current) and after == result,
                 "Switching installation methods changed the CLI, release or local service identity")
         require(saved.read_bytes() == b"keep", "Reinstall removed existing model data")
         print(f"{sys.platform} {route}: verified the alternate route in the same account")
+
+    if route == "terminal":
+        require(voice_sample(cli, download, offline=True) == files, "Model files changed after first use")
 
 
 if __name__ == "__main__":

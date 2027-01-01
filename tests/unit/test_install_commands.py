@@ -22,12 +22,24 @@ STALE = "Run the command again or check runboubou.com/download."
 CURL = """#!/bin/sh
 case "$*" in *https://127.0.0.1:2682/) exit "${SERVICE:-7}";; esac
 [ -z "$SLOW" ] || { touch "$HOME/started"; sleep 10; }
+case " $* " in *" -C - "*) resume=yes;; esac
 while [ "$1" != -o ]; do shift; done
 case "$3" in
 */stable.json)
+    [ -z "$resume" ] || exit 33
     [ ! -f "$2" ] || CHANNEL="${AFTER_DOWNLOAD:-$CHANNEL}"
     printf "%s" "$CHANNEL" > "$2";;
-*) cp "$DOWNLOAD" "$2";;
+*) if [ "$INTERRUPT" ]; then
+       [ "$resume" ] || exit 1
+       if [ ! -f "$2" ]; then head -c 12 "$DOWNLOAD" > "$2"; exit 18; fi
+       if [ "$(wc -c < "$2")" -eq 12 ]; then
+           head -c 24 "$DOWNLOAD" > "$2"
+           exit 28
+       fi
+       tail -c +25 "$DOWNLOAD" >> "$2"
+   else
+       cp "$DOWNLOAD" "$2"
+   fi;;
 esac
 """
 # Links the command as the real installer does, unless something else already has the name.
@@ -95,8 +107,16 @@ $download = {
         $global:LASTEXITCODE = 0
         return
     }
-    $body = if ($name -eq "stable.json") { $offer } else {
+    $body = if ($name -eq "stable.json") {
+        if ($args -contains '-C') { throw 'Resumed the offer' }
+        $offer
+    } else {
         $global:downloads++
+        if ($interrupt -and $args -contains '-C') {
+            $global:LASTEXITCODE = if ($interrupt -eq 2) { 18 } else { 33 }
+            $global:interrupt--
+            return
+        }
         if ($withdrawDuringDownload) { $global:offer = 'withdrawn' }
         "x"
     }
@@ -127,10 +147,12 @@ $offer = '@CHANNEL@'
 if ($LASTEXITCODE -ne 0 -or $started -ne 1 -or $waited -ne 1 -or ($env:Path -split ';') -contains $binFolder -or
     (Get-Content -LiteralPath $conflict) -ne 'foreign') { throw 'Failed to preserve the foreign command' }
 Copy-Item -LiteralPath $launcher -Destination $conflict -Force
+$global:interrupt = 2
 @LINE@
 if ($LASTEXITCODE -ne 0 -or $started -ne 2 -or $waited -ne 2 -or ($env:Path -split ';') -notcontains $binFolder) {
     throw 'The invoking shell cannot find the installed command'
 }
+if ((boubou --version) -cne 'boubou @VERSION@' -or $LASTEXITCODE) { throw 'Wrong command in this window' }
 foreach ($setupExit in 7,9,10) {
     @LINE@
     if ($LASTEXITCODE -eq 0) { throw "Ignored Setup failure $setupExit" }
@@ -139,7 +161,7 @@ $withdrawDuringDownload = $true
 @LINE@
 if ($LASTEXITCODE -eq 0) { throw 'Ignored withdrawal during download' }
 @LINE@
-if ($LASTEXITCODE -eq 0 -or $downloads -ne 6 -or $started -ne 5 -or (Get-ChildItem $env:LOCALAPPDATA -Filter BouBou-Setup-* )) {
+if ($LASTEXITCODE -eq 0 -or $downloads -ne 8 -or $started -ne 5 -or (Get-ChildItem $env:LOCALAPPDATA -Filter BouBou-Setup-* )) {
     throw 'Ran a withdrawn installer or left staging'
 }
 exit 0
@@ -165,7 +187,7 @@ class InstallCommands(unittest.TestCase):
         return script.replace("/usr/local", str(self.root / "local")).replace("/usr/bin/sudo", str(self.tools / "sudo"))
 
     def linux(self):
-        program(self.tools / "uname", "#!/bin/sh\necho Linux x86_64\n")
+        program(self.tools / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; *) echo Linux x86_64;; esac\n')
         program(self.tools / "getconf", "#!/bin/sh\necho glibc 2.39\n")
         program(self.root / "BouBou",
                 INSTALLER.format(program=".local/opt/boubou/current/BouBou", command=".local/opt/boubou/boubou",
@@ -222,7 +244,6 @@ class InstallCommands(unittest.TestCase):
 
     def test_hosted_script_selects_the_package_and_rechecks_after_download(self):
         self.linux()
-        program(self.tools / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; *) echo Linux x86_64;; esac\n')
         line, shell = self.hosted("linux")
         script = self.home / "install.sh"
         ran = self.home / "installer-ran"
@@ -335,6 +356,14 @@ class InstallCommands(unittest.TestCase):
         program(self.tools / "uname", "#!/bin/sh\necho Linux aarch64\n")
         self.assertIn("needs Linux on x86-64 with glibc", self.paste(line))
 
+    def test_resume_reuses_only_package_bytes_and_rechecks_the_offer(self):
+        line = self.linux()
+        self.assertIn(STALE, self.paste(line, INTERRUPT="1", AFTER_DOWNLOAD="withdrawn"))
+        self.assertFalse((self.home / "installer-ran").exists())
+        self.assertIn("status=0", self.paste(line, INTERRUPT="1"))
+        self.assertTrue((self.home / "installer-ran").exists())
+        self.assert_clean()
+
     def test_stale_commands_stop_before_download_or_if_replaced_during_download(self):
         line = self.linux()
         self.assertIn(STALE, self.paste(line, CHANNEL="newer", DOWNLOAD="missing"))
@@ -343,16 +372,21 @@ class InstallCommands(unittest.TestCase):
         self.assert_clean()
 
     def test_cancelling_the_download_cleans_up(self):
-        shell = subprocess.Popen(["/bin/bash", "--norc", "-c", self.linux()], env=self.env | {"SLOW": "1"},
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        deadline = time.monotonic() + 10
-        while not (self.home / "started").exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        os.killpg(shell.pid, signal.SIGINT)
-        self.assertIn("Cancelled. Nothing was changed.", shell.communicate(timeout=10)[0])
-        self.assertNotEqual(shell.returncode, 0)
+        self.linux()
+        _, script = self.hosted("linux")
+        # Test the shell that reads the pipe. Ubuntu's dash can exit before its child finishes.
+        started = self.home / "started"
+        with subprocess.Popen([shutil.which("dash") or "sh", "-c", script], env=self.env | {"SLOW": "1"},
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True) as shell:
+            deadline = time.monotonic() + 10
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            os.killpg(shell.pid, signal.SIGINT)
+            # Reading to EOF first would also wait for an orphaned child.
+            self.assertEqual(shell.wait(timeout=10), 130)
+            self.assert_clean()
+            self.assertIn("Cancelled. Nothing was changed.", shell.stdout.read())
         self.assertFalse((self.home / "installer-ran").exists())
-        self.assert_clean()
 
     @unittest.skipUnless(sys.platform == "darwin", "Needs hdiutil")
     def test_mac_checks_mounts_and_detaches_the_image(self):

@@ -37,6 +37,11 @@ def speech(client, *, stream, backend, timeout=shared.HTTP_TIMEOUT):
             require(response.chunked, "streamed speech requires a complete chunked transfer")
         else:
             require(response.getheader("Content-Length") == str(len(data)), "incomplete speech transfer")
+    check_audio(data, stream=stream)
+    return data
+
+
+def check_audio(data, *, stream=False):
     if not stream:
         try:
             with wave.open(io.BytesIO(data), "rb") as wav:
@@ -48,7 +53,6 @@ def speech(client, *, stream, backend, timeout=shared.HTTP_TIMEOUT):
     else:
         frames = data
     require(bool(frames) and len(frames) % 2 == 0 and any(abs(sample[0]) > 32 for sample in struct.iter_unpack("<h", frames)), "speech audio is empty or silent")
-    return data
 
 
 def check_catalog(client, *, installed, stt=None, explicit=False):

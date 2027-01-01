@@ -56,6 +56,10 @@ ln "$new" boubou;
 # A pipe cannot change its parent's PATH or inspect that shell's aliases.
 # Keep registration optional and the installer, app and data unprivileged.
 # Recheck the offer after the download to catch a withdrawal while it was in flight.
+# Keep curl's HTTP retry window shorter than the stall timeout. Otherwise curl discards
+# partial bytes on a timeout before the installer can request just the missing range.
+# Retry interrupted transfers only for the package. A server ignoring Range (33)
+# gets one fresh request. Always fetch a complete release record.
 UNIX = """
 umask 077; dir=;
 fail() { echo "BouBou: $*" >&2; exit 1; };
@@ -73,7 +77,15 @@ fetch "$dir/offer" 65536 "@CHANNEL@" -s --max-time 15 --retry-max-time 15 || fai
 };
 echo "Downloading BouBou @VERSION@ (@MB@ MB)";
 current;
-fetch "$file" @SIZE@ "@URL@" || fail "@FAILED@";
+package() { fetch "$file" @SIZE@ "@URL@" --retry-max-time 15 --speed-time 30 "$@"; };
+for attempt in 1 2 3 4; do
+package -C - && break;
+case $? in
+33) package || fail "@FAILED@"; break;;
+18|28|52|56|92) [ "$attempt" -lt 4 ] || fail "@FAILED@"; sleep "$attempt";;
+*) fail "@FAILED@";;
+esac;
+done;
 [ "$(wc -c <"$file")" -eq @SIZE@ ] || fail "The download is incomplete. Try again. Nothing was changed.";
 [ "$(@SHA256SUM@ <"$file")" = "@SHA256@  -" ] ||
 fail "The download does not match this release. Run the command again. Nothing was changed.";
@@ -236,7 +248,13 @@ $checkOffer = {
 if ((& $digest (Join-Path $dir 'stable.json')) -ne '@OFFER@') { throw '@STALE@' } };
 Write-Host 'Downloading BouBou @VERSION@ (@MB@ MB)';
 & $checkOffer;
-& $fetch 'BouBou-Setup.exe' @SIZE@ '@URL@';
+$package = { & $fetch 'BouBou-Setup.exe' @SIZE@ '@URL@' '--retry-max-time' 15 '--speed-time' 30 @args };
+for ($attempt = 1; ; $attempt++) {
+try { & $package '-C' '-'; break } catch {
+if ($LASTEXITCODE -eq 33) { & $package; break };
+if ($attempt -ge 4 -or $LASTEXITCODE -notin 18,28,52,56,92) { throw };
+Start-Sleep -Seconds $attempt
+} };
 if ((Get-Item -LiteralPath $setup).Length -ne @SIZE@) {
 throw 'The download is incomplete. Try again. Nothing was changed.' };
 if ((& $digest $setup) -ne '@SHA256@') {
@@ -328,9 +346,10 @@ def downloads(offer, digest):
         return command(target, offer["version"], offer["artifacts"][target], digest)
 
     # Parse the complete case before starting either installer, even when piped into sh.
+    # On Linux, sh may be dash. Replace it so Ctrl+C returns to the prompt only after cleanup.
     shell = f"""case "$(uname -s)" in
-  Darwin) {render("macos-arm64")} ;;
-  Linux) {render("linux-x64")} ;;
+  Darwin) exec {render("macos-arm64")} ;;
+  Linux) exec {render("linux-x64")} ;;
   *) echo "BouBou requires macOS or Linux." >&2; false ;;
 esac
 """
