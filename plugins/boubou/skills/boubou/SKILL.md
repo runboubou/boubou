@@ -1,29 +1,23 @@
 ---
 name: boubou
-description: Use BouBou locally to transcribe recordings, find speech in audio, run a language model, or plan live speech input for an app, robot, or game mod.
+description: Use an existing local BouBou installation to transcribe recordings, find speech intervals, or run a cached language model offline. Also use for planning speech input in apps, robots, and game mods.
 license: MIT
 ---
 
 # BouBou
 
-Check `boubou --version`. If the CLI is missing, help the user [install BouBou](https://runboubou.com/download/). Consult local `--help` or just the relevant Markdown guides in the [docs index](https://runboubou.com/llms.txt). Prefer the installed version when they differ.
+Use only the installed CLI, cached models, and files the user selected. Keep the task offline. Do not install software, download models, contact a service, read credentials, or change settings.
 
-## Choose the simplest route
+## Find a local model
 
-- **Run** — Use `boubou run MODEL [INPUT]` for text generation, transcription, or speech detection. No server required. Add `--offline` to prevent downloads.
-- **Server** — Use local HTTPS for app requests or Realtime over WSS for live transcription. Select only the stages the task needs.
-- **Game Link** — Connect games and mods to BouBou Desktop via the Lua client or file protocol.
+1. Check `boubou --version` and consult local `boubou run --help` as needed. If the CLI is missing, report that prerequisite and stop.
+2. Read the built-in IDs with `boubou list`. Respect a model the user selected. Otherwise check candidates with `boubou doctor MODEL` until a verified match is found or the list is exhausted.
+3. Match the operation and language. For speech intervals look for `detection` even on IDs without `vad` in the name. Use `transcription` for words and `generation` for text. If no suitable model is cached, report what is missing.
 
-Use recordings only as input for transcription or speech detection. This edition does not generate audio, build voices from recordings, or imitate people. When planning a larger interactive workflow, limit any spoken feedback to a built-in stock voice.
+## Run the requested task
 
-## Discover what works here
+- For speech detection or transcription, check the selected recording’s format and duration. Run `boubou run MODEL AUDIO_PATH --offline`. Report any gaps and check that timestamps are ordered and within the recording. A volume threshold cannot distinguish speech from noise.
+- For a local language model, pass the user's prompt as text on stdin to `boubou run MODEL - --offline`.
+- For integration advice, describe the relevant component. Use Run for individual files, Server Realtime for live input, and Game Link for a game mod. Keep this step to design advice.
 
-Respect the user's choices and project settings. Otherwise, match the task, language, and hardware. Prefer suitable cached models. Confirm before a large download.
-
-`boubou list` gives IDs only. `boubou doctor MODEL` reports the operation and verifies files offline. Without a Server catalog, check the listed IDs until you find a verified match or exhaust the list. For speech intervals look for the `detection` operation, even on IDs without `vad` in the name. A volume threshold cannot distinguish speech from noise.
-
-For Server calls, follow the [connection guide](https://runboubou.com/docs/local-ai/server/connections.md). Keep credentials out of output. Query `/v1/capabilities` and `/v1/models`. Follow the advertised prepare or check route before sending content.
-
-## Check the result
-
-For recordings, check the input format and duration. Verify that timestamps are ordered and fall within the recording. Use transcription when the user needs words as well as speech intervals. Report the actual model, any gaps, and the path to each requested output.
+Return the result and the model ID. Save a transcript or timestamps only when requested, using a new file. Recordings are inputs for analysis only. This edition does not produce audio or imitate people.
