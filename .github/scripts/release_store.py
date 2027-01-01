@@ -10,6 +10,9 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def digest(path):
@@ -58,8 +61,28 @@ class Bucket:
                     raise
 
 
+def reserved_version():
+    """The version tag this run may pin final bytes for, or None for a private build."""
+    event = os.environ["GITHUB_EVENT_NAME"]
+    if event == "release":
+        return os.environ["GITHUB_REF_NAME"]
+    if event != "workflow_dispatch":
+        return None
+    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["inputs"]
+    if inputs["operation"] != "qualify":
+        return None
+    commit = os.environ["GITHUB_SHA"]
+    if (os.environ["GITHUB_REF"] != "refs/heads/main" or os.environ["GITHUB_REF_PROTECTED"] != "true"
+            or inputs["expected"] != commit):
+        raise ValueError("Qualification requires the exact commit on protected main")
+    # Received files share the checkout, so read the version from the commit itself.
+    manifest = subprocess.check_output(["git", "show", f"{commit}:Cargo.toml"], cwd=ROOT, encoding="utf-8")
+    return f"v{tomllib.loads(manifest)['workspace']['package']['version']}"
+
+
 def transfer(bucket, source, names, *, reserve=()):
     """Only declared regular files may cross a build or signing boundary."""
+    version = reserved_version() if reserve else None
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "files.tar"
         with tarfile.open(path, "w", dereference=True) as archive:
@@ -79,7 +102,7 @@ def transfer(bucket, source, names, *, reserve=()):
                 raise ValueError("No release files")
         sha = digest(path)
         bucket.write(f"runs/{os.environ['GITHUB_RUN_ID']}/{sha}.tar", path)
-        if reserve and os.environ["GITHUB_EVENT_NAME"] == "release":
+        if version:
             # Pin the platform's final bytes in one write after staging succeeds. Retry
             # comparisons exclude tar headers and evidence containing the run ID.
             hashes = {}
@@ -89,7 +112,7 @@ def transfer(bucket, source, names, *, reserve=()):
                         hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
             lock = Path(tmp) / "files.json"
             lock.write_bytes(json.dumps(hashes, sort_keys=True).encode())
-            bucket.write(f"versions/{os.environ['GITHUB_REF_NAME']}/{os.environ['RUNNER_OS']}.json", lock)
+            bucket.write(f"versions/{version}/{os.environ['RUNNER_OS']}.json", lock)
         return sha
 
 
@@ -120,7 +143,7 @@ if __name__ == "__main__":
     put = commands.add_parser("put")
     put.add_argument("source", type=Path)
     put.add_argument("names", nargs="*")
-    put.add_argument("--reserve", nargs="+", default=[], help="Final downloads to pin for this tag and include")
+    put.add_argument("--reserve", nargs="+", default=[], help="Final downloads to pin for this version and include")
     get = commands.add_parser("get")
     get.add_argument("sha")
     get.add_argument("destination", type=Path)

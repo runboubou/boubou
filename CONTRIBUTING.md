@@ -28,7 +28,8 @@ short test on a real Mac.
 | Relevant PR changes | [CLI and desktop packages](.github/workflows/packages.yml), [Windows host, Desktop and Setup](.github/workflows/windows-host.yml), [worker isolation](.github/workflows/worker-isolation.yml) on fresh Mac and Linux hosts |
 | Standalone archive verification changes | [Native CLI acceptance](.github/workflows/native-cli.yml) checks archive integrity and runs the CLI after relocation |
 | After a merge | The team Mac checks Realtime on the latest main commit at most once per half hour. [Windows native speech](.github/workflows/windows-native-speech.yml) runs Pocket, Whisper and Parakeet on relevant changes |
-| Published stable GitHub Release | [Release](.github/workflows/release.yml) verifies the source, builds the installers and changes the download offer after acceptance |
+| Private release qualification | [Release](.github/workflows/release.yml) builds and signs the installers, runs native checks and verifies both installation passes |
+| Published stable GitHub Release | Deliver the qualified files and verify the public channel |
 
 [Team checks](.github/workflows/team.yml) cover Quality, Linux packages and
 Windows Clippy and tests for `main` and same-repository PRs from
@@ -75,14 +76,14 @@ In either case, required checks must pass and trusted maintainers' requests for 
 
 ## Releases
 
-Merge a new `X.Y.Z` workspace version and wait for Quality on that `main` commit. Create its protected `vX.Y.Z` tag and publish a stable GitHub Release with final notes. Publishing the notes starts delivery. The announcement can precede availability. See [which checks run](#which-checks-run) for the Windows speech and Mac conversation requirements. Never attach standalone CLI archives, intermediate builds or checksums to a Release.
+Merge a new `X.Y.Z` workspace version and wait for Quality on that `main` commit. A release maintainer prepares an unpublished draft with final notes targeting the full commit SHA. Keep the version tag uncreated. Qualify the draft before publishing it. See [which checks run](#which-checks-run) for the Windows speech and Mac conversation requirements. Never attach standalone CLI archives, intermediate builds or checksums to a Release.
 
 ### One-time setup
 
 - Protect `main`. Limit repository write access and tag creation to release maintainers. [GitHub write access](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository) also permits publishing a Release for an existing tag. Block updates and deletions of version tags for everyone.
-- Restrict `release-build`, `macos-signing` and `windows-signing` to protected version tags. Configure Developer ID and notarization in the [Mac environment](.github/workflows/macos-installer.yml) and Azure OIDC in the [Windows environment](.github/workflows/windows-installer.yml). Only the signing jobs need their respective identities.
-- Restrict `release-authority` and `downloads` to the same tags and protected `main`. Store `BOUBOU_SIGNING_KEY` (Ed25519 PEM) only in `release-authority`. Pin the public key in the repository variable `BOUBOU_RELEASE_KEY` and on the site. The workflow checks the pair before building.
-- Set repository variables `R2_ENDPOINT`, `STAGE_BUCKET` and `DOWNLOAD_BUCKET`. Stage the production files privately. Expire only `runs/` and `candidates/` after the rerun window. Keep `versions/` reservations. Serve the separate downloads bucket over HTTPS at `dl.runboubou.com`. Preserve bytes, allow reads from `https://runboubou.com` and bypass caching for `stable.json` and misses. Keep the last signed record recoverable and never delete it.
+- Keep `release-build`, `macos-signing` and `windows-signing` restricted to protected version tags outside authorized private builds. Configure Developer ID and notarization in the [Mac environment](.github/workflows/macos-installer.yml) and Azure OIDC in the [Windows environment](.github/workflows/windows-installer.yml). Only the signing jobs need their respective identities.
+- Restrict `release-authority` and `downloads` to protected version tags and protected `main`. Store `BOUBOU_SIGNING_KEY` (Ed25519 PEM) only in `release-authority`. Pin the public key in the repository variable `BOUBOU_RELEASE_KEY` and on the site. The workflow checks the pair before building.
+- Set repository variables `R2_ENDPOINT`, `STAGE_BUCKET` and `DOWNLOAD_BUCKET`. Stage the production files privately. Keep `runs/`, `candidates/`, `sealed/` and `qualified/` available through publication and the rerun window. Keep `versions/` reservations. Serve the separate downloads bucket over HTTPS at `dl.runboubou.com`. Preserve bytes, allow reads from `https://runboubou.com` and bypass caching for `stable.json` and misses. Keep the last signed record recoverable and never delete it.
 - Set `STAGE_ACCESS_KEY_ID` and `STAGE_SECRET_ACCESS_KEY` in each environment. Grant object read/write on staging to the build, signing and authority jobs. Give `downloads` read-only access there. Only `downloads` gets `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` for reading, listing and conditionally writing public files.
 - Generate a separate random 32-byte `CUDA_CACHE_KEY` only in `release-build`. It authenticates the Windows CUDA compiler cache in private staging. Losing or rotating it costs a cold build. It cannot sign a release.
 - Run the [platform checks](.github/scripts/release_checks.py) on the trusted controller from a reviewed copy. During each `Accept` step, match the signed record digest in the job name to the devices' observations. Keep device reports private. Post `team-{mac,windows,linux}/release/<phase>/<sha256>` on the workflow commit with the current attempt URL as `target_url`. All three platforms must pass in this attempt.
@@ -101,20 +102,19 @@ Leave the variable unset for hosted compilation. Missing capacity or an expired 
 
 ### Acceptance and recovery
 
-For a private signing rehearsal, use **Release → Run workflow** on protected `main`. Enter `rehearse`
-and the full commit SHA after Quality and Windows native speech pass. This requires separate authorization
-for that branch in the build and signing environments. Restore their tag-only rules after the run.
-The rehearsal checks Apple and Windows signatures and signs the five-file inventory in memory. It cannot
-reserve a version, authorize installations, publish files or replace the signed release checks.
+Use **Release → Run workflow** on protected `main` after Quality and Windows native speech pass. Authorize that branch for the private build in the three build and signing environments. Restore their normal restrictions after the run.
+
+- For a signing rehearsal, enter `rehearse` and the full commit SHA. It signs the five-file inventory in memory. It cannot reserve a version or authorize installation.
+- For qualification, enter `qualify`, the full commit SHA, the numeric draft ID and the lowercase SHA-256 of the exact UTF-8 draft body returned by GitHub. Verify the draft target and notes before dispatch. This run pins the installer bytes. Each installation pass requires eight independent clean images across the three systems.
 
 In all three phases, capture the exact copied line in `copied` and its HTTPS response body in `script`.
 Preserve line endings. The two observations must match the same signed command record.
 
 1. In `private`, run the website Worker in the isolated test environment. Route its channel reads and the device's downloads to the candidate at `candidates/<run-id>/<sha256>/`. Use the normal URLs and trust roots. Restore a clean image for each graphical, shell and Linux wrapper install. Verify each Linux download against its signed size and SHA-256 before saving it. Check the installed version, authenticated API, default voice and changed models on each platform.
-2. In `public`, keep the isolated Worker and candidate record. Use the final immutable script record and package URLs. After both checks the workflow rechecks the source and replaces `stable.json` only if the previous revision still matches.
+2. In `final`, repeat all eight routes with the same URLs on fresh images using the sealed private copy at `sealed/<run-id>/<sha256>/`. Wait for the entire qualification workflow to succeed. Only then create the protected tag on that commit and publish the same draft as a stable Release. Delivery checks the tag, commit, draft ID, notes, successful qualification attempt and both sets of device results. It uploads the sealed files, verifies the public bytes, rechecks acceptance and switches `stable.json` only if the previous revision still matches.
 3. In `live`, verify the real download page, links, copied commands and hosted scripts. Verify both signatures against the pinned authority key and require `commands/<sha256>.json` to name that offer. Read back the public record after the device checks. The switch has already happened. Retrying this read-only job skips installation and publication.
 
-Rerun only failed jobs. Each producer pins its final files to the tag before handing them off. Changed bytes require a new version. If the channel advanced during a release, rerun the candidate job and its dependents. For a withdrawal, review the new record before starting another workflow with its digest.
+Rerun only failed jobs. Each producer reserves the final files by workspace version as part of the private handoff. Changed bytes require a new version. If the channel advances during delivery, rerun the qualification workflow’s candidate job and its dependents. Once both rounds pass again, rerun the Release workflow’s candidate job and its dependents. For a withdrawal, review the new record before starting another workflow with its digest.
 
 An unchanged offer remains installable without periodic signing. To stop new installations, use **Release → Run workflow** on `main`. Type `withdraw` and enter the SHA-256 of the exact current `stable.json`. This works even if the original Release or a test machine is unavailable. Existing installations keep working. Ship a higher version to restore downloads.
 

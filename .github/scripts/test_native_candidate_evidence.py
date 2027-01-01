@@ -147,10 +147,15 @@ class EvidenceTests(unittest.TestCase):
                 with self.subTest(job=job, step=name):
                     self.assertEqual(names.count(name), 1)
 
-        self.assertIn("github.event_name == 'release' ||", jobs['inference'])
-        self.assertIn("github.event_name == 'release'", jobs['summary'].split('steps:', 1)[0])
+        qualification = release.split('\n  verify:\n', 1)[1].split('\n  mac:\n', 1)[0]
+        self.assertIn("if: inputs.operation == 'qualify'", qualification)
+        self.assertIn('      release: true\n', qualification)
+        self.assertIn('      all_recognizers: true\n', qualification)
+        self.assertIn("github.event_name == 'workflow_dispatch' &&", jobs['inference'])
+        self.assertIn("github.event_name == 'workflow_dispatch'", jobs['summary'].split('steps:', 1)[0])
+        self.assertIn('!(inputs.release == true ||', jobs['native_evidence'])
         gate = jobs['summary'].partition('- name: Require every native check for a release\n')[2]
-        self.assertIn("        if: github.event_name == 'release'\n", gate)
+        self.assertIn("        if: inputs.release == true\n", gate)
         needed = re.search(r'^    needs: \[(.+)\]$', jobs['summary'], re.M)[1].split(', ')
         required = ('linux', 'candidate', 'native_cli', 'inference')
         results = {job: {'result': 'success' if job in required else 'skipped'} for job in needed}

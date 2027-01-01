@@ -2,9 +2,11 @@
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -67,13 +69,29 @@ class ReleaseStore(unittest.TestCase):
         (self.source / "folder/b.txt").chmod(0o755)
         self.output.write_text("kept=1\n")
 
-    def store(self, *args, event="release"):
-        return subprocess.run([sys.executable, "-B", SCRIPT, *args], cwd=self.work, capture_output=True, text=True, env={
+    def store(self, *args, event="release", script=SCRIPT, **values):
+        return subprocess.run([sys.executable, "-B", script, *args], cwd=self.work, capture_output=True, text=True, env={
             "PATH": f"{self.work}/bin:{os.environ['PATH']}", "TMPDIR": str(self.work / "tmp"),
             "STAGE_BUCKET": "stage", "AWS_ENDPOINT_URL_S3": f"https://{'a' * 32}.r2.cloudflarestorage.com",
             "AWS_ACCESS_KEY_ID": "dummy", "AWS_SECRET_ACCESS_KEY": "dummy",
             "GITHUB_EVENT_NAME": event, "RUNNER_OS": "Linux", "GITHUB_REF_NAME": "v1.2.3" if event == "release" else "main",
-            "GITHUB_RUN_ID": "123", "GITHUB_OUTPUT": str(self.output)})
+            "GITHUB_RUN_ID": "123", "GITHUB_OUTPUT": str(self.output),
+            "GITHUB_EVENT_PATH": str(self.work / "event.json"), **values})
+
+    def dispatch(self, operation, expected):
+        (self.work / "event.json").write_text(json.dumps({"inputs": {"operation": operation, "expected": expected}}))
+
+    def checkout(self, version):
+        """Commit a workspace holding the script. Return the script and the commit."""
+        root = self.work / "checkout"
+        script = root / ".github/scripts/release_store.py"
+        script.parent.mkdir(parents=True)
+        shutil.copy(SCRIPT, script)
+        (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n')
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        for command in (["init", "-q"], ["add", "."], ["commit", "-qm", version]):
+            subprocess.run([*git, *command], cwd=root, check=True)
+        return script, subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
 
     def put(self, *names):
         self.output.write_text("kept=1\n")
@@ -110,11 +128,44 @@ class ReleaseStore(unittest.TestCase):
         self.assertEqual(files(self.dest), {"a.txt": b"a"})
 
     def test_private_builds_transfer_the_installer_without_reserving_a_version(self):
-        result = self.store("put", self.source, "--reserve", "a.txt", event="workflow_dispatch")
+        self.dispatch("rehearse", "a" * 40)
+        result = self.store("put", self.source, "--reserve", "a.txt", event="workflow_dispatch", GITHUB_SHA="a" * 40,
+                            GITHUB_REF="refs/heads/main", GITHUB_REF_PROTECTED="true")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(list(self.objects.glob("versions*")))
         self.get(re.search(r"digest=(\w+)", self.output.read_text())[1])
         self.assertEqual(files(self.dest), {"a.txt": b"a"})
+
+    def test_qualification_pins_the_committed_version_across_runs(self):
+        script, commit = self.checkout("1.2.3")
+        # A received file must not choose the version.
+        (script.parents[2] / "Cargo.toml").write_text('[workspace.package]\nversion = "9.9.9"\n')
+        self.dispatch("qualify", commit)
+        command = ("put", self.source, "folder", "--reserve", "a.txt")
+        options = {"event": "workflow_dispatch", "script": script, "GITHUB_SHA": commit,
+                   "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true"}
+        for run in ("123", "124"):
+            result = self.store(*command, GITHUB_RUN_ID=run, **options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        (self.source / "a.txt").write_bytes(b"different")
+        self.assertNotEqual(self.store(*command, **options).returncode, 0)
+        [lock] = self.objects.glob("versions*")
+        self.assertEqual(lock.name, "versions%2Fv1.2.3%2FLinux.json")
+        self.assertEqual(json.loads(lock.read_bytes()), {"a.txt": sha256(b"a")})
+
+    def test_qualification_refuses_anything_but_the_expected_commit_on_protected_main(self):
+        script, commit = self.checkout("1.2.3")
+        valid = {"GITHUB_SHA": commit, "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true"}
+        for expected, change in (("b" * 40, {}), (commit, {"GITHUB_REF": "refs/heads/other"}),
+                                 (commit, {"GITHUB_REF_PROTECTED": "false"})):
+            with self.subTest(expected=expected, **change):
+                self.dispatch("qualify", expected)
+                result = self.store("put", self.source, "--reserve", "a.txt", event="workflow_dispatch",
+                                    script=script, **{**valid, **change})
+                self.assertIn("Qualification requires", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(list(self.objects.iterdir()), [])
+                self.assertEqual(self.output.read_text(), "kept=1\n")
 
     def test_only_an_uploaded_bundle_reserves_its_final_files_together(self):
         names = ("--reserve", "a.txt", "folder/b.txt")

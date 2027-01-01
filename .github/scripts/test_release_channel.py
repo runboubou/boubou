@@ -21,15 +21,17 @@ import release_channel
 import release_checks
 from release_offer import FILES, ORIGIN, canonical, read, sha256, verified
 import release_source
+import release_store
 from release_source import REPO, Refused
 from release_store import Bucket, transfer
 from team_ci import CONTROLLER
 import test_release_offer as fixtures
-from trusted_review_gate import REPO_ID
+from trusted_review_gate import MAINTAINERS, REPO_ID
 
 # Follow the order in the workflow itself, so that moving a check behind the promotion fails here.
 WORKFLOW = (Path(__file__).resolve().parents[1] / "workflows/release.yml").read_text()
-CHECK, REHEARSE, PREPARE, *PUBLISH, LIVE = re.findall(r"run: python3 -B \.github/scripts/(release_ch\w+)\.py (.+)", WORKFLOW)
+CHECK, REHEARSE, PREPARE, RESOLVE, *DELIVER, LIVE = re.findall(r"run: python3 -B \.github/scripts/(release_ch\w+)\.py (.+)", WORKFLOW)
+QUALIFY, PUBLISH = DELIVER[:4], DELIVER[4:]
 COMMANDS = {"release_channel": release_channel.main, "release_checks": release_checks.main}
 BUNDLES = {"MAC": ["BouBou.dmg", "macos-arm64.json"], "WINDOWS": ["BouBou-Setup.exe", "windows-signatures.json"],
            "LINUX": [*list(FILES.values())[2:], "linux-x64.json", "linux-wrappers.sha256"]}
@@ -46,7 +48,7 @@ class ReleaseChannel(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.objects, self.cdn, self.gh, self.writes = {}, {}, {}, []  # cdn overrides what the public origin serves.
-        self.states = {"private": "success", "public": "success", "live": "success"}
+        self.states = {"private": "success", "final": "success", "live": "success"}
         self.rival = None  # A record that another writer stores just before our conditional write.
         self.private, self.public = fixtures.keys()
         self.base = {
@@ -57,6 +59,7 @@ class ReleaseChannel(unittest.TestCase):
             "AWS_ENDPOINT_URL_S3": f"https://{'a' * 32}.r2.cloudflarestorage.com", "AWS_SECRET_ACCESS_KEY": "dummy"}
         for context in (
                 contextlib.redirect_stdout(io.StringIO()), patch.object(release_source, "ROOT", self.root),
+                patch.object(release_store, "ROOT", self.root),
                 patch("subprocess.run", self.command), patch("subprocess.Popen", self.local),
                 patch("socket.socket", side_effect=AssertionError("Unexpected network access")),
                 patch.object(HTTPSHandler, "https_open", lambda _, request: self.https(request))):
@@ -118,7 +121,9 @@ class ReleaseChannel(unittest.TestCase):
             self.assertEqual(url, f"https://api.github.com/repos/{REPO}/commits/{os.environ['GITHUB_SHA']}/statuses?per_page=100")
             data = json.dumps([
                 {"context": name, "state": state, "creator": {"id": CONTROLLER},
-                 "target_url": release_checks.attempt_url(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])}
+                 "target_url": release_checks.attempt_url(
+                     os.environ["GITHUB_RUN_ID"] if channel == "live" else self.qualifying_run,
+                     os.environ["GITHUB_RUN_ATTEMPT"] if channel == "live" else self.qualifying_attempt)}
                 for channel, state in self.states.items()
                 for name in release_checks.contexts(channel, os.environ["CANDIDATE"])]).encode()
         response = addinfourl(io.BytesIO(data or b""), Message(), url, 404 if data is None else 200)
@@ -153,10 +158,20 @@ class ReleaseChannel(unittest.TestCase):
         stage = {"AWS_ACCESS_KEY_ID": "stage"}
         folder = Path(tempfile.mkdtemp(dir=self.root))
         if action == "release":
-            env.update(GITHUB_EVENT_NAME="release", GITHUB_REF=f"refs/tags/v{self.version}",
-                       GITHUB_REF_NAME=f"v{self.version}")
+            draft = self.root / f"dispatch-{number}.json"
+            actor = {"id": min(MAINTAINERS)}
+            run_data = dict(id=number, run_attempt=1, head_sha=self.sha, head_branch="main", actor=actor,
+                            triggering_actor=actor, repository=REPOSITORY, head_repository=REPOSITORY,
+                            event="workflow_dispatch", path=".github/workflows/release.yml",
+                            status="completed", conclusion="success")
+            self.gh[f"actions/runs/{number}/attempts/1"] = self.gh[f"actions/runs/{number}"] = run_data
+            inputs = dict(operation="qualify", expected=self.sha, draft_id=str(self.release["id"]),
+                          notes_sha256=sha256(self.release["body"].encode()))
+            draft.write_text(json.dumps(dict(repository=REPOSITORY, inputs=inputs)))
+            env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
+                       GITHUB_EVENT_PATH=str(draft), OPERATION="qualify")
             with patch.dict(os.environ, env, clear=True):
-                env["RELEASE_SOURCE"] = json.dumps(release_source.source())
+                env["RELEASE_SOURCE"] = json.dumps(release_source.qualification())
         else:
             env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main", OPERATION=action,
                        EXPECTED_OFFER=fixtures.sha256(self.objects[STABLE]))
@@ -182,7 +197,28 @@ class ReleaseChannel(unittest.TestCase):
         env["CANDIDATE"] = output.read_text().split("candidate=")[-1].strip()
         return env
 
+    def qualify(self, env):
+        self.qualifying_run = env["GITHUB_RUN_ID"]
+        self.qualifying_attempt = env.get("GITHUB_RUN_ATTEMPT", "1")
+        folder = tempfile.mkdtemp(dir=self.root)
+        for script, arguments in QUALIFY:
+            self.step(env, script, arguments, RUNNER_TEMP=folder, AWS_ACCESS_KEY_ID="stage")
+        public = dict(env, GITHUB_EVENT_NAME="release", GITHUB_REF=f"refs/tags/v{self.version}",
+                      GITHUB_REF_NAME=f"v{self.version}", GITHUB_EVENT_PATH=self.base["GITHUB_EVENT_PATH"],
+                      GITHUB_RUN_ID=str(int(env["GITHUB_RUN_ID"]) + 10000), OPERATION="")
+        with patch.dict(os.environ, public, clear=True):
+            public["RELEASE_SOURCE"] = json.dumps(release_source.source())
+        output = Path(env["GITHUB_OUTPUT"])
+        output.write_text("")
+        self.step(public, *RESOLVE, AWS_ACCESS_KEY_ID="stage", RUNNER_TEMP=tempfile.mkdtemp(dir=self.root))
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(values["candidate"], env["CANDIDATE"])
+        public.update(QUALIFY_RUN=values["qualify_run"], QUALIFY_ATTEMPT=values["qualify_attempt"])
+        return public
+
     def publish(self, env, before_promote=lambda: None):
+        if env.get("OPERATION") == "qualify":
+            env = self.qualify(env)
         folder = tempfile.mkdtemp(dir=self.root)
         for script, arguments in PUBLISH:
             if env.get("OPERATION") == "withdraw" and (script == "release_checks" or arguments == "upload"):
@@ -205,7 +241,7 @@ class ReleaseChannel(unittest.TestCase):
 
     def test_a_release_stays_available_until_withdrawn_or_replaced(self):
         self.tag("1.2.3")
-        first = self.start(1)
+        first = self.qualify(self.start(1))
         self.assertEqual({bucket for bucket, _ in self.writes}, {"stage"})
         released = self.publish(first)
         self.assertEqual((released["sequence"], released["previous_sha256"], self.writes[-1]), (1, None, STABLE))
@@ -215,7 +251,7 @@ class ReleaseChannel(unittest.TestCase):
             saved = self.objects["download", f"commands/{first['CANDIDATE']}.json"]
             self.assertEqual(current, released)
             self.assertEqual(verified(saved, self.public), commands)
-        with patch.dict(self.states, private="failure", public="failure", live="failure"):
+        with patch.dict(self.states, private="failure", final="failure", live="failure"):
             withdrawal = self.start(2, "withdraw")
             with patch.dict(self.cdn, {"stable.json": self.objects[STABLE]}), self.assertRaisesRegex(Refused, "Public bytes"):
                 self.publish(withdrawal)
@@ -232,7 +268,7 @@ class ReleaseChannel(unittest.TestCase):
         env = dict(self.base, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
                    OPERATION="rehearse", BOUBOU_RELEASE_KEY=self.public)
         self.step(env, *CHECK, BOUBOU_SIGNING_KEY=self.private.decode())
-        for task in ("prepare", "fetch", "upload", "promote", "live"):
+        for task in ("prepare", "seal", "accept", "resolve", "fetch", "upload", "promote", "live"):
             with self.subTest(task):
                 self.refuses("Explicit withdrawal required", self.step, env, "release_channel", task)
         self.assertFalse(self.writes)
@@ -264,18 +300,58 @@ class ReleaseChannel(unittest.TestCase):
     def test_failed_evaluation_never_reaches_the_channel(self):
         self.tag("1.2.3")
         env = self.start(1)
-        for channel, public in (("private", False), ("public", True)):
+        for channel in ("private", "final"):
             with self.subTest(channel), patch.dict(self.states, {channel: "failure"}):
                 self.refuses("incomplete", self.publish, env, error=SystemExit)
-                self.assertEqual(any(bucket == "download" for bucket, _ in self.writes), public)
+                self.assertFalse(any(bucket == "download" for bucket, _ in self.writes))
         self.refuses("release changed", self.publish, env, lambda: self.release.update(body="Edited."))
         self.release["body"] = "Fixes."
         corrupt = {"macos/1.2.3/BouBou.dmg": b"corrupt"}
         self.refuses("Public bytes differ", self.publish, env, lambda: self.cdn.update(corrupt))
         self.cdn.clear()
         with patch.dict(self.states):
-            self.refuses("incomplete", self.publish, env, lambda: self.states.update(public="failure"), error=SystemExit)
+            self.refuses("incomplete", self.publish, env, lambda: self.states.update(final="failure"), error=SystemExit)
         self.assertEqual(self.publish(env)["sequence"], 1)
+
+    def test_announcement_requires_the_same_tested_downloads_and_notes(self):
+        self.tag("1.2.3")
+        draft = self.start(1)
+        for task in ("upload", "promote", "live", "resolve"):
+            self.refuses("cannot publish", self.step, draft, "release_channel", task)
+        announcement = self.qualify(draft)
+        self.assertFalse(any(bucket == "download" for bucket, _ in self.writes))
+        self.assertNotEqual(announcement["GITHUB_RUN_ID"], announcement["QUALIFY_RUN"])
+        wrong = dict(announcement, QUALIFY_ATTEMPT="2")
+        self.refuses("does not approve", self.publish, wrong)
+        with patch.dict(self.gh["actions/runs/1"], conclusion="cancelled"):
+            self.refuses("does not approve", self.publish, announcement)
+        with patch.dict(self.states, final="failure"):
+            self.refuses("incomplete", self.publish, announcement, error=SystemExit)
+        sealed = "stage", f"sealed/1/{draft['CANDIDATE']}/macos/1.2.3/BouBou.dmg"
+        with patch.dict(self.objects, {sealed: b"different"}):
+            self.refuses("Private bytes differ", self.publish, announcement)
+        published = json.loads(announcement["RELEASE_SOURCE"])
+        with patch.dict(self.release, body="Edited."):
+            event = self.root / "edited.json"
+            event.write_text(json.dumps(dict(action="published", repository=REPOSITORY, release=self.release)))
+            edited = dict(announcement, GITHUB_EVENT_PATH=str(event),
+                          RELEASE_SOURCE=json.dumps(dict(published, notes_sha256=sha256(b"Edited."))))
+            self.refuses("release changed", self.publish, edited)
+        self.assertFalse(any(bucket == "download" for bucket, _ in self.writes))
+        self.publish(announcement)
+
+    def test_a_new_successful_attempt_replaces_the_previous_approval(self):
+        self.tag("1.2.3")
+        draft = self.start(1)
+        first = self.qualify(draft)
+        self.gh["actions/runs/1/attempts/2"] = self.gh["actions/runs/1"] = dict(
+            self.gh["actions/runs/1"], run_attempt=2)
+        self.refuses("does not approve", self.publish, first)
+        second = self.qualify(dict(draft, GITHUB_RUN_ATTEMPT="2"))
+        self.assertEqual(second["QUALIFY_ATTEMPT"], "2")
+        self.assertEqual(first["CANDIDATE"], second["CANDIDATE"])
+        self.assertFalse(any(bucket == "download" for bucket, _ in self.writes))
+        self.publish(second)
 
     def test_unapproved_windows_files_block_promotion(self):
         self.tag("1.2.3")
@@ -287,14 +363,15 @@ class ReleaseChannel(unittest.TestCase):
         run = dict(id=1, run_attempt=2, head_sha="a" * 40, event="release", status="in_progress")
         jobs = WORKFLOW.replace("${{ needs.candidate.outputs.digest }}", digest).split("\n  live:\n")
         actions = []
-        for section in jobs:
+        for section, event in zip(jobs, ("workflow_dispatch", "release"), strict=True):
+            run.update(event=event, head_branch="main")
             title = re.search(r"^    name: (Verify .+)$", section, re.M)[1]
             names = re.findall(r"- name: (Accept .+)", section)
             steps = [dict(name=name, status="pending") for name in names]
             job = dict(run, run_id=1, id=42, name=title, steps=steps)
             for step in steps:
                 step["status"] = "in_progress"
-                self.assertIsNone(release_checks.request(dict(run, event="workflow_dispatch"), job))
+                self.assertIsNone(release_checks.request(dict(run, event="push"), job))
                 self.assertIsNone(release_checks.request(run, dict(job, run_attempt=1)))
                 self.assertIsNone(release_checks.request(run, dict(job, status="completed")))
                 request = release_checks.request(run, job)
@@ -302,7 +379,7 @@ class ReleaseChannel(unittest.TestCase):
                 actions.append(request["phase"])
                 step["status"] = "completed"
             self.assertIsNone(release_checks.request(run, job))
-        self.assertEqual(actions, [args.split()[0] for script, args in PUBLISH if script == "release_checks"] + ["live"])
+        self.assertEqual(actions, [args.split()[0] for script, args in QUALIFY if script == "release_checks"] + ["live"])
         self.assertEqual(LIVE, ("release_channel", "live"))
 
     def test_device_observations_match_the_signed_offer(self):
@@ -333,7 +410,7 @@ class ReleaseChannel(unittest.TestCase):
             for old in (dict(version="boubou 1.2.2"), dict(release=[0, release[1]])):
                 with patch.dict(installed["terminal"], old):
                     self.refuses("Wrong installed", release_checks.verify, request, platform, observed, self.public)
-        request["phase"] = "public"
+        request["phase"] = "final"
         self.refuses("Missing private", release_checks.verify, request, platform, observed, self.public)
         self.refuses("reused", release_checks.verify, request, platform, observed, self.public, private)
         for result in installed.values():
@@ -350,12 +427,12 @@ class ReleaseChannel(unittest.TestCase):
 
     def test_live_failure_reports_the_published_state_and_retry_cannot_switch_it_again(self):
         self.tag("1.2.3")
-        env = self.start(1)
+        env = self.qualify(self.start(1))
         with patch.dict(self.states, live="failure"), self.assertRaisesRegex(SystemExit, "incomplete"):
             self.publish(env)
         self.assertEqual(fixtures.sha256(self.objects[STABLE]), env["CANDIDATE"])
         writes = self.writes.copy()
-        with patch.dict(self.states, private="failure", public="failure"):
+        with patch.dict(self.states, private="failure", final="failure"):
             with patch.dict(self.cdn, {"stable.json": b"earlier revision"}):
                 self.refuses("Unexpected live", self.step, env, *LIVE, GITHUB_RUN_ATTEMPT="2")
             self.step(env, *LIVE, GITHUB_RUN_ATTEMPT="3")

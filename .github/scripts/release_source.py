@@ -14,9 +14,10 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I leaves it out.
-from trusted_review_gate import REPO, SHA, official, uid
+from trusted_review_gate import MAINTAINERS, REPO, SHA, official, uid
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}")
+DRAFT_ID, SHA256 = re.compile(r"[1-9][0-9]{0,17}"), re.compile(r"[0-9a-f]{64}")
 COMMENT = re.compile(r"<!--.*?(-->|\Z)", re.DOTALL)
 
 
@@ -64,16 +65,44 @@ def quality(commit):
             "Quality has not passed for this commit on main")
 
 
-def rehearsal():
+def on_main(commit):
+    main = api("git/ref/heads/main")["object"]["sha"]
+    require(SHA.fullmatch(main), "main has no valid commit")
+    # main is "identical" to or "ahead" of a commit it contains.
+    compare = api(f"compare/{commit}...{main}")
+    require(compare["status"] in ("identical", "ahead") and compare["merge_base_commit"]["sha"] == commit,
+            "main does not contain this commit")
+
+
+def rehearsal(operation="rehearse"):
     commit, version = checkout()
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and official(event["repository"])
             and os.environ["GITHUB_REF"] == "refs/heads/main" and os.environ["GITHUB_REF_PROTECTED"] == "true"
-            and event["inputs"]["operation"] == "rehearse" and event["inputs"]["expected"] == commit,
-            "Rehearsal requires the exact commit on protected main")
+            and event["inputs"]["operation"] == operation and event["inputs"]["expected"] == commit,
+            "A private build requires the exact commit on protected main")
     quality(commit)
-    require(api("git/ref/heads/main")["object"]["sha"] == commit, "main changed before rehearsal")
+    if operation == "qualify":
+        # A protected dispatch pins the tip. Keep accepting it after later merges and on retries.
+        on_main(commit)
+    else:
+        require(api("git/ref/heads/main")["object"]["sha"] == commit, "main changed before the private build")
     return {"version": version, "commit": commit}
+
+
+def qualification():
+    """The release a maintainer intends to publish. The published event must match it, as no draft is read here."""
+    build = rehearsal("qualify")
+    inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["inputs"]
+    draft_id, notes_sha256 = inputs["draft_id"], inputs["notes_sha256"]
+    require(DRAFT_ID.fullmatch(draft_id), "The draft has no valid ID")
+    require(SHA256.fullmatch(notes_sha256), "The draft has no valid notes digest")
+    # A rerun keeps the original actor, so check who started this attempt too.
+    run = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ['GITHUB_RUN_ATTEMPT']}")
+    require(run["head_sha"] == build["commit"]
+            and {uid(run[actor]["id"]) for actor in ("actor", "triggering_actor")} <= MAINTAINERS,
+            "Only trusted maintainers can qualify a release")
+    return {**build, "tag": f"v{build['version']}", "release_id": int(draft_id), "notes_sha256": notes_sha256}
 
 
 def source():
@@ -88,12 +117,7 @@ def source():
     published = identity(event["release"], tag)
 
     quality(commit)
-    main = api("git/ref/heads/main")["object"]["sha"]
-    require(SHA.fullmatch(main), "main has no valid commit")
-    # main is "identical" to or "ahead" of a commit it contains.
-    compare = api(f"compare/{commit}...{main}")
-    require(compare["status"] in ("identical", "ahead") and compare["merge_base_commit"]["sha"] == commit,
-            "main does not contain this commit")
+    on_main(commit)
 
     tag_oid = current(tag, commit, published)
     return {"version": version, "tag": tag, "commit": commit, "release_id": published[0],
@@ -115,7 +139,8 @@ def current(tag, commit, published):
 
 if __name__ == "__main__":
     try:
-        result = rehearsal() if sys.argv[1:] == ["--rehearse"] else source()
+        commands = {(): source, ("--rehearse",): rehearsal, ("--qualify",): qualification}
+        result = commands[tuple(sys.argv[1:])]()
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     except Refused as error:
         sys.exit(f"Release refused: {error}")

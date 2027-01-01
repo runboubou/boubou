@@ -25,10 +25,9 @@ jobs:
   build:
     if: >-
       github.repository == 'runboubou/boubou' && github.ref_protected &&
-      ((github.event_name == 'release' && github.event.action == 'published' && !github.event.release.prerelease &&
-        github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')) ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-        github.event.inputs.operation == 'rehearse' && github.event.inputs.expected == github.sha))
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["rehearse", "qualify"]'), github.event.inputs.operation) &&
+      github.event.inputs.expected == github.sha
     environment: release-build
     # Build on glibc 2.35 and check the actual requirements of every bundled program and library.
     runs-on: ubuntu-22.04
