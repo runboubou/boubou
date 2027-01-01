@@ -112,6 +112,27 @@ fn interrupted() -> Result<Arc<AtomicBool>> {
     Ok(stopped)
 }
 
+fn progress(label: &str) {
+    // A cache hit can check many voices from the same bundle.
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    if let Ok(mut last) = LAST.lock()
+        && *last != label
+    {
+        let _ = run::stderr(format!("{label}\n"));
+        label.clone_into(&mut last);
+    }
+}
+
+fn speech_progress(label: &str) {
+    if !io::stderr().is_terminal()
+        || !["Verifying ", "Connecting ", "Receiving "]
+            .iter()
+            .any(|prefix| label.starts_with(prefix))
+    {
+        progress(label);
+    }
+}
+
 fn run() -> Result<()> {
     if std::env::args_os().skip(1).eq(["--setup-check"]) {
         writeln!(io::stdout(), "boubou {}", env!("CARGO_PKG_VERSION"))?;
@@ -144,26 +165,8 @@ fn run() -> Result<()> {
         Some(dir) => dir,
         None => cache::account_root()?,
     };
-    if matches!(command, Action::Run(_)) && io::stderr().is_terminal() {
-        cache::listen(|label| {
-            if !["Verifying ", "Connecting ", "Receiving "]
-                .iter()
-                .any(|prefix| label.starts_with(prefix))
-            {
-                let _ = run::stderr(format!("{label}\n"));
-            }
-        });
-    } else {
-        cache::listen(|label| {
-            // A cache hit can check many voices from the same bundle.
-            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-            if let Ok(mut last) = LAST.lock()
-                && *last != label
-            {
-                let _ = run::stderr(format!("{label}\n"));
-                label.clone_into(&mut last);
-            }
-        });
+    if !matches!(command, Action::Run(_)) {
+        cache::listen(progress);
     }
     match command {
         Action::List { pins: true } => {

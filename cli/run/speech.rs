@@ -43,9 +43,16 @@ fn lines(
     stderr("Enter text to speak (/bye to exit)\n")?;
     loop {
         let bytes = read_line()?;
-        let line = str::from_utf8(&bytes)
-            .map_err(|_| Usage::new("Use UTF-8 text."))?
-            .trim_end_matches(['\r', '\n']);
+        let raw = bytes
+            .strip_suffix(b"\r\n")
+            .or_else(|| bytes.strip_suffix(b"\n"))
+            .unwrap_or(&bytes);
+        // A bounded read can split the last code point of an oversized line.
+        if raw.len() > MAX_INPUT_CHARS * 4 {
+            stderr(format!("{TOO_LONG}\n"))?;
+            continue;
+        }
+        let line = str::from_utf8(raw).map_err(|_| Usage::new("Use UTF-8 text."))?;
         if bytes.is_empty() || line.trim() == "/bye" {
             return Ok(());
         }
@@ -166,10 +173,19 @@ mod tests {
     #[test]
     fn auditions_read_literal_lines_until_bye_or_eof() -> Result<()> {
         for end in ["/bye\r\n", ""] {
-            let mut input = [" \n", "One?\n", "Two.\r\n", end].into_iter();
+            let mut split = "🎙".repeat(MAX_INPUT_CHARS + 1).into_bytes();
+            split.truncate(MAX_INPUT_CHARS * 4 + 2);
+            let mut input = [
+                b" \n".to_vec(),
+                b"One?\n".to_vec(),
+                split,
+                b"Two.\r\n".to_vec(),
+                end.as_bytes().to_vec(),
+            ]
+            .into_iter();
             let mut heard = Vec::new();
             lines(
-                || Ok(input.next().unwrap().as_bytes().to_vec()),
+                || Ok(input.next().unwrap()),
                 |line| {
                     heard.push(line.to_owned());
                     Ok(())

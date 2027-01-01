@@ -184,6 +184,12 @@ impl Run {
                 .map_err(|_| Usage::new("Unsupported voice for this model and backend."))?;
         }
 
+        boubou_runtime::models::cache::listen(if matches!(model, Model::Speech(_)) {
+            crate::speech_progress
+        } else {
+            crate::progress
+        });
+
         // A saved name is checked by the worker launch path. Never re-download on a hit.
         let mut reproduction = None;
         let mut prepare = || -> Result<Option<_>> {
