@@ -1,5 +1,6 @@
 """Native Windows signing boundaries, file inventory and per-build hashes."""
 
+from io import BytesIO
 import json
 from pathlib import Path
 import shutil
@@ -7,6 +8,7 @@ import struct
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from test_windows_installer import digest, pe_image, runtime
 from verify_signatures import read_policy
@@ -154,6 +156,124 @@ class RuntimeTest(unittest.TestCase):
         self.worker.write_bytes(pe_image(tag=99))
         with self.assertRaisesRegex(AssertionError, "receipt differs"):
             runtime.files(self.tree, cuda=False, signed=False)
+
+
+class BuildTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.plan = self.root / "plan"
+        vendor, library = pe_image(certificate=True), pe_image(tag=90)
+        self.enterContext(patch.dict(runtime.VENDORS, libraries={
+            "CRT": {"url": "https://example.test/crt.vsix", "prefix": "Contents", "signatures": ["crt"],
+                    "files": {"vendor.dll": digest(vendor)}},
+        }, cuda={
+            "cublas": {"url": "https://example.test/cublas.zip", "files": {"cublas.dll": digest(library)}},
+            "nvcc": {"url": "https://example.test/nvcc.zip"},
+        }))
+        self.packages = {"https://example.test/crt.vsix": ("Contents/vendor.dll", vendor),
+                         "https://example.test/cublas.zip": ("cublas/bin/cublas.dll", library),
+                         "https://example.test/nvcc.zip": ("nvcc/bin/nvcc.exe", b"compiler"),
+                         runtime.CCACHE["url"]: (f"{Path(runtime.CCACHE['url']).stem}/ccache.exe", b"cache")}
+        self.imports = self.enterContext(patch("stage.imported_dlls", return_value=[b"cudart64_12.dll", b"cublas64_12.dll"]))
+        self.enterContext(patch.object(runtime, "archive", self.archive))
+        self.enterContext(patch.object(runtime, "cuda_toolchain", return_value="toolchain"))
+        self.enterContext(patch.object(runtime.licenses, "ROOT", self.root))
+        self.enterContext(patch.dict(runtime.licenses.NATIVE, build_workers=self.build_workers))
+        self.enterContext(patch("subprocess.run", self.run_command))
+        self.downloads, self.checked, self.compiled = [], [], []
+
+    def archive(self, item, target):
+        self.downloads.append(item["url"])
+        data = BytesIO()
+        with zipfile.ZipFile(data, "w") as package:
+            package.writestr(*self.packages[item["url"]])
+        return zipfile.ZipFile(data)
+
+    def build_workers(self, command, env):
+        """Stand in for the build that also checks the Japanese dictionary."""
+        if Path(runtime.LLAMA).stem not in command:
+            self.assertEqual(env["GGML_CCACHE"], "OFF")
+        self.checked.append(command)
+        self.link(command, [value for flag, value in zip(command, command[1:]) if flag == "--bin"])
+
+    def run_command(self, command, *, env, **kwargs):
+        if command[0] != "cargo":
+            return
+        self.assertEqual(Path(env["CUDA_PATH"], "bin/nvcc.exe").read_bytes(), b"compiler")
+        self.assertEqual((env["CMAKE_CUDA_ARCHITECTURES"], env["CCACHE_NAMESPACE"]),
+                         (runtime.CUDA_ARCHS, "toolchain"))
+        self.compiled.append(command)
+        self.link(command, [command[command.index("-p") + 1]])
+
+    def link(self, command, names):
+        folder = Path(command[command.index("--target-dir") + 1], runtime.licenses.TARGET,
+                      "release" if "--release" in command else "debug")
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            tag = list(runtime.WORKERS).index(f"{name}.exe")
+            (folder / f"{name}.exe").write_bytes(pe_image(tag=tag))
+
+    def call(self, *args):
+        with patch("sys.argv", ["runtime.py", *map(str, args)]):
+            runtime.main()
+
+    def staged(self, output):
+        return {path.relative_to(output).as_posix(): path.read_bytes()
+                for path in output.rglob("*") if path.is_file()}
+
+    def test_a_worker_from_another_pc_completes_the_same_release(self):
+        others = [name for name in runtime.WORKERS if name != runtime.LLAMA]
+        self.call("prepare", self.plan)
+        self.assertEqual(set(self.staged(self.plan)), {f"tree/{name}" for name in (*others, "vendor.dll")})
+        self.assertEqual(self.compiled, [])
+        self.assertNotIn(Path(runtime.LLAMA).stem, self.checked[0])
+        self.assertIn("--release", self.checked[0])
+
+        remote = self.root / "remote"
+        self.call("cuda", remote)
+        self.assertEqual(set(self.staged(remote)), {runtime.LLAMA, "cublas.dll"})
+        self.assertEqual(len(self.checked), 1)
+        self.assertEqual(self.compiled[0][-4:], ["-p", "boubou-llama", "--features", "llama-cpp-2/cuda"])
+        self.assertIn("--release", self.compiled[0])
+
+        self.downloads.clear()
+        self.call("finish", self.plan, "--llama", remote / runtime.LLAMA)
+        self.assertEqual(len(self.compiled), 1)
+        self.assertEqual(self.downloads, ["https://example.test/cublas.zip"])
+        self.assertEqual((self.plan / "sign.txt").read_text().splitlines(),
+                         [f"tree/{name}" for name in (*runtime.WORKERS, "cublas.dll")])
+
+        for commands in ([("prepare",), ("finish",)], [("build", "--release", "--cuda")]):
+            local = self.root / commands[0][0]
+            for command, *flags in commands:
+                self.call(command, local, *flags)
+            self.assertEqual(self.staged(local), self.staged(self.plan))
+        self.assertEqual(self.compiled, self.compiled[:1] * 3)
+
+    def test_a_cpu_build_compiles_all_workers_together(self):
+        self.call("build", self.plan)
+        self.assertEqual(self.compiled, [])
+        self.assertNotIn("--release", self.checked[0])
+        self.assertEqual(set(self.staged(self.plan)), {
+            "policy.json", "sign.txt", *(f"tree/{name}" for name in (*runtime.WORKERS, "vendor.dll"))})
+
+    def test_an_invalid_worker_from_another_pc_never_reaches_signing(self):
+        self.call("prepare", self.plan)
+        worker = self.root / "worker.exe"
+        for data, message in ((pe_image(certificate=True), "signature state"), (pe_image(x86=True), "AMD64"),
+                              (b"text", "AMD64")):
+            worker.write_bytes(data)
+            with self.subTest(message=message), self.assertRaisesRegex(AssertionError, message):
+                self.call("finish", self.plan, "--llama", worker)
+        worker.write_bytes(pe_image())
+        self.imports.return_value = [b"kernel32.dll"]
+        with self.assertRaisesRegex(AssertionError, "CUDA runtime"):
+            self.call("finish", self.plan, "--llama", worker)
+        worker.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.call("finish", self.plan, "--llama", worker)
+        self.assertEqual(self.compiled, [])
+        self.assertFalse((self.plan / "policy.json").exists() or (self.plan / "sign.txt").exists())
 
 
 if __name__ == "__main__":

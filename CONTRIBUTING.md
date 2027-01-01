@@ -87,6 +87,17 @@ Merge a new `X.Y.Z` workspace version and wait for Quality on that `main` commit
 - Generate a separate random 32-byte `CUDA_CACHE_KEY` only in `release-build`. It authenticates the Windows CUDA compiler cache in private staging. Losing or rotating it costs a cold build. It cannot sign a release.
 - Run the [platform checks](.github/scripts/release_checks.py) on the trusted controller from a reviewed copy. During each `Accept` step, match the signed record digest in the job name to the devices' observations. Keep device reports private. Post `team-{mac,windows,linux}/release/<phase>/<sha256>` on the workflow commit with the current attempt URL as `target_url`. All three platforms must pass in this attempt.
 
+### Windows CUDA builds
+
+An isolated Windows builder can supply just the unsigned `boubou-llama.exe`. GitHub builds the other workers in parallel, fetches pinned DLLs and creates the signing list. The controller and both isolated builders must be trusted to compile the reviewed source. GitHub matches the file digest to the controller’s receipt for this commit, run and attempt.
+
+1. Create a private R2 inbox separate from staging and downloads. Expire its `runs/` objects after the rerun window. Give the controller object read/write access only there. In `release-build` set `CUDA_INBOX_ACCESS_KEY_ID` and `CUDA_INBOX_SECRET_ACCESS_KEY` with read-only access to that bucket. Keep all R2 credentials, GitHub tokens and signing identities off the builders.
+2. On each PC install the [launcher](.github/scripts/windows_cuda_worker.ps1) unchanged in `C:\ProgramData\BouBouCUDA`. Put the existing idle check there as `idle.sh` and point `reservations` at the shared PC lock directory. The OpenMachine SSH account needs Git Bash, PowerShell 7.4 or newer and permission to start the task and write `request.txt`.
+3. Register the on-demand task `\BouBouCUDA` to run `pwsh.exe -NoProfile -NonInteractive -File C:\ProgramData\BouBouCUDA\windows_cuda_worker.ps1` as a dedicated standard local user `BouBouCUDA`. Limit it to 42 minutes and one instance. The launcher stops it after 40 minutes. Grant it read access to the launcher and request, and exclusive write access to `work`. Provision Git, Python 3.11, Rust 1.101.0, Ninja, CMake 3.25+, the [Windows tools](.github/scripts/windows_toolchain.ps1) and outbound access to the pinned inputs. Isolate the account and its caches from PRs and everyday builds.
+4. Run one reviewed [CUDA observer](.github/scripts/windows_cuda_controller.py) alongside the private controller. Put its `controller.py` and the reviewed scripts on `PYTHONPATH`. Set `CUDA_INBOX`, `AWS_ENDPOINT_URL_S3` and the inbox credentials for this process only. Run `python3 -B -m windows_cuda_controller PRIMARY BACKUP` with the two verified OpenMachine host names in priority order. Set the repository variable `CUDA_INBOX` to the bucket name last.
+
+Leave the variable unset for hosted compilation. Missing capacity or an expired claim also selects GitHub and its separate authenticated compiler cache. A failed build, invalid receipt or changed file stops signing.
+
 ### Acceptance and recovery
 
 For a private signing rehearsal, use **Release → Run workflow** on protected `main`. Enter `rehearse`
