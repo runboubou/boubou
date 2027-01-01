@@ -60,6 +60,9 @@ jobs:
           tar -xzf "$RUNNER_TEMP/linux/BouBou-linux-x64.tar.gz" -C "$RUNNER_TEMP/unpacked"
           python3 -B desktop/packaging/linux/wrappers.py "$RUNNER_TEMP/unpacked/BouBou" "$RUNNER_TEMP/linux"
           cd "$RUNNER_TEMP/linux"
+          # Exercise the extracted archive on the oldest supported glibc as well as on the fresh runner.
+          ../unpacked/BouBou/BouBou --setup-check
+          test "$(../unpacked/BouBou/boubou-cli --version)" = "boubou $(jq -r .version linux-x64.json)"
           sha256sum BouBou-linux-x64.deb BouBou-linux-x64.rpm > linux-wrappers.sha256
       - name: Send the unsigned files
         id: send
@@ -124,7 +127,8 @@ jobs:
   check:
     needs: sign
     environment: release-build
-    runs-on: ubuntu-22.04
+    # Ubuntu 22.04's RPM 4.17 rejects the BouBou public certificate during import.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
       bundle: ${{ steps.check.outputs.bundle }}
