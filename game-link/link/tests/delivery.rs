@@ -842,6 +842,8 @@ fn a_released_clip_waits_for_record_capacity_and_can_still_be_cancelled() {
         c.write(&records);
         let mail = c.step();
         finish_batch(&mut c, mail);
+        // Keep the simulated game live while the large record is counted.
+        c.write(&[]);
         let samples = 320_000;
         assert!(!c.player.session.can_queue(samples * 2));
         c.game.capture_limit();
