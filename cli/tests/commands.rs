@@ -1,6 +1,6 @@
 //! What the real binary offers, and refuses before it touches anything.
 
-use boubou_runtime::test_support::passed_alone;
+use boubou_runtime::test_support::copy_program;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -98,16 +98,13 @@ fn a_closed_pipe_is_a_write_error_for_list_and_bare_help() {
 
 #[test]
 fn the_cli_checks_each_model_and_has_no_conversation_profiles() {
-    if passed_alone() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let suffix = std::env::consts::EXE_SUFFIX;
     let boubou = Boubou {
         program: dir.path().join(format!("boubou{suffix}")),
         cache: dir.path().join("repair area"),
     };
-    fs::copy(env!("CARGO_BIN_EXE_boubou"), &boubou.program).unwrap();
+    copy_program(Path::new(env!("CARGO_BIN_EXE_boubou")), &boubou.program).unwrap();
     let error = boubou.fails(&["doctor", "whisper-tiny"], 1);
     assert!(
         error.contains("boubou-whisper") && !error.contains("boubou pull"),
@@ -254,14 +251,11 @@ fn run_rejects_oversized_encoded_text_before_trying_the_model() {
 
 #[test]
 fn a_missing_worker_does_not_publish_speech_or_expose_input() {
-    if passed_alone() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let exe = dir
         .path()
         .join(format!("boubou{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(env!("CARGO_BIN_EXE_boubou"), &exe).unwrap();
+    copy_program(Path::new(env!("CARGO_BIN_EXE_boubou")), &exe).unwrap();
     let output = Command::new(exe)
         .current_dir(dir.path())
         .env("BOUBOU_HOME", dir.path().join("cache"))

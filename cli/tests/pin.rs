@@ -4,7 +4,7 @@ use boubou_runtime::models::pin::{
     hub::{Choice, Local},
 };
 #[cfg(unix)]
-use boubou_runtime::test_support::{passed_alone, write_program};
+use boubou_runtime::test_support::{copy_program, write_program};
 use std::{
     fs,
     path::Path,
@@ -146,7 +146,7 @@ fn speech() -> Record {
 #[cfg(unix)]
 #[test]
 fn offline_repair_keeps_the_selected_speaker_and_backend() {
-    if !boubou_runtime::models::pin::supported() || passed_alone() {
+    if !boubou_runtime::models::pin::supported() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -310,7 +310,7 @@ fn invalid_option_or_input_never_stages_a_pin_or_publishes_output() {
 #[cfg(unix)]
 fn cli_with_onnx(home: &Path) -> Command {
     let program = home.join("boubou");
-    fs::copy(env!("CARGO_BIN_EXE_boubou"), &program).unwrap();
+    copy_program(Path::new(env!("CARGO_BIN_EXE_boubou")), &program).unwrap();
     write_program(&home.join("boubou-onnx"), "#!/bin/sh\nexit 1\n");
 
     let mut command = Command::new(program);
@@ -352,9 +352,6 @@ fn a_full_custom_store_keeps_recovery_in_the_same_store() -> anyhow::Result<()> 
 #[cfg(unix)]
 #[test]
 fn an_explicit_default_cache_can_override_boubou_home() {
-    if passed_alone() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();
     let mut doctor = cli_with_onnx(&home);
