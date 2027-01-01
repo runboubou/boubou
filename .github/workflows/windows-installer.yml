@@ -16,6 +16,8 @@ on:
       STAGE_ACCESS_KEY_ID: {required: true}
       STAGE_SECRET_ACCESS_KEY: {required: true}
       CUDA_CACHE_KEY: {required: true}
+      CUDA_INBOX_ACCESS_KEY_ID: {required: false}
+      CUDA_INBOX_SECRET_ACCESS_KEY: {required: false}
       AZURE_CLIENT_ID: {required: true}
       AZURE_TENANT_ID: {required: true}
       AZURE_SUBSCRIPTION_ID: {required: true}
@@ -330,8 +332,11 @@ jobs:
     needs: tag
     environment: release-build
     runs-on: windows-2025
-    # A new CUDA toolkit or MSVC build still needs a complete compile.
-    timeout-minutes: 240
+    # Allow a full hosted compile even if the controller disappears after claiming.
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      statuses: read
     env:
       CCACHE_DIR: ${{ github.workspace }}\cuda-cache
       CCACHE_MAXSIZE: 1G
@@ -345,7 +350,30 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      # The controller only starts a build when this job requests an inbox delivery.
+      - name: ${{ vars.CUDA_INBOX != '' && 'Build the other Windows workers' || 'Build the non-CUDA workers' }}
+        timeout-minutes: 45
+        shell: pwsh
+        run: |
+          . ./.github/scripts/windows_toolchain.ps1
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B desktop/packaging/windows/runtime.py prepare plan
+      - name: Receive the unsigned CUDA worker
+        id: cuda
+        if: vars.CUDA_INBOX != ''
+        timeout-minutes: 62
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CUDA_INBOX_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CUDA_INBOX_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: ${{ vars.R2_ENDPOINT }}
+          CUDA_INBOX: ${{ vars.CUDA_INBOX }}
+          STAGE_BUCKET: ${{ vars.STAGE_BUCKET }}
+          DOWNLOAD_BUCKET: ${{ vars.DOWNLOAD_BUCKET }}
+        run: python -B .github/scripts/windows_cuda.py
       - name: Restore authenticated CUDA objects
+        if: steps.cuda.outputs.verified != 'true'
         continue-on-error: true
         timeout-minutes: 3
         env: &cuda-cache
@@ -355,21 +383,26 @@ jobs:
           STAGE_BUCKET: ${{ vars.STAGE_BUCKET }}
           CUDA_CACHE_KEY: ${{ secrets.CUDA_CACHE_KEY }}
         run: python -B .github/scripts/windows_cuda_cache.py restore
-      - name: Build the native workers against the pinned CUDA toolkit
+      - name: Complete the native workers and generate the signing plan
         id: workers
         timeout-minutes: 225
         shell: pwsh
+        env:
+          VERIFIED: ${{ steps.cuda.outputs.verified }}
         run: |
-          . ./.github/scripts/windows_toolchain.ps1
-          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target $env:TARGET
-          python -B desktop/packaging/windows/runtime.py build plan --release --cuda
+          if ($env:VERIFIED -eq 'true') {
+            python -B desktop/packaging/windows/runtime.py finish plan --llama "$env:RUNNER_TEMP/boubou-llama.exe"
+          } else {
+            . ./.github/scripts/windows_toolchain.ps1
+            python -B desktop/packaging/windows/runtime.py finish plan
+          }
       - name: Send the signing inputs
         id: send
         env: *stage
         run: python -B .github/scripts/release_store.py put plan tree policy.json sign.txt
       # Keep completed compiler outputs even if a later file or the handoff failed.
       - name: Save CUDA objects for retries and subsequent releases
-        if: ${{ !cancelled() && steps.workers.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.cuda.outputs.verified != 'true' && steps.workers.outcome != 'skipped' }}
         continue-on-error: true
         timeout-minutes: 3
         env: *cuda-cache

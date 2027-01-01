@@ -297,7 +297,7 @@ def prepare_tool(scratch):
     return tool
 
 
-def require_clean_start(exe):
+def imported_dlls(exe):
     # The host names the workers' CRT files to verify them. Check PE imports
     # instead of treating the inventory (or an embedded package) as a dependency.
     vswhere = Path(os.environ["ProgramFiles(x86)"], "Microsoft Visual Studio/Installer/vswhere.exe")
@@ -309,7 +309,11 @@ def require_clean_start(exe):
     imports = subprocess.check_output([tools[-1], "/nologo", "/dependents", exe]).lower()
     dlls = [line.strip() for line in imports.splitlines() if line.endswith(b".dll")]
     require(dlls, f"Cannot read {exe.name} imports")
-    require(not any(name.startswith((b"vcruntime", b"msvcp140")) for name in dlls),
+    return dlls
+
+
+def require_clean_start(exe):
+    require(not any(name.startswith((b"vcruntime", b"msvcp140")) for name in imported_dlls(exe)),
             f"{exe.name} needs the Visual C++ runtime, which a clean Windows PC does not have")
 
 
