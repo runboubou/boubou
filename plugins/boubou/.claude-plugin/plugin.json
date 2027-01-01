@@ -1,5 +1,6 @@
 {
   "name": "boubou",
+  "displayName": "BouBou",
   "version": "1.0.0",
   "description": "Narrate scripts, transcribe recordings, and run speech and language models locally with BouBou.",
   "author": { "name": "BouBou" },
@@ -8,5 +9,6 @@
   "repository": "https://github.com/runboubou/boubou",
   "icon": "./assets/boubou-logo.png",
   "documentationUrl": "https://runboubou.com/docs/",
+  "privacyPolicyUrl": "https://github.com/runboubou/boubou/blob/main/plugins/boubou/README.md#privacy",
   "supportUrl": "https://github.com/runboubou/boubou/issues"
 }

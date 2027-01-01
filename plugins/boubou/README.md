@@ -10,4 +10,8 @@ npx skills add runboubou/boubou --skill boubou
 
 Try “Read script.txt in French and save each line as a separate WAV.” For an offline project, ask the agent to use only models and voices already on your computer.
 
-BouBou runs inference locally. Your agent can read the files you give it and may send their contents to its provider. It can also fetch public documentation and download missing models. The plugin includes instructions only.
+## Privacy
+
+This plugin contains instructions only. It has no hosted service or analytics. Your agent can pass scripts, recordings, and prompts to BouBou on your computer for local inference. You control how long to keep saved audio and transcripts. Delete them from the output folder when you no longer need them.
+
+Your agent may send file contents and command output to its provider under that provider’s policies. Fetching guides or models contacts the documentation site or model host, which can see your IP address and the requested URL. Keep private content out of lookup requests.

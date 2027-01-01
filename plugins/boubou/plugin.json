@@ -15,6 +15,7 @@
         "shortDescription": "Local voiceovers, transcription, and language models",
         "developerName": "BouBou",
         "websiteURL": "https://runboubou.com/",
+        "privacyPolicyURL": "https://github.com/runboubou/boubou/blob/main/plugins/boubou/README.md#privacy",
         "defaultPrompt": [
           "Narrate script.txt in English and save a WAV for each line.",
           "Transcribe this recording with a local model.",
