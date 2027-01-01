@@ -39,7 +39,7 @@ jsonschema.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.6"
+mach2 = "0.8"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
