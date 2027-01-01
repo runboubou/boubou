@@ -5,6 +5,8 @@ use ort::{
 };
 
 pub(super) fn cpu(bytes: &[u8], prepack: bool, pinned_kokoro: bool) -> ort::Result<Session> {
+    #[cfg(test)]
+    crate::loader::init_for_tests();
     // One thread makes some quantized Kokoro exports return non-finite audio.
     let least = if pinned_kokoro { 2 } else { 1 };
     let threads = crate::worker::available_threads().clamp(least, 4);

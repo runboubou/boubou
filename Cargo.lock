@@ -519,6 +519,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokenizers 0.23.2",
  "unicode-normalization",
  "windows-sys 0.61.2",
