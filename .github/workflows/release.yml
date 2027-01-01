@@ -72,6 +72,11 @@ jobs:
           BOUBOU_RELEASE_KEY: ${{ vars.BOUBOU_RELEASE_KEY }}
           BOUBOU_SIGNING_KEY: ${{ secrets.BOUBOU_SIGNING_KEY }}
         run: python3 -B .github/scripts/release_channel.py check
+      - name: Match the RPM key before reserving any downloads
+        if: inputs.operation == 'rehearse' || inputs.operation == 'qualify'
+        env:
+          BOUBOU_RPM_SIGNING_KEY: ${{ secrets.BOUBOU_RPM_SIGNING_KEY }}
+        run: python3 -B .github/scripts/rpm_signature.py check
 
   verify:
     needs: source
