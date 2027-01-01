@@ -1,14 +1,14 @@
 {
   "name": "boubou",
   "displayName": "BouBou",
-  "version": "1.0.0",
-  "description": "Narrate scripts, transcribe recordings, and run speech and language models locally with BouBou.",
+  "version": "1.0.1",
+  "description": "Transcribe recordings, detect speech, and run language models locally with BouBou.",
   "author": { "name": "BouBou" },
   "license": "MIT",
   "homepage": "https://runboubou.com/",
   "repository": "https://github.com/runboubou/boubou",
   "icon": "./assets/boubou-logo.png",
   "documentationUrl": "https://runboubou.com/docs/",
-  "privacyPolicyUrl": "https://github.com/runboubou/boubou/blob/main/plugins/boubou/README.md#privacy",
+  "privacyPolicyUrl": "https://github.com/runboubou/boubou/blob/claude-directory/plugins/boubou/README.md#privacy",
   "supportUrl": "https://github.com/runboubou/boubou/issues"
 }
