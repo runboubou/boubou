@@ -43,11 +43,11 @@ def compile_worker(ssh, host, commit, path, timeout):
 cd /c/ProgramData/BouBouCUDA || exit 75
 test "$(sha256sum windows_cuda_worker.ps1 | cut -d' ' -f1)" = {pin} || exit 75
 bash idle.sh </dev/null >&2 || exit 75
-command -v pwsh.exe >/dev/null || exit 75
+test -x tools/pwsh/pwsh.exe || exit 75
 guard=reservations/pc.lock
 mkdir "$guard" || exit 75
 trap 'rmdir "$guard"' EXIT
-pwsh.exe -NoProfile -NonInteractive -File ./windows_cuda_worker.ps1 {commit} </dev/null
+tools/pwsh/pwsh.exe -NoProfile -NonInteractive -File ./windows_cuda_worker.ps1 {commit} </dev/null
 """
     with path.open("wb") as output:
         result = subprocess.run([*ssh, host, "bash -s"], input=command.encode(), stdout=output,
