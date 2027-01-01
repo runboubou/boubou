@@ -11,8 +11,8 @@ on:
     secrets:
       STAGE_ACCESS_KEY_ID: {required: true}
       STAGE_SECRET_ACCESS_KEY: {required: true}
-      # Supplied only by the signing job's environment. Callers do not pass this key.
-      BOUBOU_RPM_SIGNING_KEY: {required: false}
+      # The caller maps the name. Only the signing job's environment holds the value.
+      BOUBOU_RPM_SIGNING_KEY: {required: true}
     outputs:
       bundle:
         description: Digest of the checked handoff holding the archive, .deb, .rpm and linux-x64.json

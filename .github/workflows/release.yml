@@ -132,6 +132,7 @@ jobs:
     if: *installers
     uses: ./.github/workflows/linux-installer.yml
     secrets:
+      BOUBOU_RPM_SIGNING_KEY: ${{ secrets.BOUBOU_RPM_SIGNING_KEY }}
       STAGE_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
       STAGE_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
     with:

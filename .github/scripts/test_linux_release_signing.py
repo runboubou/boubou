@@ -12,7 +12,12 @@ SIGNATURE = 'python3 -B .github/scripts/rpm_signature.py {} "$RUNNER_TEMP/linux/
 class LinuxReleaseSigningTests(unittest.TestCase):
     def test_checkout_checks_the_key_only_before_a_build(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertEqual(release.count("secrets.BOUBOU_RPM_SIGNING_KEY"), 1)
+        self.assertEqual(release.count("secrets.BOUBOU_RPM_SIGNING_KEY"), 2)
+        # The preflight can pass even when the reusable workflow receives an empty secret.
+        linux = release.split("\n  linux:\n")[1].split("\n  rehearsal:\n")[0]
+        self.assertIn("uses: ./.github/workflows/linux-installer.yml", linux)
+        self.assertIn("    secrets:\n      BOUBOU_RPM_SIGNING_KEY: ${{ secrets.BOUBOU_RPM_SIGNING_KEY }}\n", linux)
+        self.assertIn("      BOUBOU_RPM_SIGNING_KEY: {required: true}\n", WORKFLOW.split("\njobs:")[0])
         source = release.split("\n  source:\n")[1].split("\n  verify:\n")[0]
         check, = [step for step in source.split("\n      - ") if "secrets.BOUBOU_RPM_SIGNING_KEY" in step]
         self.assertIn("if: inputs.operation == 'rehearse' || inputs.operation == 'qualify'", check)
