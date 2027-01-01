@@ -1,0 +1,12 @@
+{
+  "name": "boubou",
+  "version": "1.0.0",
+  "description": "Narrate scripts, transcribe recordings, and run speech and language models locally with BouBou.",
+  "author": { "name": "BouBou" },
+  "license": "MIT",
+  "homepage": "https://runboubou.com/",
+  "repository": "https://github.com/runboubou/boubou",
+  "icon": "./assets/boubou-logo.png",
+  "documentationUrl": "https://runboubou.com/docs/",
+  "supportUrl": "https://github.com/runboubou/boubou/issues"
+}

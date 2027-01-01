@@ -1,0 +1,28 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "boubou",
+  "version": "1.0.0",
+  "description": "Narrate scripts, transcribe recordings, and run speech and language models locally with BouBou.",
+  "author": { "name": "BouBou" },
+  "license": "MIT",
+  "homepage": "https://runboubou.com/",
+  "repository": "https://github.com/runboubou/boubou",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "BouBou",
+        "shortDescription": "Local voiceovers, transcription, and language models",
+        "developerName": "BouBou",
+        "websiteURL": "https://runboubou.com/",
+        "defaultPrompt": [
+          "Narrate script.txt in English and save a WAV for each line.",
+          "Transcribe this recording with a local model.",
+          "Which Japanese voices are installed on this computer?"
+        ],
+        "composerIcon": "./assets/boubou-logo.png",
+        "logo": "./assets/boubou-logo.png"
+      }
+    }
+  }
+}
