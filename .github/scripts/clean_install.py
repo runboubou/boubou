@@ -155,8 +155,11 @@ def install(package, route, record):
         (Path.cwd() / "install.sh").write_text(hosted["scripts"]["install.sh"])
         program(Path.cwd() / "curl", '#!/bin/sh\ncase "$*" in *--cacert*) exec /usr/bin/curl "$@";; '
                 '*https://runboubou.com/install.sh) cat install.sh; exit;; esac\n' + CURL)
-        run("/bin/bash", "-c", line + ' && boubou --version', timeout=180,
+        # This shell did not search the personal bin when the installation started.
+        run("/bin/bash", "-c", line + ' && boubou --version && boubou run --help', timeout=180,
             env=dict(os.environ, PATH=f"{Path.cwd()}:{os.environ['PATH']}", CHANNEL=record.read_text(), DOWNLOAD=str(package)))
+        require(Path(commands.SYSTEM_COMMAND).read_bytes() == commands.launcher(False).encode(),
+                "Unexpected system command")
     else:
         if route == "app":
             run("tar", "-xzf", package)
@@ -257,7 +260,7 @@ def main(route):
         os.environ["PATH"] = os.path.expandvars(r"%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\WindowsPowerShell\v1.0")
     else:
         os.environ.pop("ZDOTDIR", None)
-        os.environ.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", SHELL="/bin/zsh" if installed.MAC else "/bin/bash")
+        os.environ.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin", SHELL="/bin/zsh" if installed.MAC else "/bin/bash")
     installed.require_clean()
     with chdir(download):
         install(package, route, stable)

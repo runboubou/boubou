@@ -155,7 +155,14 @@ class InstallCommands(unittest.TestCase):
         self.home, self.tools = self.root / "hömé dir", self.root / "tools"
         self.home.mkdir()
         program(self.tools / "curl", CURL)
-        self.env = {"CHANNEL": CHANNEL, "HOME": str(self.home), "PATH": f"{self.tools}:/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "dumb"}
+        self.shared = self.root / "local/bin/boubou"
+        self.shared.parent.mkdir(parents=True)
+        program(self.tools / "sudo", '#!/bin/sh\ntouch "$HOME/prompted"\n[ -z "$DECLINE" ] || exit 1\nexec "$@"\n')
+        self.env = {"CHANNEL": CHANNEL, "HOME": str(self.home), "TERM": "dumb",
+                    "PATH": f"{self.tools}:{self.shared.parent}:/usr/bin:/bin:/usr/sbin:/sbin"}
+
+    def isolate(self, script):
+        return script.replace("/usr/local", str(self.root / "local")).replace("/usr/bin/sudo", str(self.tools / "sudo"))
 
     def linux(self):
         program(self.tools / "uname", "#!/bin/sh\necho Linux x86_64\n")
@@ -167,7 +174,7 @@ class InstallCommands(unittest.TestCase):
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(self.root / "BouBou", "BouBou/BouBou")
         self.env["DOWNLOAD"] = str(archive)
-        return command("linux-x64", archive)
+        return self.isolate(command("linux-x64", archive))
 
     def paste(self, line, before="", after="", shell=("/bin/bash", "--norc", "--noediting", "-i"), **env):
         """Type the line into an interactive shell, as a paste without bracketing does."""
@@ -197,39 +204,48 @@ class InstallCommands(unittest.TestCase):
         self.assertIn("Local service: not running.", output)
         self.assertEqual(output.rpartition("path=")[2].count(".local/bin"), 1)
 
-    def test_hosted_script_selects_the_package_and_rechecks_after_download(self):
-        self.linux()
-        program(self.tools / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; *) echo Linux x86_64;; esac\n')
+    def hosted(self, platform):
         file = Path(self.env["DOWNLOAD"])
-        item = dict(url="https://dl.runboubou.com/linux/1.2.3/" + file.name,
+        item = dict(url=f"https://dl.runboubou.com/{platform}/{VERSION}/" + file.name,
                     size=file.stat().st_size, sha256=hashlib.sha256(file.read_bytes()).hexdigest())
         offer = dict(version=VERSION, artifacts={key: item for key in ("linux-x64", "macos-arm64", "windows-x64")})
         release = commands.downloads(offer, hashlib.sha256(CHANNEL.encode()).hexdigest())
         line = release["commands"]["linux-x64"]
-        shell = release["scripts"]["install.sh"]
-        script = self.home / "install.sh"
+        self.assertEqual(line, "curl -fsSL https://runboubou.com/install.sh | sh")
+        self.assertEqual(line, release["commands"]["macos-arm64"])
+        readme = (Path(__file__).resolve().parents[2] / "README.md").read_text()
+        self.assertEqual(readme.splitlines().count(line), 2)
+        shell = self.isolate(release["scripts"]["install.sh"])
         program(self.tools / "curl", '#!/bin/sh\ncase "$*" in *https://runboubou.com/install.sh) '
                 'cat "$HOME/install.sh"; exit "${FETCH_STATUS:-0}";; esac\n' + CURL)
+        return line, shell
+
+    def test_hosted_script_selects_the_package_and_rechecks_after_download(self):
+        self.linux()
+        program(self.tools / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; *) echo Linux x86_64;; esac\n')
+        line, shell = self.hosted("linux")
+        script = self.home / "install.sh"
         ran = self.home / "installer-ran"
         shells = [("/bin/bash", "--norc", "--noediting", "-i")]
         if shutil.which("zsh"):
             shells.append(("zsh", "-fi"))
-        for body, status in [("", "22"), ("", "0"), (shell, "18")]:
+        # A bare pipe returns sh's status, even on an empty response.
+        # Neither empty input nor an incomplete case may start the installer.
+        for body in ("", shell.rsplit("esac", 1)[0]):
             script.write_text(body)
             for caller in shells:
-                with self.subTest(shell=caller[0], fetch_status=status):
-                    output = self.paste(line + " && bb=continued", before="bb=keep", after='echo "left=$bb"',
-                                        shell=caller, FETCH_STATUS=status)
-                    self.assertIn("status=1", output)
-                    self.assertIn("left=keep\n", output)
-                    self.assertFalse(ran.exists())
-        script.write_text(shell.rsplit("esac", 1)[0])
-        self.assertNotIn("status=0", self.paste(line))
-        self.assertFalse(ran.exists())
+                output = self.paste(line, shell=caller, FETCH_STATUS="18")
+                self.assertNotIn("is installed.", output)
+                self.assertFalse(ran.exists())
+                self.assertFalse(self.shared.exists())
         script.write_text(shell)
         self.assertIn(STALE, self.paste(line, AFTER_DOWNLOAD="withdrawn"))
         self.assertFalse(ran.exists())
-        result = self.paste(line, after="boubou --version")
+        result = self.paste(line, after="echo path=$PATH; boubou --version")
+        self.assertIn(f"path={self.env['PATH']}\n", result)
+        self.assertEqual(self.shared.read_text(), commands.launcher(False))
+        self.assertFalse((self.home / "prompted").exists())
+        first = self.shared.stat().st_ino
         self.assertIn("status=0", result)
         self.assertIn("Try it: boubou run", result)
         self.assertIn(f"boubou {VERSION}\n", result.rpartition("status=0")[2])
@@ -239,39 +255,60 @@ class InstallCommands(unittest.TestCase):
         if shutil.which("zsh"):
             result = self.paste(line, shell=("zsh", "-fi"), after="boubou --version")
             self.assertIn(f"boubou {VERSION}\n", result.rpartition("status=0")[2])
+        self.assertEqual(self.shared.stat().st_ino, first)
         program(self.tools / "uname", "#!/bin/sh\necho Other\n")
         self.assertIn("status=1", self.paste(line))
         self.assert_clean()
 
+    def test_only_registers_a_shared_command_if_needed_and_authorized(self):
+        line = self.linux()
+        self.shared.parent.rmdir()
+        self.shared.parent.parent.rmdir()
+        prompted = self.home / "prompted"
+        personal = self.home / ".local/bin"
+        output = self.paste(line, PATH=f"{self.env['PATH']}:{personal}", after="boubou --version")
+        self.assertIn(f"boubou {VERSION}\n", output.rpartition("status=0")[2])
+        self.assertFalse(prompted.exists())
+        self.assertFalse(self.shared.exists())
+
+        output = self.paste(line, DECLINE="1", after='echo "$PATH"')
+        self.assertTrue(prompted.exists())
+        self.assertFalse(self.shared.exists())
+        self.assertIn("status=1", output)
+        self.assertIn("export PATH=", output)
+        self.assertIn("Use the full path", output)
+        self.assertIn(self.env["PATH"], output)
+
+        output = self.paste(line, after="boubou --version")
+        self.assertIn(f"boubou {VERSION}\n", output.rpartition("status=0")[2])
+        self.assertNotIn(str(self.home), self.shared.read_text())
+        other = self.root / "second home"
+        program(other / ".local/opt/boubou/boubou", '#!/bin/sh\nprintf "%s\\n" "$@"\nexit 42\n')
+        result = subprocess.run([self.shared, "run", "two words"], env=self.env | {"HOME": str(other)},
+                                capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout), (42, "run\ntwo words\n"))
+
     def test_another_boubou_is_reported_and_never_run(self):
         line = self.linux()
-        foreign = self.tools / "boubou"
-        cli = self.home / ".local/opt/boubou/boubou"
-        for before, found, fix in (("alias boubou='touch ran'", "a shell alias", "unalias boubou"),
-                                   ("boubou() { touch ran; }", "a shell function", "unset -f boubou"),
-                                   ("", str(foreign), f'export PATH="{self.home}/.local/bin:$PATH"')):
-            with self.subTest(found=found):
-                if not before:
-                    program(foreign, "#!/bin/sh\ntouch ran\n")
-                output = self.paste(line, before=before, after=f"{fix}\nboubou --version")
-                self.assertIn(f"left unchanged: {found}\n", output)
-                self.assertIn(f"instead: {fix}\n", output)
-                self.assertIn(f'Try it: "{cli}" run', output)
-                self.assertIn(f"boubou {VERSION}\n", output.rpartition("status=0")[2])
-                self.assertFalse((self.root / "ran").exists())
-
-        # Removing an alias must not select an unrelated shim that comes next.
-        fix = f'unalias boubou; export PATH="{self.home}/.local/bin:$PATH"'
-        output = self.paste(line, before="alias boubou='touch ran'", after=f"{fix}\nboubou --version")
-        self.assertIn(f"instead: {fix}\n", output)
-        self.assertIn(f"boubou {VERSION}\n", output.rpartition("status=0")[2])
+        program(self.shared, "#!/bin/sh\ntouch ran\n")
+        output = self.paste(line, before="alias boubou='touch ran'", after="alias boubou")
+        self.assertIn(f"left unchanged: {self.shared}\n", output)
+        self.assertIn("export PATH=", output)
+        self.assertIn("touch ran", output.rpartition("status=1")[2])
+        self.assertEqual(self.shared.read_text(), "#!/bin/sh\ntouch ran\n")
         self.assertFalse((self.root / "ran").exists())
+        self.shared.unlink()
+        self.shared.symlink_to("missing")
+        output = self.paste(line)
+        self.assertIn("status=1", output)
+        self.assertEqual(os.readlink(self.shared), "missing")
+        self.assertFalse((self.home / "prompted").exists())
+        self.shared.unlink()
 
         # Something else already has our name in a folder that is not on the PATH. It must not get there.
         link = self.home / ".local/bin/boubou"
         link.unlink()
         program(link, "#!/bin/sh\ntouch ran\n")
-        foreign.unlink()
         output = self.paste(line, after="echo path=$PATH")
         self.assertIn("boubou is not on your PATH.", output)
         self.assertNotIn(".local/bin", output.rpartition("path=")[2])
@@ -325,8 +362,15 @@ class InstallCommands(unittest.TestCase):
         image = self.root / "BouBou.dmg"
         subprocess.run(["hdiutil", "create", "-quiet", "-fs", "HFS+", "-srcfolder", source, image], check=True)
         self.env["DOWNLOAD"] = str(image)
-        line = command("macos-arm64", image)
-        line = line.replace("/usr/bin/curl", str(self.tools / "curl"))
+
+        def personal_app(script):
+            return script.replace('"/Applications/BouBou.app', f'"{self.root}/Applications/BouBou.app').replace(
+                'bundle=/Applications/BouBou.app', f'bundle={self.root}/Applications/BouBou.app')
+
+        line, shell = self.hosted("macos")
+        script = self.home / "install.sh"
+        shell = personal_app(shell).replace("/usr/bin/curl", str(self.tools / "curl"))
+        script.write_text(shell)
         zsh = ("/bin/zsh", "-fi")
         output = self.paste(line, shell=zsh)
         self.assertIn("Apple could not verify the disk image.", output)
@@ -337,11 +381,11 @@ class InstallCommands(unittest.TestCase):
         program(self.tools / "codesign", '#!/bin/sh\ncase "$*" in *" /Applications/"*) exit 1;; esac\n'
                                          "echo TeamIdentifier=TEST >&2\n")
         program(self.tools / "spctl", "#!/bin/sh\n")
-        line = line.replace("/usr/bin/codesign", str(self.tools / "codesign"))
-        line = line.replace("/usr/sbin/spctl", str(self.tools / "spctl"))
+        shell = shell.replace("/usr/bin/codesign", str(self.tools / "codesign"))
+        script.write_text(shell.replace("/usr/sbin/spctl", str(self.tools / "spctl")))
         output = self.paste(line, shell=zsh, before="alias boubou='touch ran'", after="unalias boubou\nboubou --version")
         self.assertIn(f"BouBou {VERSION} is installed.", output)
-        self.assertIn("left unchanged: a shell alias\n", output)
+        self.assertEqual(self.shared.read_text(), personal_app(commands.launcher(True)))
         self.assertIn(f"boubou {VERSION}\n", output.rpartition("status=0")[2])
         self.assertNotIn(str(self.home), subprocess.check_output(["/sbin/mount"], text=True))
         self.assert_clean()
@@ -353,21 +397,19 @@ class InstallCommands(unittest.TestCase):
         # shared location at a second fixture, never the machine's actual app.
         shared = self.root / commands.MAC_CLI
         program(shared, "#!/bin/sh\necho boubou 0.1.0\n")
-        line = line.replace('"/Applications/BouBou.app', f'"{self.root}/Applications/BouBou.app')
-        line = line.replace("bundle=/Applications/BouBou.app", f"bundle={self.root}/Applications/BouBou.app")
         older.symlink_to(shared)
         (self.home / "bin").mkdir()
         (self.home / "bin/boubou").symlink_to(f"../{commands.MAC_CLI}")
         output = self.paste(line, shell=zsh, after="echo path=$PATH; boubou --version")
         self.assertIn(f"BouBou {VERSION} is installed.", output)
         self.assertIn("Try it: boubou run", output)
-        self.assertIn(f"path={self.env['PATH']}:{self.home}/bin\nboubou {VERSION}\n", output)
+        self.assertIn(f"path={self.env['PATH']}\nboubou {VERSION}\n", output)
         foreign = self.tools / "boubou"
         program(foreign, "#!/bin/sh\ntouch ran\n")
-        fix = f'export PATH="{self.home}/bin:$PATH"'
+        fix = 'export PATH="$HOME/bin:$PATH"'
         output = self.paste(line, shell=zsh, after=f"{fix}\nboubou --version")
         self.assertIn(f"left unchanged: {foreign}\n", output)
-        self.assertIn(f"instead: {fix}\n", output)
+        self.assertIn("export PATH=", output)
         self.assertIn(f"boubou {VERSION}\n", output.rpartition("status=0")[2])
         self.assertFalse((self.root / "ran").exists())
 

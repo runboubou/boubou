@@ -12,7 +12,10 @@ import time
 
 from release_store import digest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests/smoke"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/smoke"))
+sys.path.insert(0, str(ROOT / "desktop/packaging"))
+import commands
 import smoke_transcription_api as api
 from smoke_transcription_api import require
 
@@ -55,8 +58,17 @@ def command(terminal):
         shell = ["/bin/zsh", "-lc"] if MAC else ["/bin/bash", "-ic"]
         shell.append("command -v boubou")
     found = subprocess.check_output(shell, text=True, timeout=20).strip().splitlines()[-1]
-    require(cli.samefile(found), "A new terminal did not resolve the installed command")
-    return Path(found)
+    if cli.samefile(found):
+        return Path(found)
+    # A fresh shell may find the shared command before the personal bin.
+    # Check the file itself before exercising it. Keep the real path for restart.
+    launcher = Path(found)
+    require(not WINDOWS and found == commands.SYSTEM_COMMAND and not launcher.is_symlink()
+            and launcher.is_file() and launcher.read_bytes() == commands.launcher(MAC).encode(),
+            "A new terminal resolved an unexpected launcher")
+    require(subprocess.check_output([launcher, "--version"], timeout=20)
+            == subprocess.check_output([cli, "--version"], timeout=20), "Wrong launcher version")
+    return cli
 
 
 def observe(cli, *, headless):
