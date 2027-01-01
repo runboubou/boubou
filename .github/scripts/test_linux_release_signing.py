@@ -41,6 +41,13 @@ class LinuxReleaseSigningTests(unittest.TestCase):
         places = [JOBS["sign"].index(step) for step in steps]
         self.assertEqual(places, sorted(places))
 
+    def test_startup_on_the_glibc_baseline_and_a_fresh_rpm_verifier(self):
+        self.assertIn("runs-on: ubuntu-22.04\n", JOBS["build"])
+        self.assertIn("runs-on: ubuntu-24.04\n", JOBS["check"])
+        for job, folder in (("build", "unpacked"), ("check", "archive")):
+            self.assertIn(f"../{folder}/BouBou/BouBou --setup-check", JOBS[job])
+            self.assertIn(f"../{folder}/BouBou/boubou-cli --version", JOBS[job])
+
     def test_the_check_verifies_the_signed_handoff_before_using_it(self):
         check = JOBS["check"]
         self.assertIn("needs: sign\n", check)
