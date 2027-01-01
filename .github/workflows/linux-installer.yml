@@ -1,6 +1,7 @@
 name: Linux installer
 
-# Build the Linux archive, deb and rpm packages, then check the same files on a fresh runner.
+# Build the Linux archive, deb and rpm packages, sign the rpm, then check the same files on a fresh runner.
+# Only the signing step receives the RPM key. Never run installer code in that job.
 on:
   workflow_call:
     inputs:
@@ -10,6 +11,8 @@ on:
     secrets:
       STAGE_ACCESS_KEY_ID: {required: true}
       STAGE_SECRET_ACCESS_KEY: {required: true}
+      # Supplied only by the signing job's environment. Callers do not pass this key.
+      BOUBOU_RPM_SIGNING_KEY: {required: false}
     outputs:
       bundle:
         description: Digest of the checked handoff holding the archive, .deb, .rpm and linux-x64.json
@@ -67,10 +70,59 @@ jobs:
           STAGE_BUCKET: ${{ vars.STAGE_BUCKET }}
         run: |
           python3 -B .github/scripts/release_store.py put "$RUNNER_TEMP/linux" \
+            linux-x64.json linux-wrappers.sha256 BouBou-linux-x64.tar.gz BouBou-linux-x64.deb BouBou-linux-x64.rpm
+
+  sign:
+    needs: build
+    environment: release-authority
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      transfer: ${{ steps.send.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            /Cargo.toml
+            .github/scripts/release_store.py
+            .github/scripts/rpm_signature.py
+            desktop/packaging/linux/boubou-rpm.asc
+          sparse-checkout-cone-mode: false
+      - name: Receive the unsigned files
+        env: *stage
+        run: python3 -B .github/scripts/release_store.py get "${{ needs.build.outputs.transfer }}" "$RUNNER_TEMP/linux"
+      - name: Check the unsigned packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnupg rpm
+          cd "$RUNNER_TEMP/linux"
+          sha256sum BouBou-linux-x64.deb BouBou-linux-x64.rpm | cmp - linux-wrappers.sha256
+          sha256sum linux-x64.json BouBou-linux-x64.tar.gz BouBou-linux-x64.deb > ../unchanged.sha256
+      - name: Sign and verify the RPM
+        env:
+          BOUBOU_RPM_SIGNING_KEY: ${{ secrets.BOUBOU_RPM_SIGNING_KEY }}
+        run: |
+          : "${BOUBOU_RPM_SIGNING_KEY:?}"
+          python3 -B .github/scripts/rpm_signature.py sign "$RUNNER_TEMP/linux/BouBou-linux-x64.rpm"
+      # A reserved version cannot change, so reject a bad signature first.
+      - name: Hash the final packages
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/linux"
+          sha256sum -c ../unchanged.sha256
+          sha256sum BouBou-linux-x64.deb BouBou-linux-x64.rpm > linux-wrappers.sha256
+      - name: Send the final files
+        id: send
+        env: *stage
+        run: |
+          python3 -B .github/scripts/release_store.py put "$RUNNER_TEMP/linux" \
             linux-x64.json linux-wrappers.sha256 --reserve BouBou-linux-x64.tar.gz BouBou-linux-x64.deb BouBou-linux-x64.rpm
 
   check:
-    needs: build
+    needs: sign
     environment: release-build
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -87,17 +139,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - name: Receive the unsigned files
+      - name: Receive the final files
         env: *stage
-        run: python3 -B .github/scripts/release_store.py get "${{ needs.build.outputs.transfer }}" "$RUNNER_TEMP/linux"
-      - name: Compare the three payloads and run one away from its build
+        run: python3 -B .github/scripts/release_store.py get "${{ needs.sign.outputs.transfer }}" "$RUNNER_TEMP/linux"
+      - name: Verify the RPM signature, compare the three payloads and run one away from its build
         id: check
         env:
-          BUNDLE: ${{ needs.build.outputs.transfer }}
+          BUNDLE: ${{ needs.sign.outputs.transfer }}
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cpio rpm rpm2cpio
+          sudo apt-get install -y --no-install-recommends cpio gnupg rpm rpm2cpio
+          python3 -B .github/scripts/rpm_signature.py verify "$RUNNER_TEMP/linux/BouBou-linux-x64.rpm"
           cd "$RUNNER_TEMP/linux"
           mkdir ../archive ../deb ../rpm
           tar -xzf BouBou-linux-x64.tar.gz -C ../archive
