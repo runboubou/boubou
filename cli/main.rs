@@ -8,6 +8,7 @@ compile_error!("Boubou supports macOS, Linux and Windows x64 MSVC.");
 mod models;
 mod pin;
 mod run;
+mod speaker;
 
 use anyhow::Result;
 use boubou_runtime::{Cancelled, models::cache};
@@ -16,7 +17,7 @@ use clap::{
     error::{ContextKind, ErrorKind},
 };
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -143,16 +144,27 @@ fn run() -> Result<()> {
         Some(dir) => dir,
         None => cache::account_root()?,
     };
-    boubou_runtime::models::cache::listen(|label| {
-        // A cache hit can check many voices from the same bundle.
-        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-        if let Ok(mut last) = LAST.lock()
-            && *last != label
-        {
-            let _ = run::stderr(format!("{label}\n"));
-            label.clone_into(&mut last);
-        }
-    });
+    if matches!(command, Action::Run(_)) && io::stderr().is_terminal() {
+        cache::listen(|label| {
+            if !["Verifying ", "Connecting ", "Receiving "]
+                .iter()
+                .any(|prefix| label.starts_with(prefix))
+            {
+                let _ = run::stderr(format!("{label}\n"));
+            }
+        });
+    } else {
+        cache::listen(|label| {
+            // A cache hit can check many voices from the same bundle.
+            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+            if let Ok(mut last) = LAST.lock()
+                && *last != label
+            {
+                let _ = run::stderr(format!("{label}\n"));
+                label.clone_into(&mut last);
+            }
+        });
+    }
     match command {
         Action::List { pins: true } => {
             let runtime = boubou_runtime::Runtime::new(&cache, true);

@@ -3,7 +3,8 @@
 ```sh
 boubou list
 boubou run qwen3.5:2b
-boubou run pocket-tts:english_2026-10 "The last ferry leaves at sunset." --voice alba -o ferry.wav
+boubou run phonon "Hello"
+boubou run phonon "The last ferry leaves at sunset." > ferry.wav
 boubou run whisper-tiny ferry.wav
 boubou run earshot:1.2 speech-16k.wav --offline
 ```
@@ -16,14 +17,16 @@ boubou run earshot:1.2 speech-16k.wav --offline
 | --- | --- | --- |
 | Chat | UTF-8 text that fits a 2 MiB encoded request and the model context | One streamed answer per turn |
 | Transcription | WAV, FLAC, MP3 or Ogg file | Transcript and newline. Silence can produce a blank line. |
-| Speech | Up to 4,096 characters of UTF-8 text | Absolute path to a mono 24 kHz PCM16 WAV |
+| Speech | Up to 4,096 characters of UTF-8 text | Playback in a terminal, mono 24 kHz PCM16 WAV when redirected |
 | Detection | Mono 16 kHz PCM16 WAV file | JSON with `model` and either `segments` with `start_ms` and `end_ms`, or turn completion `probability` |
 
 Audio files can be up to 25 MiB and 600 seconds. Quote paths and text with spaces. Use `--` before input starting with a hyphen. For long or sensitive text, pipe stdin and omit the input or pass `-`. Explicit input takes precedence.
 
 **Chat.** Omit the prompt in a terminal for a conversation. Each line starts a turn. If a prompt is too long, try a shorter one. A truncated reply leaves your question in the chat and omits the partial answer. Inference errors end the session. Press Ctrl-C to interrupt.
 
-**Speech only.** Keep the default voice or choose a speaker with `--voice`. For a reference recording, use the [speech API](../server/README.md#voice-cloning). Output defaults to `boubou.wav`, then `boubou-2.wav` and so on. Use `-o PATH` for a new file or `-o -` for binary output to redirected stdout. Choose a path if your shell converts output to text. Windows requires a volume with private ACLs. BouBou never overwrites a file or plays it.
+**Speech.** Run `boubou run phonon` to type one line at a time and hear it read aloud. Enter `/bye` to leave. Playback keeps no file. Piped text is read as one input. Choose a voice with `--voice`. For a reference recording, use the [speech API](../server/README.md#voice-cloning).
+
+Redirect or pipe the output for a WAV without playback. Your shell can overwrite the destination even if synthesis fails. Use `-o PATH` to protect existing files, to get an absolute path on stdout or in PowerShell before 7.4, which treats redirected output as text. On Windows, named files require a volume with private ACLs. Explicit `-o -` still requires redirection.
 
 ## Try a Hugging Face model
 
