@@ -26,15 +26,17 @@ case " $* " in *" -C - "*) resume=yes;; esac
 while [ "$1" != -o ]; do shift; done
 case "$3" in
 */stable.json)
+    [ -z "$resume" ] || exit 33
     [ ! -f "$2" ] || CHANNEL="${AFTER_DOWNLOAD:-$CHANNEL}"
     printf "%s" "$CHANNEL" > "$2";;
-*) if [ "$INTERRUPT" ] && [ ! -f "$2" ]; then
-       head -c 12 "$DOWNLOAD" > "$2"
-       exit 18
-   fi
-   if [ "$INTERRUPT" ] && [ "$(wc -c < "$2")" -eq 12 ]; then
+*) if [ "$INTERRUPT" ]; then
        [ "$resume" ] || exit 1
-       tail -c +13 "$DOWNLOAD" >> "$2"
+       if [ ! -f "$2" ]; then head -c 12 "$DOWNLOAD" > "$2"; exit 18; fi
+       if [ "$(wc -c < "$2")" -eq 12 ]; then
+           head -c 24 "$DOWNLOAD" > "$2"
+           exit 28
+       fi
+       tail -c +25 "$DOWNLOAD" >> "$2"
    else
        cp "$DOWNLOAD" "$2"
    fi;;
@@ -105,14 +107,16 @@ $download = {
         $global:LASTEXITCODE = 0
         return
     }
-    $body = if ($name -eq "stable.json") { $offer } else {
+    $body = if ($name -eq "stable.json") {
+        if ($args -contains '-C') { throw 'Resumed the offer' }
+        $offer
+    } else {
         $global:downloads++
-        if ($interrupt) {
-            $global:interrupt = $false
-            $global:LASTEXITCODE = 18
+        if ($interrupt -and $args -contains '-C') {
+            $global:LASTEXITCODE = if ($interrupt -eq 2) { 18 } else { 33 }
+            $global:interrupt--
             return
         }
-        if ($downloads -eq 3 -and $args -notcontains '-C') { throw 'Did not resume the package' }
         if ($withdrawDuringDownload) { $global:offer = 'withdrawn' }
         "x"
     }
@@ -143,11 +147,12 @@ $offer = '@CHANNEL@'
 if ($LASTEXITCODE -ne 0 -or $started -ne 1 -or $waited -ne 1 -or ($env:Path -split ';') -contains $binFolder -or
     (Get-Content -LiteralPath $conflict) -ne 'foreign') { throw 'Failed to preserve the foreign command' }
 Copy-Item -LiteralPath $launcher -Destination $conflict -Force
-$global:interrupt = $true
+$global:interrupt = 2
 @LINE@
 if ($LASTEXITCODE -ne 0 -or $started -ne 2 -or $waited -ne 2 -or ($env:Path -split ';') -notcontains $binFolder) {
     throw 'The invoking shell cannot find the installed command'
 }
+if ((boubou --version) -cne 'boubou @VERSION@' -or $LASTEXITCODE) { throw 'Wrong command in this window' }
 foreach ($setupExit in 7,9,10) {
     @LINE@
     if ($LASTEXITCODE -eq 0) { throw "Ignored Setup failure $setupExit" }
@@ -156,7 +161,7 @@ $withdrawDuringDownload = $true
 @LINE@
 if ($LASTEXITCODE -eq 0) { throw 'Ignored withdrawal during download' }
 @LINE@
-if ($LASTEXITCODE -eq 0 -or $downloads -ne 7 -or $started -ne 5 -or (Get-ChildItem $env:LOCALAPPDATA -Filter BouBou-Setup-* )) {
+if ($LASTEXITCODE -eq 0 -or $downloads -ne 8 -or $started -ne 5 -or (Get-ChildItem $env:LOCALAPPDATA -Filter BouBou-Setup-* )) {
     throw 'Ran a withdrawn installer or left staging'
 }
 exit 0
