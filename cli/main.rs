@@ -7,6 +7,7 @@ compile_error!("Boubou supports macOS, Linux and Windows x64 MSVC.");
 
 mod models;
 mod pin;
+mod realtime;
 mod run;
 mod speaker;
 
@@ -49,6 +50,8 @@ enum Action {
     },
     /// Run a model directly. Reuse a saved Hub selection without going online.
     Run(run::Run),
+    /// Have a local voice conversation using the microphone and speakers.
+    Realtime(realtime::Options),
     /// Pin a Hugging Face model or voice into a deterministic JSON record.
     Pin(pin::Pin),
     /// Forget a stored bd1. ID and its names. Keep shared model files.
@@ -165,8 +168,10 @@ fn run() -> Result<()> {
         Some(dir) => dir,
         None => cache::account_root()?,
     };
-    if !matches!(command, Action::Run(_)) {
-        cache::listen(progress);
+    match command {
+        Action::Run(_) => (),
+        Action::Realtime(_) => cache::listen(speech_progress),
+        _ => cache::listen(progress),
     }
     match command {
         Action::List { pins: true } => {
@@ -187,6 +192,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Action::Run(model) => model.execute(&cache),
+        Action::Realtime(options) => options.execute(&cache),
         Action::Pin(pin) => pin.execute(&cache),
         Action::Forget { id } => {
             anyhow::ensure!(

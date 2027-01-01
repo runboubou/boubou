@@ -16,11 +16,17 @@ anyhow.workspace = true
 boubou-runtime.workspace = true
 boubou-server.workspace = true
 clap.workspace = true
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 ctrlc.workspace = true
 hound.workspace = true
 maudio = "0.1.16"
 serde_json.workspace = true
 tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 
 [dev-dependencies]
 rustls.workspace = true

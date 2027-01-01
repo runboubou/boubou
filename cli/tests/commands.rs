@@ -54,9 +54,17 @@ fn refused_commands_and_options_leave_no_cache() {
         help.contains("Usage: boubou") && !help.contains('\u{1b}'),
         "{help}"
     );
-    for command in ["run", "pin", "forget", "serve", "pull", "doctor", "list"] {
+    for command in [
+        "run", "realtime", "pin", "forget", "serve", "pull", "doctor", "list",
+    ] {
         assert!(help.contains(&format!("  {command} ")), "{help}");
     }
+    // A redirected invocation must fail before preparing models or opening devices.
+    assert!(
+        boubou
+            .fails(&["realtime"], 2)
+            .contains("interactive terminal")
+    );
     for retired in ["ask", "devices", "clone", "voices"] {
         assert!(!help.contains(&format!("  {retired} ")), "{help}");
     }
