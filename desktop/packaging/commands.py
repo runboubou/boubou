@@ -73,7 +73,14 @@ fetch "$dir/offer" 65536 "@CHANNEL@" -s --max-time 15 --retry-max-time 15 || fai
 };
 echo "Downloading BouBou @VERSION@ (@MB@ MB)";
 current;
-fetch "$file" @SIZE@ "@URL@" || fail "@FAILED@";
+package() { fetch "$file" @SIZE@ "@URL@" --speed-time 30 "$@"; };
+package || {
+case $? in
+18|28|52|56|92) ;;
+*) fail "@FAILED@";;
+esac;
+package -C - || { [ "$?" = 33 ] && package || fail "@FAILED@"; };
+};
 [ "$(wc -c <"$file")" -eq @SIZE@ ] || fail "The download is incomplete. Try again. Nothing was changed.";
 [ "$(@SHA256SUM@ <"$file")" = "@SHA256@  -" ] ||
 fail "The download does not match this release. Run the command again. Nothing was changed.";
@@ -236,7 +243,12 @@ $checkOffer = {
 if ((& $digest (Join-Path $dir 'stable.json')) -ne '@OFFER@') { throw '@STALE@' } };
 Write-Host 'Downloading BouBou @VERSION@ (@MB@ MB)';
 & $checkOffer;
-& $fetch 'BouBou-Setup.exe' @SIZE@ '@URL@';
+$package = { & $fetch 'BouBou-Setup.exe' @SIZE@ '@URL@' '--speed-time' 30 @args };
+try { & $package } catch {
+if ($LASTEXITCODE -notin 18,28,52,56,92) { throw };
+try { & $package '-C' '-' } catch {
+if ($LASTEXITCODE -ne 33) { throw };
+& $package } };
 if ((Get-Item -LiteralPath $setup).Length -ne @SIZE@) {
 throw 'The download is incomplete. Try again. Nothing was changed.' };
 if ((& $digest $setup) -ne '@SHA256@') {
@@ -328,9 +340,10 @@ def downloads(offer, digest):
         return command(target, offer["version"], offer["artifacts"][target], digest)
 
     # Parse the complete case before starting either installer, even when piped into sh.
+    # On Linux, sh may be dash. Replace it so Ctrl+C returns to the prompt only after cleanup.
     shell = f"""case "$(uname -s)" in
   Darwin) {render("macos-arm64")} ;;
-  Linux) {render("linux-x64")} ;;
+  Linux) exec {render("linux-x64")} ;;
   *) echo "BouBou requires macOS or Linux." >&2; false ;;
 esac
 """

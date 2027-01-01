@@ -71,7 +71,7 @@ def command(terminal):
     return cli
 
 
-def observe(cli, *, headless):
+def observe(cli, *, headless, before_run=True):
     """Return the installation fields consumed by release_checks.verify. Never print the key."""
     deadline = time.monotonic() + 60
     certificate = DATA / "serve" / api.CERTIFICATE
@@ -102,8 +102,9 @@ def observe(cli, *, headless):
     action = "check" if headless else "prepare"
     require(caps.get(action) == f"/v1/models/{action}", f"Missing model {action} route")
     require(before == digest(certificate), "Service identity changed during the API check")
-    require(not subprocess.check_output([cli, "list", "--pins"], timeout=20).strip(), "Unexpected model pins")
-    require(not (DATA / "models/hub").exists(), "First launch downloaded models")
+    if before_run:
+        require(not subprocess.check_output([cli, "list", "--pins"], timeout=20).strip(), "Unexpected model pins")
+        require(not (DATA / "models/hub").exists(), "First launch downloaded models")
     if MAC:
         app, = (p for p in MAC_APPS if p.is_dir())
         program = re.escape(str(app / "Contents/MacOS/BouBou"))
