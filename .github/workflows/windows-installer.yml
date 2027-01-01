@@ -1,6 +1,6 @@
 name: Windows installer
 
-# Build and verify signed Setup for a release or private rehearsal.
+# Build and verify signed Setup for a private rehearsal or release qualification.
 # Only the three signing jobs can reach the certificate, and they build nothing.
 # Jobs hand files over through the private stage, because artifacts of a public repository are public.
 on:
@@ -47,10 +47,9 @@ jobs:
   tag:
     if: >-
       github.repository == 'runboubou/boubou' && github.ref_protected &&
-      ((github.event_name == 'release' && github.event.action == 'published' && !github.event.release.prerelease &&
-        github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')) ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-        github.event.inputs.operation == 'rehearse' && github.event.inputs.expected == github.sha))
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["rehearse", "qualify"]'), github.event.inputs.operation) &&
+      github.event.inputs.expected == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -239,7 +238,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: .github/scripts/release_store.py
+          sparse-checkout: |
+            /Cargo.toml
+            .github/scripts/release_store.py
           sparse-checkout-cone-mode: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

@@ -6,12 +6,18 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Type rehearse to sign privately or withdraw to stop new installations
+        description: Type rehearse to sign privately, qualify to accept a release privately or withdraw to stop new installations
         type: string
         required: true
       expected:
-        description: Full main commit SHA for rehearse or SHA-256 of the current stable.json for withdraw
+        description: Full main commit SHA for rehearse or qualify, or SHA-256 of the current stable.json for withdraw
         required: true
+        type: string
+      draft_id:
+        description: ID of the unpublished draft Release for qualify
+        type: string
+      notes_sha256:
+        description: SHA-256 of the exact UTF-8 draft notes for qualify
         type: string
 
 permissions:
@@ -53,8 +59,8 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
             identity=$(python3 -B .github/scripts/release_source.py)
             echo "identity=$identity" >> "$GITHUB_OUTPUT"
-          elif [[ "$OPERATION" == rehearse ]]; then
-            identity=$(python3 -B .github/scripts/release_source.py --rehearse)
+          elif [[ "$OPERATION" == rehearse || "$OPERATION" == qualify ]]; then
+            identity=$(python3 -B .github/scripts/release_source.py "--$OPERATION")
             echo "identity=$identity" >> "$GITHUB_OUTPUT"
           else
             [[ $OPERATION == withdraw ]]
@@ -69,7 +75,7 @@ jobs:
 
   verify:
     needs: source
-    if: github.event_name == 'release'
+    if: inputs.operation == 'qualify'
     permissions:
       contents: read
       actions: read
@@ -77,10 +83,11 @@ jobs:
     uses: ./.github/workflows/native-cli.yml
     with:
       all_recognizers: true
+      release: true
 
   mac:
     needs: source
-    if: &installers github.event_name == 'release' || inputs.operation == 'rehearse'
+    if: &installers inputs.operation == 'rehearse' || inputs.operation == 'qualify'
     uses: ./.github/workflows/macos-installer.yml
     secrets:
       STAGE_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
@@ -154,18 +161,25 @@ jobs:
         run: python3 -B .github/scripts/release_channel.py rehearse
 
   # Only the authority signs the channel. It never runs a candidate or writes public files.
+  # A published release finds its accepted candidate instead, with read-only access and no signing key.
   candidate:
     needs: [source, verify, mac, windows, linux]
     if: >-
       !cancelled() && needs.source.result == 'success' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.operation == 'withdraw') ||
-       (github.event_name == 'release' && needs.verify.result == 'success' && needs.mac.result == 'success' &&
+      (github.event_name == 'release' || inputs.operation == 'withdraw' ||
+       (inputs.operation == 'qualify' && needs.verify.result == 'success' && needs.mac.result == 'success' &&
         needs.windows.result == 'success' && needs.linux.result == 'success'))
-    environment: release-authority
+    environment: ${{ github.event_name == 'release' && 'downloads' || 'release-authority' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
     outputs:
-      digest: ${{ steps.sign.outputs.candidate }}
+      digest: ${{ steps.sign.outputs.candidate || steps.resolve.outputs.candidate }}
+      qualify_run: ${{ steps.resolve.outputs.qualify_run }}
+      qualify_attempt: ${{ steps.resolve.outputs.qualify_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -173,18 +187,28 @@ jobs:
           persist-credentials: false
       - name: Stage the signed record and any new downloads
         id: sign
+        if: github.event_name == 'workflow_dispatch'
         env: *private
         run: python3 -B .github/scripts/release_channel.py prepare
+      - name: Find the accepted candidate for this release
+        id: resolve
+        if: github.event_name == 'release'
+        env:
+          RELEASE_SOURCE: ${{ needs.source.outputs.identity }}
+          BOUBOU_RELEASE_KEY: ${{ needs.source.outputs.public_key }}
+          GH_TOKEN: ${{ github.token }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
+        run: python3 -B .github/scripts/release_channel.py resolve
 
-  # A withdrawal must not wait for an unavailable test machine. The final conditional
-  # write, not the order of runs in Actions, decides whether the channel can advance.
-  publish:
-    name: Verify and publish ${{ needs.candidate.outputs.digest }}
+  # Both acceptance passes finish before the release is public. This job cannot reach the public bucket.
+  qualify:
+    name: Verify candidate ${{ needs.candidate.outputs.digest }}
     needs: [source, candidate]
     if: >-
-      !cancelled() && needs.source.result == 'success' && needs.candidate.result == 'success' &&
-      needs.candidate.outputs.digest != ''
-    environment: downloads
+      !cancelled() && inputs.operation == 'qualify' && needs.source.result == 'success' &&
+      needs.candidate.result == 'success' && needs.candidate.outputs.digest != ''
+    environment: release-authority
     runs-on: ubuntu-24.04
     timeout-minutes: 195
     permissions:
@@ -201,14 +225,50 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      # The controller starts a rehearsal only while the corresponding Accept step is running.
+      # The controller starts a check only while the corresponding Accept step is running.
       - name: Accept private
-        if: github.event_name == 'release'
         run: python3 -B .github/scripts/release_checks.py private "$CANDIDATE"
-      - name: Retrieve only the tested downloads
-        env:
+      - name: Seal the tested downloads
+        env: &stage
           AWS_ACCESS_KEY_ID: ${{ secrets.STAGE_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.STAGE_SECRET_ACCESS_KEY }}
+        run: python3 -B .github/scripts/release_channel.py seal
+      - name: Accept final
+        run: python3 -B .github/scripts/release_checks.py final "$CANDIDATE"
+      - name: Record the acceptance
+        env: *stage
+        run: python3 -B .github/scripts/release_channel.py accept
+
+  # A withdrawal must not wait for an unavailable test machine. The final conditional
+  # write, not the order of runs in Actions, decides whether the channel can advance.
+  publish:
+    name: Verify and publish ${{ needs.candidate.outputs.digest }}
+    needs: [source, candidate]
+    if: >-
+      !cancelled() && (github.event_name == 'release' || inputs.operation == 'withdraw') &&
+      needs.source.result == 'success' && needs.candidate.result == 'success' &&
+      needs.candidate.outputs.digest != ''
+    environment: downloads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 195
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+    env:
+      CANDIDATE: ${{ needs.candidate.outputs.digest }}
+      RELEASE_SOURCE: ${{ needs.source.outputs.identity }}
+      BOUBOU_RELEASE_KEY: ${{ needs.source.outputs.public_key }}
+      QUALIFY_RUN: ${{ needs.candidate.outputs.qualify_run }}
+      QUALIFY_ATTEMPT: ${{ needs.candidate.outputs.qualify_attempt }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Retrieve only the tested downloads
+        env: *stage
         run: python3 -B .github/scripts/release_channel.py fetch
       - name: Write immutable downloads and verify their public bytes
         if: github.event_name == 'release'
@@ -216,9 +276,6 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python3 -B .github/scripts/release_channel.py upload
-      - name: Accept public
-        if: github.event_name == 'release'
-        run: python3 -B .github/scripts/release_checks.py public "$CANDIDATE"
       - name: Recheck the release and promote the exact record
         env: *publish
         run: python3 -B .github/scripts/release_channel.py promote

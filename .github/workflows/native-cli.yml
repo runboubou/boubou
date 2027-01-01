@@ -1,6 +1,6 @@
 name: Native CLI acceptance
 
-# Release runs cover two Whisper sizes. A manual run can select just the standalone APIs.
+# Release qualification covers two Whisper sizes. A manual run can select just the standalone APIs.
 on:
   # Refresh the Cargo cache after dependency changes without loading models.
   push:
@@ -44,13 +44,17 @@ on:
       all_recognizers:
         type: boolean
         default: true
+      release:
+        description: Require every native check and skip the manual candidate ledger
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   actions: read # native_evidence reads this run's jobs and artifacts.
 
 concurrency:
-  group: native-cli-${{ github.event_name }}-${{ github.ref }}
+  group: native-cli-${{ inputs.release == true && 'release' || github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -323,9 +327,8 @@ jobs:
       contents: read
       actions: read
       statuses: read
-    # A release or a manual run. Pull requests and merges load no model here.
+    # A release qualification or a manual run. Pull requests and merges load no model here.
     if: >-
-      github.event_name == 'release' ||
       github.event_name == 'workflow_dispatch' &&
       !(inputs.whisper_only == true || inputs.speech_only == true || inputs.speech_transcription == true)
     runs-on: macos-15
@@ -390,8 +393,7 @@ jobs:
   # A skipped job looks the same whether it was not selected or never reached.
   summary:
     needs: [linux, candidate, native_cli, whisper_acceptance, speech_acceptance, speech_transcription_acceptance, inference]
-    if: >-
-      !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'release')
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -425,7 +427,7 @@ jobs:
           ' <<< "$NEEDS" >> "$GITHUB_STEP_SUMMARY"
       # A called workflow succeeds when its jobs are skipped, so its caller cannot see a missing check.
       - name: Require every native check for a release
-        if: github.event_name == 'release'
+        if: inputs.release == true
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: jq -e '[.linux, .candidate, .native_cli, .inference] | all(.result == "success")' <<< "$NEEDS"
@@ -434,7 +436,7 @@ jobs:
     needs: [linux, candidate, native_cli, inference, summary]
     if: >-
       !cancelled() && github.event_name == 'workflow_dispatch' &&
-      !(inputs.whisper_only == true || inputs.speech_only == true || inputs.speech_transcription == true)
+      !(inputs.release == true || inputs.whisper_only == true || inputs.speech_only == true || inputs.speech_transcription == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

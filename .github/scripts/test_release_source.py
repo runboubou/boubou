@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import release_source
-from trusted_review_gate import REPO, REPO_ID
+from trusted_review_gate import MAINTAINERS, REPO, REPO_ID
 
 OTHER, TAG_OBJECT, TIP = "b" * 40, "c" * 40, "d" * 40
 REPOSITORY = {"id": REPO_ID, "full_name": REPO}
@@ -36,7 +36,8 @@ class Source(unittest.TestCase):
         self.environ = {
             **os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             "GITHUB_EVENT_NAME": "release", "GITHUB_EVENT_PATH": str(self.root / "event.json"),
-            "GITHUB_REF": "refs/tags/v1.2.3", "GITHUB_REF_PROTECTED": "true"}
+            "GITHUB_REF": "refs/tags/v1.2.3", "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": "2"}
         self.git("init", "-q")
         self.commit("1.2.3")
         release = {"id": 7, "tag_name": "v1.2.3", "draft": False, "prerelease": False, "body": NOTES}
@@ -89,6 +90,37 @@ class Source(unittest.TestCase):
                                    (self.table[self.runs], "workflow_runs", [])):
             with self.subTest(key), patch.dict(target, {key: value}), self.assertRaises(release_source.Refused):
                 self.source(release_source.rehearsal)
+
+    def qualify(self):
+        """Turn the fixture into a qualification that one maintainer started and another reran."""
+        self.environ.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main")
+        self.event = {"repository": REPOSITORY, "inputs": {
+            "operation": "qualify", "expected": self.sha, "draft_id": "7",
+            "notes_sha256": self.expected["notes_sha256"]}}
+        actor, rerunner, *_ = sorted(MAINTAINERS)
+        run = {"head_sha": self.sha, "actor": {"id": actor}, "triggering_actor": {"id": rerunner}}
+        # Reading the draft, its tag or another attempt would raise KeyError.
+        self.table = {k: self.table[k] for k in (MAIN, self.runs, self.compare)}
+        self.table["actions/runs/5/attempts/2"] = run
+        del self.expected["tag_oid"]
+        return self.event["inputs"], run
+
+    def test_qualification_survives_later_merges_but_still_binds_the_intended_release(self):
+        inputs, run = self.qualify()
+        self.assertEqual(self.source(release_source.qualification), self.expected)
+        for target, key, value, message in [
+                (inputs, "operation", "rehearse", "exact commit"), (inputs, "expected", OTHER, "exact commit"),
+                (self.environ, "GITHUB_REF_PROTECTED", "false", "exact commit"),
+                (self.table[self.compare], "status", "diverged", "main does not"),
+                (self.table[self.runs], "workflow_runs", [], "Quality"),
+                *((inputs, "draft_id", value, "valid ID")
+                  for value in ("", "0", "07", "-7", "7\n", "7/../8", "\u0667")),
+                *((inputs, "notes_sha256", value, "digest") for value in ("", "A" * 64, "a" * 63, "a" * 64 + "\n")),
+                (run, "head_sha", OTHER, "maintainers"),
+                (run, "actor", {"id": 1}, "maintainers"), (run, "triggering_actor", {"id": 1}, "maintainers")]:
+            with self.subTest(key=key, value=value), patch.dict(target, {key: value}), \
+                 self.assertRaisesRegex(release_source.Refused, message):
+                self.source(release_source.qualification)
 
     def test_lightweight_and_annotated_tags_name_the_commit(self):
         self.assertEqual(self.source(), self.expected)
@@ -170,12 +202,12 @@ class Source(unittest.TestCase):
         (tools / "gh").write_text(GH)
         (tools / "gh").chmod(0o755)
         self.environ["PATH"] = f"{tools}{os.pathsep}{os.environ['PATH']}"
-        (self.root / "event.json").write_text(json.dumps(self.event))
 
-        def run():
+        def run(*arguments):
+            (self.root / "event.json").write_text(json.dumps(self.event))
             table = {f"repos/{REPO}/{path}": answer for path, answer in self.table.items()}
             (tools / "table.json").write_text(json.dumps(table))
-            return subprocess.run([sys.executable, "-I", "-B", scripts / "release_source.py"],
+            return subprocess.run([sys.executable, "-I", "-B", scripts / "release_source.py", *arguments],
                                   cwd=tools, env=self.environ, capture_output=True, text=True)
 
         result = run()
@@ -186,6 +218,10 @@ class Source(unittest.TestCase):
         result = run()
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertEqual(result.stderr, "Release refused: The release changed after it was published\n")
+        self.qualify()
+        result = run("--qualify")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), self.expected)
 
 
 if __name__ == "__main__":

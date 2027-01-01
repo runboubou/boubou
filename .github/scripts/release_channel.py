@@ -11,7 +11,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import release_checks
 import release_offer as channel
-from release_source import REPO, require, source
+from release_source import REPO, qualification, require, source
 from release_store import Bucket, digest, receive
 
 STABLE = "stable.json"
@@ -52,19 +52,30 @@ def read_back(key, expected, size):
 
 def operation(task):
     if os.environ["GITHUB_EVENT_NAME"] == "release":
+        require(task in ("check", "resolve", "fetch", "upload", "promote", "live"), "Unexpected release task")
         return "release"
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["GITHUB_REPOSITORY"] == REPO
             and os.environ["GITHUB_REF"] == "refs/heads/main" and os.environ["GITHUB_REF_PROTECTED"] == "true",
             "Channel operations require protected main")
     if task in ("check", "rehearse") and os.environ.get("OPERATION") == "rehearse":
         return "rehearse"
-    require(os.environ.get("OPERATION") == "withdraw", "Explicit withdrawal required")
+    if os.environ.get("OPERATION") == "qualify":
+        require(task in ("check", "prepare", "seal", "accept"), "Qualification cannot publish")
+        return "qualify"
+    require(os.environ.get("OPERATION") == "withdraw" and task in ("check", "prepare", "fetch", "promote"),
+            "Explicit withdrawal required")
     return "withdraw"
 
 
 def unchanged(offer):
     identity = json.loads(os.environ["RELEASE_SOURCE"])
-    require(source() == identity and identity.items() <= offer.items(), "The release changed")
+    if os.environ["GITHUB_EVENT_NAME"] == "release":
+        require(source() == identity, "The release changed")
+        # The protected tag did not exist when the authority signed this offer.
+        del identity["tag_oid"]
+    else:
+        require(qualification() == identity, "The qualification changed")
+    require(identity.items() <= offer.items(), "The release changed")
 
 
 def command_path(sha):
@@ -97,7 +108,7 @@ def prepare(folder, public, action, private):
     if prior is not None:
         old = channel.verified(prior, public, os.environ.get("PREVIOUS_RELEASE_KEY"))
         channel.check(old)
-    if action == "release":
+    if action == "qualify":
         identity = json.loads(os.environ["RELEASE_SOURCE"])
         offer = channel.next_offer(identity, installers(folder, bucket, identity), old)
         unchanged(offer)
@@ -108,24 +119,30 @@ def prepare(folder, public, action, private):
     envelope = channel.seal(offer, private)
     sha = channel.sha256(envelope)
     _, commands = channel.read(envelope, public)
-    prefix = f"candidates/{run}/{sha}/"
-    if action == "release":
-        for key, name, _ in objects(offer):
-            bucket.write(prefix + key, folder / name)
-        commands_file = folder / "commands.json"
-        commands_file.write_bytes(channel.seal(commands, private))
-        bucket.write(prefix + command_path(sha), commands_file)
+    if action == "qualify":
+        (folder / "commands.json").write_bytes(channel.seal(commands, private))
     (folder / STABLE).write_bytes(envelope)
-    bucket.write(prefix + STABLE, folder / STABLE)
+    store(bucket, f"candidates/{run}/{sha}/", folder, offer, sha)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"candidate={sha}", file=output)
-    print(f"Candidate {sha} is ready for private verification at {prefix}")
+
+
+def store(bucket, prefix, folder, offer, sha):
+    if offer["artifacts"]:
+        for key, name, _ in objects(offer):
+            bucket.write(prefix + key, folder / name)
+        bucket.write(prefix + command_path(sha), folder / "commands.json")
+    bucket.write(prefix + STABLE, folder / STABLE)
 
 
 def candidate(folder, public, action, *, fetch=False):
     """Every phase consumes exactly what the signing job produced, including on a retry."""
     sha = os.environ["CANDIDATE"]
-    prefix = f"candidates/{os.environ['GITHUB_RUN_ID']}/{sha}/"
+    require(channel.SHA256.fullmatch(sha), "Invalid candidate digest")
+    if action == "release":
+        prefix = f"sealed/{int(os.environ['QUALIFY_RUN'])}/{sha}/"
+    else:
+        prefix = f"candidates/{os.environ['GITHUB_RUN_ID']}/{sha}/"
     if fetch:
         bucket = stage()
         bucket.get(prefix + STABLE, folder / STABLE)
@@ -144,8 +161,42 @@ def candidate(folder, public, action, *, fetch=False):
     if fetch:
         for key, name, item in objects(offer):
             bucket.get(prefix + key, folder / name)
-            require(digest(folder / name) == item["sha256"], f"Private bytes differ for {key}")
+            path = folder / name
+            require(path.stat().st_size == item["size"] and digest(path) == item["sha256"],
+                    f"Private bytes differ for {key}")
     return offer
+
+
+def qualified(digest, run, attempt):
+    release_checks.verify_qualification(run, attempt, os.environ["GITHUB_SHA"])
+    release_checks.main("final", digest, wait=60, attempt=(run, attempt))
+
+
+def approval(folder, *, resolve):
+    """The private pointer is only a locator. GitHub and the signed bytes are authoritative."""
+    who = json.loads(os.environ["RELEASE_SOURCE"])
+    key = f"qualified/{who['release_id']}.json"
+    pointer = folder / "qualification.json"
+    bucket = stage()
+    prior = bucket.get(key, pointer)
+    if resolve:
+        require(prior, "Missing private qualification")
+        data = json.loads(pointer.read_bytes())
+        sha, run, attempt = data["digest"], data["run"], data["attempt"]
+        require(channel.SHA256.fullmatch(sha) and type(run) is int and run > 0
+                and type(attempt) is int and attempt > 0, "Invalid qualification")
+        qualified(sha, run, attempt)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            print(f"candidate={sha}\nqualify_run={run}\nqualify_attempt={attempt}", file=out)
+    else:
+        sha = os.environ["CANDIDATE"]
+        require(qualification() == who, "The qualification changed")
+        release_checks.main("final", sha, wait=60)
+        approved = channel.canonical(dict(digest=sha, run=int(os.environ["GITHUB_RUN_ID"]),
+                                          attempt=int(os.environ["GITHUB_RUN_ATTEMPT"])))
+        if not prior or pointer.read_bytes() != approved:
+            pointer.write_bytes(approved)
+            bucket.write(key, pointer, previous=prior["ETag"] if prior else None)
 
 
 def origin(bucket, offer, expected):
@@ -177,8 +228,10 @@ def publish(folder, public, action, *, promote):
     etag = origin(bucket, offer, sha)
     if action == "release" and etag != "current":
         commands = folder / "commands.json"
+        run, attempt = int(os.environ["QUALIFY_RUN"]), int(os.environ["QUALIFY_ATTEMPT"])
         if not promote:
             unchanged(offer)
+            qualified(sha, run, attempt)
             for key, name, item in objects(offer):
                 path = folder / name
                 require(digest(path) == item["sha256"], f"Changed {name}")
@@ -191,7 +244,7 @@ def publish(folder, public, action, *, promote):
         if promote:
             unchanged(offer)
             # A controller can retract a success while we verify public downloads.
-            release_checks.main("public", sha, wait=0)
+            qualified(sha, run, attempt)
     if promote:
         if etag != "current":
             bucket.write(STABLE, folder / STABLE, previous=etag)
@@ -222,16 +275,24 @@ def main(task):
             print(f"public_key={public}", file=output)
         return
     folder = Path(os.environ["RUNNER_TEMP"]) / "delivery"
-    if task in ("prepare", "fetch"):
+    if task in ("prepare", "fetch", "seal", "resolve"):
         folder.mkdir()
     if task == "prepare":
         prepare(folder, public, action, os.environ.pop("BOUBOU_SIGNING_KEY").encode())
+    elif task == "seal":
+        sha = os.environ["CANDIDATE"]
+        offer = candidate(folder, public, action, fetch=True)
+        unchanged(offer)
+        release_checks.main("private", sha, wait=60)
+        store(stage(), f"sealed/{os.environ['GITHUB_RUN_ID']}/{sha}/", folder, offer, sha)
+    elif task in ("accept", "resolve"):
+        approval(folder, resolve=task == "resolve")
     elif task == "fetch":
         candidate(folder, public, action, fetch=True)
     elif task in ("upload", "promote"):
         publish(folder, public, action, promote=task == "promote")
     else:
-        sys.exit("Expected check, rehearse, prepare, fetch, upload, promote or live")
+        sys.exit("Unknown delivery step")
 
 
 if __name__ == "__main__":
