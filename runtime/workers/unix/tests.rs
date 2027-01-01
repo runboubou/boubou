@@ -234,7 +234,8 @@ fn a_worker_receives_only_the_descriptors_meant_for_it() -> Result<()> {
     let mut command = Server::command("/bin/sh");
     command.env(FILES, "").args([
         "-c",
-        r#"for fd; do if test -r "/dev/fd/$fd"; then echo open; else echo closed; fi; done >&4"#,
+        // Redirect once. A redirection on the loop saves stdout on a descriptor we may be testing.
+        r#"exec >&4; for fd; do if test -r "/dev/fd/$fd"; then echo open; else echo closed; fi; done"#,
         "sh",
     ]);
     let given = inherit(&mut command, file.as_raw_fd(), None)?;
