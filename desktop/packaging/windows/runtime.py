@@ -2,6 +2,7 @@
 
 A build writes a PE-only signing tree. Verify it on a machine that cannot sign,
 then bind the final bytes to the desktop through the digest of BUILD.json.
+For a release, another PC can run cuda while this one runs prepare. Only finish writes the signing inputs.
 """
 
 import argparse
@@ -23,6 +24,7 @@ import pe
 
 VENDORS = json.loads(Path(__file__).with_name("vendors.json").read_bytes())
 WORKERS = {f"{name}.exe": key for name, key in licenses.NATIVE["WORKERS"].items()}
+LLAMA = "boubou-llama.exe"  # The only worker that uses CUDA.
 RECEIPT = "BUILD.json"
 CUDA_ARCHS = "75;80;86;89;90;100;120"
 # CMake's compiler probe uses a new name every time. Only cache the GPU target.
@@ -93,6 +95,11 @@ def plan(output, *, cuda, signer):
     files = policy(cuda, signer)
     check_files(tree, files)
     inspect(tree, cuda=cuda, signed=False)
+    if cuda:
+        from stage import imported_dlls
+
+        require({b"cudart64_12.dll", b"cublas64_12.dll"}.issubset(imported_dlls(tree / LLAMA)),
+                "The Llama worker does not import the CUDA runtime and cuBLAS")
     (output / "policy.json").write_bytes(json.dumps({"schema_version": 1, "files": files}, indent=2).encode())
     # Microsoft's signing action reads paths relative to this list.
     names = [f"tree/{name}\n" for name in files if files[name]["owner"] == "boubou"]
@@ -169,64 +176,95 @@ def cuda_progress(cache, env, done):
         subprocess.run([cache, "--show-log-stats"], env=env)
 
 
-def build(output, *, release, cuda):
-    from release import SIGNER
+def copy_libraries(items, output):
+    with TemporaryDirectory() as temp:
+        for item in items.values():
+            if "files" in item:
+                prefix = item.get("prefix", f"{Path(item['url']).stem}/bin")
+                with archive(item, Path(temp) / "library.zip") as package:
+                    for name in item["files"]:
+                        (output / name).write_bytes(package.read(f"{prefix}/{name}"))
 
+
+def cargo(target, *args, release):
+    return ["cargo", "build", "--locked", "--target", licenses.TARGET, "--target-dir", str(target),
+            *(["--release"] if release else []), *args]
+
+
+def copy_workers(target, names, output, *, release):
+    folder = target / licenses.TARGET / ("release" if release else "debug")
+    for name in names:
+        shutil.copyfile(folder / name, output / name)
+
+
+def prepare(output, *, release, cuda):
+    """Stage everything except the CUDA worker and its DLLs."""
     tree = output / "tree"
     tree.mkdir(parents=True)
+    copy_libraries(VENDORS["libraries"], tree)
+    names = [name for name in WORKERS if not cuda or name != LLAMA]
     target = licenses.ROOT / "target"
+    bins = [flag for name in names for flag in ("--bin", Path(name).stem)]
     env = os.environ.copy()
     if cuda:
-        target /= cuda_toolchain(env)
-    command = ["cargo", "build", "--locked", "--target", licenses.TARGET, "--target-dir", str(target)]
-    if release:
-        command.append("--release")
-    for worker in licenses.NATIVE["WORKERS"]:
-        command += ["--bin", worker]
+        # Whisper must not populate the CUDA cache before the authenticated restore.
+        env["GGML_CCACHE"] = "OFF"
+    licenses.NATIVE["build_workers"](cargo(target, *bins, release=release), env)
+    copy_workers(target, names, tree, release=release)
+
+
+def build_cuda(output, *, release):
+    """Write the CUDA worker and the pinned DLLs it loads."""
+    env = os.environ.copy()
+    target = licenses.ROOT / "target" / cuda_toolchain(env)
     with ExitStack() as cleanup:
         source = Path(cleanup.enter_context(TemporaryDirectory()))
-        for item in VENDORS["libraries"].values():
-            with archive(item, source / "library.zip") as package:
-                for name in item["files"]:
-                    (tree / name).write_bytes(package.read(f"{item['prefix']}/{name}"))
-        if cuda:
-            # A random path defeats both CMake and nvcc cache hits. Remove only our own extraction.
-            # Leave Cargo to create and mark its own target directory for clean and retry.
-            toolkit = target.with_suffix(".cuda")
-            try:
-                toolkit.mkdir(parents=True)
-            except FileExistsError:
-                raise SystemExit(f"CUDA toolkit in use. If no build is running, move {toolkit} aside and retry.") from None
-            cleanup.callback(shutil.rmtree, toolkit)
-            for item in VENDORS["cuda"].values():
-                with archive(item, source / "cuda.zip") as package:
-                    package.extractall(source)
-                component = source / Path(item["url"]).stem
-                shutil.copytree(component, toolkit, dirs_exist_ok=True)
-                for name in item.get("files", {}):
-                    shutil.copyfile(toolkit / "bin" / name, tree / name)
-            cache = toolkit / "ccache.exe"
-            with archive(CCACHE, source / "ccache.zip") as package:
-                cache.write_bytes(package.read(f"{Path(CCACHE['url']).stem}/ccache.exe"))
-            env.setdefault("CCACHE_DIR", str(target / "ccache"))
-            env.setdefault("CCACHE_STATSLOG", str(source / "cuda.log"))
-            # nvcc -E can omit code for later architectures. Hash dependencies from the actual compile.
-            env.update(CUDA_PATH=str(toolkit), PATH=f"{toolkit / 'bin'};{env['PATH']}",
-                       CMAKE_CUDA_ARCHITECTURES=CUDA_ARCHS, GGML_CCACHE="OFF",
-                       CMAKE_CUDA_COMPILER_LAUNCHER=CUDA_LAUNCHER.format(cache.as_posix()),
-                       CCACHE_COMPILERCHECK="content", CCACHE_DEPEND="1", CCACHE_NAMESPACE=target.name)
-            command += ["--features", "llama-cpp-2/cuda"]
-            done = threading.Event()
-            progress = threading.Thread(target=cuda_progress, args=(cache, env, done), daemon=True)
-            progress.start()
-            cleanup.callback(progress.join)
-            cleanup.callback(done.set)
-        licenses.NATIVE["build_workers"](command, env)
-        if cuda:
-            subprocess.run([cache, "--show-log-stats"], env=env, check=True)
-    folder = target / licenses.TARGET / ("release" if release else "debug")
-    for name in WORKERS:
-        shutil.copyfile(folder / name, tree / name)
+        # A random path defeats both CMake and nvcc cache hits. Remove only our own extraction.
+        # Leave Cargo to create and mark its own target directory for clean and retry.
+        toolkit = target.with_suffix(".cuda")
+        try:
+            toolkit.mkdir(parents=True)
+        except FileExistsError:
+            raise SystemExit(f"CUDA toolkit in use. If no build is running, move {toolkit} aside and retry.") from None
+        cleanup.callback(shutil.rmtree, toolkit)
+        for item in VENDORS["cuda"].values():
+            with archive(item, source / "cuda.zip") as package:
+                package.extractall(source)
+            component = source / Path(item["url"]).stem
+            shutil.copytree(component, toolkit, dirs_exist_ok=True)
+            for name in item.get("files", {}):
+                shutil.copyfile(toolkit / "bin" / name, output / name)
+        cache = toolkit / "ccache.exe"
+        with archive(CCACHE, source / "ccache.zip") as package:
+            cache.write_bytes(package.read(f"{Path(CCACHE['url']).stem}/ccache.exe"))
+        env.setdefault("CCACHE_DIR", str(target / "ccache"))
+        env.setdefault("CCACHE_STATSLOG", str(source / "cuda.log"))
+        # nvcc -E can omit code for later architectures. Hash dependencies from the actual compile.
+        env.update(CUDA_PATH=str(toolkit), PATH=f"{toolkit / 'bin'};{env['PATH']}",
+                   CMAKE_CUDA_ARCHITECTURES=CUDA_ARCHS, GGML_CCACHE="OFF",
+                   CMAKE_CUDA_COMPILER_LAUNCHER=CUDA_LAUNCHER.format(cache.as_posix()),
+                   CCACHE_COMPILERCHECK="content", CCACHE_DEPEND="1", CCACHE_NAMESPACE=target.name)
+        done = threading.Event()
+        progress = threading.Thread(target=cuda_progress, args=(cache, env, done), daemon=True)
+        progress.start()
+        cleanup.callback(progress.join)
+        cleanup.callback(done.set)
+        subprocess.run(cargo(target, "-p", Path(LLAMA).stem, "--features", "llama-cpp-2/cuda", release=release),
+                       cwd=licenses.ROOT, env=env, check=True)
+        subprocess.run([cache, "--show-log-stats"], env=env, check=True)
+    copy_workers(target, [LLAMA], output, release=release)
+
+
+def finish(output, *, release, cuda, llama=None):
+    """Add the CUDA worker, from another PC if given, then check everything to sign."""
+    from signer import SIGNER
+
+    tree = output / "tree"
+    if llama:
+        shutil.copyfile(llama, tree / LLAMA)
+        copy_libraries(VENDORS["cuda"], tree)
+    elif cuda:
+        build_cuda(tree, release=release)
     plan(output, cuda=cuda, signer=SIGNER)
 
 
@@ -236,6 +274,13 @@ def main():
     builder = actions.add_parser("build")
     builder.add_argument("output", type=Path)
     builder.add_argument("--release", action="store_true")
+    first = actions.add_parser("prepare", help="build a release without its CUDA worker")
+    first.add_argument("output", type=Path)
+    worker = actions.add_parser("cuda", help="build only the release CUDA worker, with its DLLs")
+    worker.add_argument("output", type=Path)
+    last = actions.add_parser("finish", help="complete a prepared release and write its signing inputs")
+    last.add_argument("output", type=Path)
+    last.add_argument("--llama", type=Path, help="CUDA worker from another PC. Built here if omitted.")
     diff = actions.add_parser("compare")
     diff.add_argument("planned", type=Path)
     diff.add_argument("signed", type=Path)
@@ -246,7 +291,15 @@ def main():
         action.add_argument("--cuda", action="store_true")
     args = parser.parse_args()
     if args.command == "build":
-        build(args.output, release=args.release, cuda=args.cuda)
+        prepare(args.output, release=args.release, cuda=args.cuda)
+        finish(args.output, release=args.release, cuda=args.cuda)
+    elif args.command == "prepare":
+        prepare(args.output, release=True, cuda=True)
+    elif args.command == "cuda":
+        args.output.mkdir(parents=True)
+        build_cuda(args.output, release=True)
+    elif args.command == "finish":
+        finish(args.output, release=True, cuda=True, llama=args.llama)
     elif args.command == "compare":
         compare(args.planned, args.signed, cuda=args.cuda)
     else:
