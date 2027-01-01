@@ -31,9 +31,13 @@ unicode-normalization = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-rustls", "api-24"] }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-rustls", "api-23"] }
 
 [target.'cfg(windows)'.dependencies]
+libloading = "0.9"
 windows-sys.workspace = true
 # The static Windows build of the upstream library requires the dynamic CRT.
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-24"] }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "alternative-backend", "api-23"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"

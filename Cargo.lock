@@ -508,6 +508,7 @@ dependencies = [
  "espeak-ng",
  "kokoro-micro",
  "libc",
+ "libloading 0.9.1",
  "ndarray",
  "ndarray-npy",
  "ort",
@@ -518,6 +519,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokenizers 0.23.2",
  "unicode-normalization",
  "windows-sys 0.61.2",
@@ -3545,7 +3547,6 @@ version = "2.0.0-rc.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7de3af33d24a745ffb8fab904b13478438d1cd52868e6f17735ef6e1f8bf133"
 dependencies = [
- "libloading 0.9.1",
  "ndarray",
  "ort-sys",
  "smallvec",

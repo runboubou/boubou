@@ -8,6 +8,7 @@ mod graph;
 mod inspect;
 #[path = "../limit.rs"]
 mod limit;
+mod loader;
 mod mms;
 mod parakeet;
 mod protocol;
@@ -25,12 +26,11 @@ mod zipformer;
 
 fn main() -> std::process::ExitCode {
     use anyhow::{Context, ensure};
-    if worker::probing() && probe_runtime().is_err() {
+    // A session builder exercises the runtime without loading a model.
+    if loader::init().is_err() || (worker::probing() && ort::session::Session::builder().is_err()) {
         return std::process::ExitCode::FAILURE;
     }
     worker::main(|| {
-        #[cfg(windows)]
-        load_runtime()?;
         let mut args = worker::arguments();
         if worker::pinned() {
             let budget = args.next().context("Missing memory budget")?;
@@ -122,42 +122,6 @@ fn main() -> std::process::ExitCode {
             Ok((text, None))
         })
     })
-}
-
-// Without a graph, only a session builder proves that ONNX Runtime initializes.
-fn probe_runtime() -> anyhow::Result<()> {
-    #[cfg(windows)]
-    load_runtime()?;
-    ort::session::Session::builder()?;
-    Ok(())
-}
-
-// Only the exact signed-package companion is accepted, including in source builds.
-#[cfg(windows)]
-fn load_runtime() -> anyhow::Result<()> {
-    use sha2::{Digest, Sha256};
-    use std::{io::Read, os::windows::fs::OpenOptionsExt};
-    let path = std::env::current_exe()?.with_file_name("onnxruntime.dll");
-    let mut file = std::fs::File::options()
-        .read(true)
-        .share_mode(1)
-        .open(&path)?;
-    anyhow::ensure!(
-        file.metadata()?.len() == 14_148_680,
-        "Unexpected ONNX Runtime"
-    );
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes))
-            == "114947d633e6844ce3c4b51ef6678f776628571d08a5763859c61642c8dcca9c",
-        "Unexpected ONNX Runtime"
-    );
-    anyhow::ensure!(
-        ort::init_from(path)?.with_telemetry(false).commit(),
-        "ONNX Runtime already loaded"
-    );
-    Ok(())
 }
 
 fn detection(family: &str, bytes: &[u8]) -> anyhow::Result<()> {
