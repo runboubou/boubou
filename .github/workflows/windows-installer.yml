@@ -160,7 +160,7 @@ jobs:
           set -euo pipefail
           python -B desktop/packaging/windows/runtime.py receipt tree --cuda
           echo "$RECEIPT  tree/BUILD.json" | sha256sum -c -
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -248,7 +248,7 @@ jobs:
       - name: Receive the unsigned BouBou Setup
         env: *stage
         run: python -B .github/scripts/release_store.py get "${{ needs.setup.outputs.transfer }}" .
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -432,7 +432,7 @@ jobs:
       - name: Receive the signing inputs
         env: *stage
         run: python -B .github/scripts/release_store.py get "${{ needs.runtime.outputs.transfer }}" runtime
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
