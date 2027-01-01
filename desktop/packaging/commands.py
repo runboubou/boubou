@@ -10,9 +10,52 @@ from windows.signer import SIGNER
 DEVELOPER_ID = ("anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
                 "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
 
-# Check the pasted offer before a large download and again before running it. A withdrawal can land in between.
-# A clean Bash runs the steps, so the caller's aliases, functions and options cannot change them. The caller passes what
-# `boubou` means there, because only its own shell knows. Neither script contains a single quote.
+# Use the same per-account entry points as the native installer, including Mac's
+# preference for the personal app. Never run a user's program as root.
+MAC_CLI = "Applications/BouBou.app/Contents/MacOS/boubou-cli"
+SYSTEM_COMMAND = "/usr/local/bin/boubou"
+
+
+def launcher(mac):
+    path = (f'cli="$HOME/{MAC_CLI}"\n[ -e "$HOME/Applications/BouBou.app" ] || cli="/{MAC_CLI}"'
+            if mac else 'cli="$HOME/.local/opt/boubou/boubou"')
+    owner = "" if mac else " || ! -O $cli"
+    return f"""#!/bin/bash -p
+if [[ $EUID == 0 || $HOME != /* || ! -O $HOME ]]; then
+    echo "Run BouBou as your own user." >&2
+    exit 1
+fi
+{path}
+if [[ ! -x $cli || $cli -ef $0{owner} ]]; then
+    echo "Install BouBou for this account at https://runboubou.com/download/" >&2
+    exit 127
+fi
+exec "$cli" "$@"
+"""
+
+
+# Run only this fixed operation with elevated permissions. Create the file in the
+# destination directory and link it into place without replacing any existing entry.
+REGISTER = """
+set -e;
+PATH=/usr/bin:/bin;
+umask 022;
+for folder in /usr/local /usr/local/bin; do
+if [[ -L $folder || ( $EUID == 0 && -e $folder && ! -O $folder ) ]]; then exit 1; fi;
+done;
+mkdir -p /usr/local/bin;
+cd -P /usr/local/bin;
+[[ ! -e boubou && ! -L boubou ]] || exit 1;
+new=$(mktemp .boubou.XXXXXXXX);
+trap 'rm -f "$new"' EXIT;
+printf %s "$1" > "$new";
+chmod 755 "$new";
+ln "$new" boubou;
+"""
+
+# A pipe cannot change its parent's PATH or inspect that shell's aliases.
+# Keep registration optional and the installer, app and data unprivileged.
+# Recheck the offer after the download to catch a withdrawal while it was in flight.
 UNIX = """
 umask 077; dir=;
 fail() { echo "BouBou: $*" >&2; exit 1; };
@@ -59,41 +102,38 @@ if [ -f "$cert" ] &&
 then service=running; break; fi;
 done;
 echo "Local service: $service.";
-fix=;
-if [ "$bin" ]; then
-fix="export PATH=\\"$bin:\\$PATH\\"";
-case ":$PATH:" in *":$bin:"*) ;; *) PATH=$PATH:$bin;; esac;
-fi;
+""" + r"""
 found=$(type -P boubou);
-[ "$found" -ef "$cli" ] && fix=;
-case $1 in
-alias*) found="a shell alias"; fix="unalias boubou${fix:+; $fix}";;
-boubou) found="a shell function"; fix="unset -f boubou${fix:+; $fix}";;
+shared=@SYSTEM@;
+launcher=@LAUNCHER@;
+if [ -z "$found" ] && [ "$bin" ] && [ ! -e "$shared" ] && [ ! -L "$shared" ] &&
+[ ! -L /usr/local ] && [ ! -L /usr/local/bin ]; then
+case ":$PATH:" in *":/usr/local/bin:"*)
+register() {
+if [ ! -w /usr/local/bin ] && { [ -d /usr/local/bin ] || [ ! -w /usr/local ]; }; then
+[ -x /usr/bin/sudo ] || return 1;
+echo "Administrator permission is needed to add $shared. You can decline and use the full path.";
+set -- /usr/bin/sudo;
+fi;
+"$@" /bin/bash -pc @REGISTER@ boubou "$launcher" </dev/null;
+};
+register; found=$(type -P boubou);;
 esac;
-[ "$bin" ] || fix=;
-run=boubou;
-if ! [ "$found" -ef "$cli" ]; then
-run="\\"$cli\\"";
-if [ "$found" ]; then echo "Another boubou comes first and was left unchanged: $found";
-[ -z "$fix" ] || echo "To use BouBou in this terminal instead: $fix";
-else echo "boubou is not on your PATH. Use the full path below."; fi;
 fi;
 echo "Command: $cli";
-echo "Try it: $run run pocket-tts:english_2026-10 \\"The first boat leaves at sunrise.\\"";
+if [ "$found" -ef "$cli" ] || {
+[ "$found" = "$shared" ] && [ -f "$found" ] && [ ! -L "$found" ] &&
+{ [ -O "$found" ] || [ "$(/usr/bin/stat @STAT@ "$found")" = 0 ]; } &&
+expected=$(printf %s "$launcher" | @SHA256SUM@) && [ "$expected" = "$(@SHA256SUM@ <"$found")" ]; }; then
+echo "Try it: boubou run pocket-tts:english_2026-10 \"The first boat leaves at sunrise.\"";
+else
+if [ "$found" ]; then echo "Another boubou comes first and was left unchanged: $found";
+else echo "boubou is not on your PATH. Use the full path below."; fi;
+[ -z "$bin" ] || printf 'To use BouBou in this terminal instead: export PATH=%q:$PATH\n' "$bin";
+printf 'Try it: %q run pocket-tts:english_2026-10 "The first boat leaves at sunrise."\n' "$cli";
+exit 1;
+fi;
 """
-
-# After success only. It never puts someone else's `boubou` on the PATH.
-UNIX_CALLER = """
-/bin/bash -pc @SCRIPT@ boubou "$(command -v boubou)" && {
-@EXPORT@
-hash -r; }
-"""
-
-
-def export(bin, program):
-    linked = f'[ "$HOME/{bin}/boubou" -ef "{program}" ]'
-    return (f'if {linked}; then case ":$PATH:" in *":$HOME/{bin}:"*) ;; '
-            f'*) export PATH="$PATH:$HOME/{bin}";; esac; fi;\n')
 
 
 CURL = '-q --proto =https --tlsv1.2 --connect-timeout 30 --retry 3 -f --progress-bar -H "Cache-Control: no-cache" --max-filesize'
@@ -119,10 +159,9 @@ cli=$HOME/.local/opt/boubou/boubou;
 bin=$HOME/.local/bin; [ "$bin/boubou" -ef "$cli" ] || bin=;
 """,
     "CURL": "curl",
-    "EXPORT": export(".local/bin", "$HOME/.local/opt/boubou/boubou"),
+    "STAT": "-c %u",
 }
 
-MAC_CLI = "Applications/BouBou.app/Contents/MacOS/boubou-cli"
 # The verified image names the team. The app and the installed command must have the same one. The installer links the
 # command in one of two folders (desktop/unix_path.rs). A link to anything else, such as an older command, does not count.
 MAC = {
@@ -167,9 +206,7 @@ if [ "$folder/boubou" -ef "$cli" ]; then bin=$folder; break; fi;
 done;
 """,
     "CURL": "/usr/bin/curl",
-    "EXPORT": ('if [ -e "$HOME/Applications/BouBou.app" ]; then '
-               + "".join(export(bin, f"$HOME/{MAC_CLI}") for bin in (".local/bin", "bin"))
-               + 'else ' + "".join(export(bin, f"/{MAC_CLI}") for bin in (".local/bin", "bin")) + 'fi;'),
+    "STAT": "-f %u",
 }
 
 # Setup is silent, so its exit codes (desktop/windows/setup.rs) get their messages here. WaitForExit waits for Setup
@@ -281,27 +318,23 @@ def command(target, version, artifact, offer_sha256):
     if target == "windows-x64":
         return fill(WINDOWS, {"CURL_OPTIONS": CURL, "PUBLISHER": SIGNER["publisher"].replace("'", "''"), **values})
     platform = LINUX if target == "linux-x64" else MAC
-    script = fill(UNIX, {**platform, **values})
-    return fill(UNIX_CALLER, {"EXPORT": platform["EXPORT"], "SCRIPT": shlex.quote(script)})
+    script = fill(UNIX, {**platform, **values, "SYSTEM": SYSTEM_COMMAND, "REGISTER": shlex.quote(fill(REGISTER, {}))})
+    script = script.replace("@LAUNCHER@", shlex.quote(launcher(platform is MAC)))
+    return "/bin/bash -pc " + shlex.quote(script)
 
 
 def downloads(offer, digest):
     def render(target):
         return command(target, offer["version"], offer["artifacts"][target], digest)
 
-    # Evaluate the PATH update in the pasting shell. Keep all installation work in the child.
-    # Bash 3.2 returns the last completed command's status on a truncated eval. Start with a
-    # failure that also works under errexit, then parse the entire case before doing any work.
-    shell = f"""! :
-case "$(uname -s)" in
+    # Parse the complete case before starting either installer, even when piped into sh.
+    shell = f"""case "$(uname -s)" in
   Darwin) {render("macos-arm64")} ;;
   Linux) {render("linux-x64")} ;;
   *) echo "BouBou requires macOS or Linux." >&2; false ;;
 esac
 """
-    # Keep the response in the subshell. Even a failed transfer can produce
-    # a complete script, and evaluating an empty string would report success.
-    unix = 'eval "$(bb=$(curl -qfsS https://runboubou.com/install.sh) || bb=; printf %s "${bb:-false}")"'
+    unix = "curl -fsSL https://runboubou.com/install.sh | sh"
     return {
         "offer_sha256": digest,
         "commands": {"macos-arm64": unix, "linux-x64": unix,
