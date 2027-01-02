@@ -1,7 +1,7 @@
 use super::{
     microphone::Microphone,
     models::Options,
-    terminal::{self, write},
+    terminal::{self, plain, write},
 };
 use crate::speaker::{RATE, Speaker};
 use anyhow::{Result, bail, ensure};
@@ -14,6 +14,7 @@ const CLEAR: &str = "\r\x1b[2K";
 /// Generation may finish before the sound reaches the listener.
 #[derive(Default)]
 struct Reply {
+    spoken: Option<String>,
     answering: bool,
     item: Option<String>,
     samples: usize,
@@ -21,7 +22,7 @@ struct Reply {
 
 impl Reply {
     fn busy(&self) -> bool {
-        self.answering || self.item.is_some()
+        self.spoken.is_some() || self.answering || self.item.is_some()
     }
 
     fn audio(&mut self, item: String, len: usize) -> Result<Option<Command>> {
@@ -53,13 +54,19 @@ impl Reply {
     // are in flight, even before Runtime emits Created or the first sample.
     fn observe(&mut self, event: &Output) {
         match event {
-            Output::Committed { .. } | Output::Created(_) => self.answering = true,
+            Output::Committed { item_id, .. } => self.spoken = Some(item_id.clone()),
+            Output::TranscriptionFailed { item_id, .. } => {
+                self.spoken.take_if(|id| id == item_id);
+            }
+            Output::Created(_) => self.answering = true,
             // Clear follows cancellation, even if a commit was already queued.
             Output::Cleared
             | Output::Started { .. }
             | Output::Done { .. }
-            | Output::TranscriptionFailed { .. }
-            | Output::Refused { .. } => self.answering = false,
+            | Output::Refused { .. } => {
+                self.spoken = None;
+                self.answering = false;
+            }
             _ => {}
         }
     }
@@ -73,7 +80,7 @@ impl Reply {
                     session.send(None, report)?;
                 }
             }
-            Output::Transcript { text, .. } if self.answering && !text.is_empty() => {
+            Output::Transcript { item_id, text, .. } if self.spoken.as_ref() == Some(&item_id) => {
                 write(&format!("{CLEAR}>>> {}\r\n", plain(&text)))?;
             }
             Output::Committed { .. } => write("\r\x1b[2KThinking...")?,
@@ -94,7 +101,7 @@ impl Reply {
                     Status::Completed | Status::Cancelled => (),
                     Status::Incomplete => write("Incomplete answer.\r\n")?,
                     Status::Failed(code) | Status::SpeechFailed(code) => {
-                        bail!("Reply failed ({code})")
+                        write(&format!("Reply failed ({code}).\r\n"))?
                     }
                 }
             }
@@ -169,7 +176,7 @@ pub(super) fn run(
             })?;
             displayed = true;
         }
-        let Some(key) = terminal::key(wait)? else {
+        let Some(key) = terminal::input(wait, typing.as_mut())? else {
             continue;
         };
         if key == KeyCode::Esc {
@@ -202,7 +209,7 @@ pub(super) fn run(
         } else if key == KeyCode::Char(' ') && reply.busy() {
             let report = reply.finish(speaker.clear(), true);
             session.interrupt(Interrupt::Stop)?;
-            reply.answering = false;
+            reply = Reply::default();
             if let Some(report) = report {
                 session.send(None, report)?;
             }
@@ -233,12 +240,6 @@ pub(super) fn run(
             }
         }
     }
-}
-
-fn plain(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
 }
 
 #[cfg(test)]
@@ -311,6 +312,22 @@ mod tests {
             reply.observe(&end);
             assert!(!reply.busy());
         }
+    }
+
+    #[test]
+    fn late_silence_cannot_release_a_newer_question() {
+        let mut reply = Reply::default();
+        for id in ["old", "new"] {
+            reply.observe(&Output::Committed {
+                item_id: id.into(),
+                retained: true,
+            });
+        }
+        reply.observe(&Output::TranscriptionFailed {
+            item_id: "old".into(),
+            code: "no_speech",
+        });
+        assert!(reply.busy());
     }
 
     #[test]

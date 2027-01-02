@@ -19,27 +19,47 @@ impl Raw {
         if restore {
             terminal::enable_raw_mode()?;
         }
-        Ok(Self(restore))
+        let raw = Self(restore);
+        #[cfg(unix)]
+        if restore {
+            write("\x1b[?2004h")?;
+        }
+        Ok(raw)
     }
 }
 
 impl Drop for Raw {
     fn drop(&mut self) {
         if self.0 {
+            #[cfg(unix)]
+            let _ = write("\x1b[?2004l");
             let _ = terminal::disable_raw_mode();
         }
     }
 }
 
 pub(super) fn key(timeout: Duration) -> Result<Option<KeyCode>> {
+    input(timeout, None)
+}
+
+pub(super) fn input(timeout: Duration, typing: Option<&mut String>) -> Result<Option<KeyCode>> {
     // The Unix tty reader skips even buffered input with a zero timeout.
-    if event::poll(timeout.max(Duration::from_millis(1)))?
-        && let Event::Key(key) = event::read()?
-        && key.kind == KeyEventKind::Press
-    {
-        return decode(key);
+    if event::poll(timeout.max(Duration::from_millis(1)))? {
+        match (event::read()?, typing) {
+            (Event::Key(key), _) if key.kind == KeyEventKind::Press => return decode(key),
+            // A pasted newline or space must not submit, interrupt or unmute.
+            (Event::Paste(paste), Some(text)) => {
+                text.push_str(&plain(&paste));
+                draft(text)?;
+            }
+            _ => {}
+        }
     }
     Ok(None)
+}
+
+pub(super) fn plain(text: &str) -> String {
+    text.replace(char::is_control, " ")
 }
 
 fn decode(key: KeyEvent) -> Result<Option<KeyCode>> {
@@ -47,7 +67,7 @@ fn decode(key: KeyEvent) -> Result<Option<KeyCode>> {
     if !key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
         return Ok(Some(key.code));
     }
-    if matches!(key.code, KeyCode::Char('c' | 'd')) {
+    if matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D')) {
         write("\r\n")?;
         bail!(Cancelled);
     }
@@ -109,6 +129,10 @@ pub(super) fn choose(current: &Options, check: &dyn Fn() -> Result<()>) -> Resul
                     choice.cycle(row, k == KeyCode::Right)?
                 }
                 Some(KeyCode::Enter) => {
+                    if let Err(error) = selection.check_capacity() {
+                        write(&format!("{error}\r\n"))?;
+                        return Ok(None);
+                    }
                     let [(_, stt), (_, llm), (_, tts), (_, voice)] = rows;
                     write(&format!(
                         "boubou realtime --stt {stt} --llm {llm} --tts {tts} --voice \"{voice}\"\r\n"
@@ -145,7 +169,7 @@ mod tests {
             decode(KeyEvent::new(at, ctrl | KeyModifiers::ALT)).unwrap(),
             Some(at)
         );
-        for c in ['c', 'd'] {
+        for c in ['c', 'C', 'd', 'D'] {
             assert!(
                 decode(KeyEvent::new(KeyCode::Char(c), ctrl))
                     .unwrap_err()
