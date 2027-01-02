@@ -47,7 +47,8 @@ def package(app, output, identity, profile):
         raise ValueError("A Developer ID Application identity is required")
 
     def sign(path):
-        entitlement = ["--entitlements", Path(__file__).with_name("BouBou.entitlements")] if path == app else []
+        records_audio = path == app or path.name == "boubou-cli"
+        entitlement = ["--entitlements", Path(__file__).with_name("BouBou.entitlements")] if records_audio else []
         run("codesign", "--force", *options, *entitlement, "--sign", identity, path)
 
     # The input archive is pinned by the trusted build job. Sign exactly the programs it staged.

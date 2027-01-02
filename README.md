@@ -71,6 +71,8 @@ boubou run whisper-tiny boubou.wav
 
 BouBou downloads each model on first use. You can then run it offline. No account or cloud API key required.
 
+For a two-way voice conversation, run [`boubou realtime`](cli/README.md#voice-conversation). Speak over a reply to interrupt it.
+
 ### BouBou Server
 
 Apps connect to the local API at `https://127.0.0.1:2682`. Choose one way to start it.

@@ -28,6 +28,23 @@ Audio files can be up to 25 MiB and 600 seconds. Quote paths and text with space
 
 Redirect or pipe the output for a WAV without playback. Your shell can overwrite the destination even if synthesis fails. Use `-o PATH` to protect existing files, to get an absolute path on stdout or in PowerShell before 7.4, which treats redirected output as text. On Windows, named files require a volume with private ACLs. Explicit `-o -` still requires redirection.
 
+## Voice conversation
+
+```sh
+boubou realtime
+```
+
+The terminal shows the recognition model, language model, speech model and voice. On first use, confirm any missing download. Allow microphone access when prompted. Wait for `Listening...`, then speak. The default voice speaks English. Use headphones to keep the microphone from picking up replies.
+
+- Speak over an answer or press Space to interrupt. While idle, Space mutes or resumes the microphone.
+- Press Enter to type a question, then Enter to send it.
+- Press Tab to choose models with the arrow keys. Enter starts a fresh session and prints a command you can reuse. Esc cancels the change.
+- Press Esc during a conversation or Ctrl-C to finish.
+
+You can set any stage directly with `--stt`, `--llm`, `--tts` or `--voice`. For example, `boubou realtime --llm qwen3.5:2b --voice Juniper` keeps the default recognition and speech models.
+
+Conversation runs locally in an interactive terminal. BouBou keeps no recording or transcript file. Text can remain in terminal scrollback.
+
 ## Try a Hugging Face model
 
 ```sh

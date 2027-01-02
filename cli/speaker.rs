@@ -44,18 +44,27 @@ impl Queue {
     }
 }
 
+pub(crate) fn audio_context() -> Result<maudio::context::Context> {
+    // A null device would silently discard speech on a headless host.
+    ContextBuilder::new()
+        .preferred_backends([
+            Backend::CoreAudio,
+            Backend::Wasapi,
+            Backend::PulseAudio,
+            Backend::Alsa,
+        ])
+        .build()
+        .context("No audio device available")
+}
+
 impl Speaker {
+    /// Discard the unplayed tail and return its estimated length in samples.
+    pub fn clear(&self) -> usize {
+        std::mem::take(&mut *self.queue.lock().unwrap()).pending()
+    }
+
     pub fn open() -> Result<Self> {
-        // A null device would silently discard speech on a headless host.
-        let context = ContextBuilder::new()
-            .preferred_backends([
-                Backend::CoreAudio,
-                Backend::Wasapi,
-                Backend::PulseAudio,
-                Backend::Alsa,
-            ])
-            .build()
-            .context("No audio output available")?;
+        let context = audio_context()?;
         let queue = Arc::new(Mutex::new(Queue::default()));
         let source = queue.clone();
         let mut device = DeviceBuilder::playback()
