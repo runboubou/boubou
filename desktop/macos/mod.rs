@@ -350,18 +350,17 @@ mod menu {
         } else {
             install::Mode::Open
         };
-        // The installer runs the first check. Homebrew runs the other two.
+        // The installer runs the first check and the installed command the second.
         let check = match args.as_slice() {
             [option] if option == "--setup-check" => Some(install::trial()),
-            [option, app] if option == "--activate" => Some(install::activate(app.as_ref())),
-            [option] if option == "--stop" => Some(install::stop()),
+            [option] if option == "--approve" => Some(install::approve()),
             _ => None,
         };
         if let Some(result) = check {
             return match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    install::report(&e, true);
+                    eprintln!("{}", crate::unix::message(&e));
                     ExitCode::FAILURE
                 }
             };

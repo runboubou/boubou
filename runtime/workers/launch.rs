@@ -229,6 +229,41 @@ pub(super) struct Launch {
     guard: Option<Guard>,
 }
 
+fn worker_command(exe: PathBuf) -> Result<Command> {
+    #[cfg(target_os = "macos")]
+    if let Some(pin) = crate::installation::pin() {
+        return bundle_command(&exe, pin);
+    }
+    Ok(Server::command(exe))
+}
+
+/// Homebrew and Finder can move a bundle while a server is running. Resolve
+/// the worker relative to the approved directory, even if the path is reused.
+#[cfg(target_os = "macos")]
+fn bundle_command(exe: &Path, pin: &File) -> Result<Command> {
+    use crate::installation::same_file;
+    use std::os::unix::process::CommandExt;
+    let folder = exe.parent().context("Missing worker directory")?;
+    let dir = File::open(folder)?;
+    if pin.metadata()?.is_dir() {
+        same_file(folder, pin)?; // CLI
+    } else {
+        same_file(&folder.join("BouBou"), pin)?; // Desktop or its startup test
+    }
+    same_file(folder, &dir)?;
+    let mut command = Server::command(Path::new(".").join(exe.file_name().unwrap()));
+    // SAFETY: Command owns the directory until exec. fchdir is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fchdir(dir.as_raw_fd()) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(command)
+}
+
 impl Launch {
     pub(super) fn verify(
         model: &Model,
@@ -236,7 +271,7 @@ impl Launch {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let exe = Executor::check_executable(model, check)?;
-        let mut command = Server::command(exe);
+        let mut command = worker_command(exe)?;
         command.env_clear();
         if model.pin().is_some() {
             command.arg("--bb1");
@@ -382,7 +417,7 @@ fn verify_within(limit: Duration) -> Result<()> {
 
 fn start_probe(model: &Model, limit: Duration) -> Result<Option<Server>> {
     let check = || Ok(());
-    let mut command = Server::command(Executor::check_executable(model, &check)?);
+    let mut command = worker_command(Executor::check_executable(model, &check)?)?;
     command.env_clear().arg("--probe");
     let launch = Launch {
         #[cfg(windows)]
@@ -708,6 +743,30 @@ mod tests {
         test_support,
         workers::{Pool, reserved_reader},
     };
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_moved_bundle_cannot_launch_its_replacements_workers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("MacOS");
+        let exe = dir.join("worker");
+        fs::create_dir(&dir)?;
+        let host = File::create(dir.join("BouBou"))?;
+        let cli = File::open(&dir)?;
+        test_support::write_program(&exe, "#!/bin/sh\necho old >&4\n");
+        let commands = [bundle_command(&exe, &host)?, bundle_command(&exe, &cli)?];
+        fs::rename(&dir, root.path().join("old"))?;
+        fs::create_dir(&dir)?;
+        File::create(dir.join("BouBou"))?;
+        test_support::write_program(&exe, "#!/bin/sh\necho new >&4\n");
+        for command in commands {
+            let server = Server::native(command, unreserved()?)?;
+            expect(&server, b"old\n", Instant::now() + STARTUP, &|| Ok(()))?;
+        }
+        assert!(bundle_command(&exe, &host).is_err());
+        assert!(bundle_command(&exe, &cli).is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_active_probe_admission_can_reclaim_idle_workers() -> Result<()> {

@@ -149,12 +149,19 @@ def next_offer(source, artifacts, previous):
     return offer
 
 
-def withdraw(current):
-    require(current["artifacts"], "This release is already withdrawn")
-    removed = set(current["withdrawn"])
-    for item in current["artifacts"].values():
-        removed.update((item["sha256"], item["payload_sha256"]))
-    return dict(current, sequence=current["sequence"] + 1, artifacts={}, withdrawn=sorted(removed))
+def withdraw(current, older=None):
+    """Stop every new installation, or only those of an older release."""
+    artifacts = (older or current)["artifacts"].values()
+    removed = {item[field] for item in artifacts for field in ("sha256", "payload_sha256")}
+    require(not removed <= set(current["withdrawn"]), "This release is already withdrawn")
+    return dict(current, sequence=current["sequence"] + 1, artifacts=current["artifacts"] if older else {},
+                withdrawn=sorted(removed.union(current["withdrawn"])))
+
+
+def same_release(one, other):
+    """Withdrawing an older version signs the live release again without changing what it installs."""
+    channel = dict.fromkeys(("sequence", "withdrawn", "previous_sha256"))
+    return one | channel == other | channel
 
 
 def read(envelope, public):

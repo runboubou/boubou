@@ -8,13 +8,13 @@ For a [signed release](https://runboubou.com/download), choose the graphical ins
 | Windows 11 x64 | Run `BouBou-Setup.exe` as your regular user. | PowerShell runs Setup silently. |
 | Linux x86-64 with glibc (tested from 2.35) | Extract the archive and open BouBou, or open **BouBou Installer** after installing the deb or rpm. | Paste the command into Bash as your regular user. Use curl, GNU tar, gzip and sha256sum. |
 
-A new install or update needs internet access. If the installer is out of date, get a fresh download or command. An installed copy can start offline.
+First use requires internet access. An earlier published installer can still activate after a new release if BouBou can verify it and it has not been withdrawn. Use the current download for updates. An approved copy starts offline.
 
 ## First use
 
 After a terminal install, run `boubou list` or [try a model](../cli/README.md) in the same window. To approve an app’s download, open BouBou from the Mac menu bar, Windows tray or Linux Applications menu. [Game Link](../game-link/README.md) supports Mac and Windows.
 
-- **Mac.** BouBou uses `~/Applications` or `/Applications`. After a graphical install, if zsh cannot find the command, choose **More → Add boubou to PATH…** and open a new terminal.
+- **Mac.** BouBou uses `~/Applications` or `/Applications`. With Homebrew, start with either `boubou list` or the app. After a graphical install, if zsh cannot find the command, choose **More → Add boubou to PATH…** and open a new terminal.
 - **Windows.** Setup adds `%LOCALAPPDATA%\BouBou\bin` to your user PATH. Text generation needs a supported NVIDIA GPU.
 - **Linux.** Use a writable local home that supports execution and file locks. Desktop needs GTK 3. The CLI and service work without a display. Without a systemd user session, open BouBou or run [`boubou serve`](../server/README.md#start-a-local-server).
 

@@ -104,7 +104,11 @@ pub struct Update {
 /// platform. Check again before activating a finished download.
 pub fn update() -> Result<Option<Update>> {
     let key = release_key()?;
-    let offer = accept(&offer(Duration::from_secs(3))?, &key, &account_root()?)?;
+    let offer = accept(
+        &fetch("stable.json", Duration::from_secs(3))?,
+        &key,
+        &account_root()?,
+    )?;
     newer(&offer, &Version::parse(VERSION)?)
 }
 
@@ -120,6 +124,18 @@ fn newer(offer: &Offer, installed: &Version) -> Result<Option<Update>> {
     if version <= *installed || offer.withdraws(artifact) {
         return Ok(None);
     }
+    check_download(artifact, &version)?;
+    Ok(Some(Update {
+        version,
+        url: artifact.url.clone(),
+        size: artifact.size,
+        sha256: artifact.sha256.clone(),
+        #[cfg(target_os = "linux")]
+        payload_sha256: artifact.payload_sha256.clone(),
+    }))
+}
+
+fn check_download(artifact: &Artifact, version: &Version) -> Result<()> {
     let digest = |hash: &str| {
         hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
@@ -135,14 +151,7 @@ fn newer(offer: &Offer, installed: &Version) -> Result<Option<Update>> {
             && (!cfg!(windows) || artifact.sha256 == artifact.payload_sha256),
         "Invalid release download"
     );
-    Ok(Some(Update {
-        version,
-        url: artifact.url.clone(),
-        size: artifact.size,
-        sha256: artifact.sha256.clone(),
-        #[cfg(target_os = "linux")]
-        payload_sha256: artifact.payload_sha256.clone(),
-    }))
+    Ok(())
 }
 
 impl Offer {
@@ -155,7 +164,7 @@ impl Offer {
 
 /// The caller holds the installation writer lock, and has verified the
 /// contents of the staged tree. Trust is part of the build, not the download.
-pub fn authorize(payload: &Path) -> Result<()> {
+pub fn authorize(payload: &Path, update: bool) -> Result<()> {
     #[cfg(windows)]
     if SETUP_FIXTURE {
         // The unsigned Setup test can withdraw its candidate while the trial runs.
@@ -167,12 +176,20 @@ pub fn authorize(payload: &Path) -> Result<()> {
     }
     let key = release_key()?;
     let hash = sha256(File::open(payload)?)?;
+    let timeout = Duration::from_secs(15);
     verify(
-        &offer(Duration::from_secs(15))?,
+        &fetch("stable.json", timeout)?,
         &key,
         &hash,
         VERSION,
         &account_root()?,
+        || {
+            // A staged update must still be the one selected by the channel.
+            ensure!(!update, Unavailable);
+            let record = fetch(&format!("releases/{VERSION}.json"), timeout)?;
+            // A withdrawal can arrive while we fetch the archived record.
+            Ok((record, fetch("stable.json", timeout)?))
+        },
     )
 }
 
@@ -181,23 +198,25 @@ fn release_key() -> Result<Vec<u8>> {
     Ok(B64.decode(key)?)
 }
 
-fn offer(timeout: Duration) -> Result<Vec<u8>> {
+fn fetch(record: &str, timeout: Duration) -> Result<Vec<u8>> {
     // Isolated installer tests use a local, signed offer. Neither command-line
     // options nor the environment of a running app can change the channel.
     #[cfg(debug_assertions)]
     if let Some(path) = option_env!("BOUBOU_TEST_OFFER") {
-        return Ok(fs::read(path)?);
+        return Ok(fs::read(Path::new(path).with_file_name(record))?);
     }
     let response = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()?
-        .get("https://dl.runboubou.com/stable.json")
+        .get(format!("https://dl.runboubou.com/{record}"))
         .header("Cache-Control", "no-cache")
-        .send()?
-        .error_for_status()?;
+        .send()?;
+    if record != "stable.json" && response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(Unavailable.into());
+    }
     ensure!(
-        response.status().is_success(),
+        response.status() == reqwest::StatusCode::OK,
         "Release metadata unavailable"
     );
     let mut bytes = Vec::new();
@@ -205,21 +224,49 @@ fn offer(timeout: Duration) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn verify(bytes: &[u8], key: &[u8], hash: &str, version: &str, data: &Path) -> Result<()> {
-    let offer = accept(bytes, key, data)?;
-    let artifact = offer.artifacts.get(TARGET).context(Unavailable)?;
+fn verify(
+    bytes: &[u8],
+    key: &[u8],
+    hash: &str,
+    version: &str,
+    data: &Path,
+    history: impl FnOnce() -> Result<(Vec<u8>, Vec<u8>)>,
+) -> Result<()> {
+    let mut live = accept(bytes, key, data)?;
+    // An empty channel stops every new activation, including older packages.
+    let current = live.artifacts.get(TARGET).context(Unavailable)?;
+    let published;
+    let artifact = if live.version == version {
+        current
+    } else {
+        let own = Version::parse(version)?;
+        ensure!(own < Version::parse(&live.version)?, Unavailable);
+        // Only the release publisher populates this path, from a previously
+        // live offer. Never treat it as the current channel or roll back its sequence.
+        let (record, latest) = history()?;
+        (published, _) = authenticated(&record, key)?;
+        live = accept(&latest, key, data)?;
+        ensure!(
+            live.artifacts.contains_key(TARGET)
+                && published.version == version
+                && published.sequence < live.sequence,
+            Unavailable
+        );
+        let file = published.artifacts.get(TARGET).context(Unavailable)?;
+        check_download(file, &own)?;
+        ensure!(!published.withdraws(file), Unavailable);
+        file
+    };
     ensure!(
-        offer.version == version
-            && artifact.payload_sha256 == hash
+        artifact.payload_sha256 == hash
             && (!cfg!(windows) || artifact.sha256 == hash)
-            && !offer.withdraws(artifact),
+            && !live.withdraws(artifact),
         Unavailable
     );
     Ok(())
 }
 
-/// Checks the signature and refuses an offer older than any seen before.
-fn accept(bytes: &[u8], key: &[u8], data: &Path) -> Result<Offer> {
+fn authenticated(bytes: &[u8], key: &[u8]) -> Result<(Offer, Vec<u8>)> {
     ensure!(bytes.len() <= 65536, "Invalid release metadata");
     let envelope: Envelope = serde_json::from_slice(bytes)?;
     let signed = B64.decode(envelope.signed)?;
@@ -228,6 +275,12 @@ fn accept(bytes: &[u8], key: &[u8], data: &Path) -> Result<Offer> {
         .map_err(|_| anyhow::anyhow!("Invalid BouBou release signature"))?;
     let offer: Offer = serde_json::from_slice(&signed)?;
     ensure!(offer.sequence > 0, "Invalid release sequence");
+    Ok((offer, signed))
+}
+
+/// Checks the signature and refuses an offer older than any seen before.
+fn accept(bytes: &[u8], key: &[u8], data: &Path) -> Result<Offer> {
+    let (offer, signed) = authenticated(bytes, key)?;
     // Remember even a withdrawal. A previous offer must not become valid
     // again just because the new one has no download for this platform.
     let mut root = fs::DirBuilder::new();
@@ -295,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_current_offer_authorizes_the_exact_payload_and_withdrawals_stick() -> Result<()> {
+    fn an_update_requires_the_current_payload_and_withdrawals_stick() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let key = key();
         let hash = "ab".repeat(32);
@@ -313,6 +366,7 @@ mod tests {
                 payload,
                 VERSION,
                 dir.path(),
+                || Err(Unavailable.into()),
             )
         };
         let unavailable = |result: Result<()>| result.unwrap_err().is::<Unavailable>();
@@ -322,7 +376,8 @@ mod tests {
             &[0; 32],
             &hash,
             VERSION,
-            dir.path()
+            dir.path(),
+            || unreachable!(),
         )));
         assert!(!unavailable(check(&available(0, VERSION), &hash)));
         assert!(unavailable(check(&original, "different")));
@@ -346,10 +401,71 @@ mod tests {
         let envelope: Envelope = serde_json::from_slice(bytes)?;
         let offer: Offer = serde_json::from_slice(&B64.decode(envelope.signed)?)?;
         let hash = &offer.artifacts[TARGET].payload_sha256;
-        let check = |hash: &str, version: &str| verify(bytes, &key, hash, version, dir.path());
+        let check = |hash: &str, version: &str| {
+            verify(bytes, &key, hash, version, dir.path(), || unreachable!())
+        };
         assert!(check(&"0".repeat(64), "1.2.3").is_err());
         assert!(check(hash, "1.2.4").is_err());
         check(hash, "1.2.3")
+    }
+
+    #[test]
+    fn published_packages_follow_live_withdrawals_without_rewinding_the_channel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = key();
+        let pin = key.public_key().as_ref();
+        let payload = "a1".repeat(32);
+        let package = if cfg!(windows) {
+            payload.clone()
+        } else {
+            "b2".repeat(32)
+        };
+        let release = |version: &str, sequence: u64, withdrawn: &[&str]| {
+            seal(&json!({
+                "version": version, "sequence": sequence, "withdrawn": withdrawn,
+                "artifacts": {(TARGET): {
+                    "sha256": package, "payload_sha256": payload, "size": 1,
+                    "url": format!("https://dl.runboubou.com/{}/{version}/{INSTALLER}", std::env::consts::OS)
+                }}
+            }))
+        };
+        let archive = release("1.0.0", 1, &[]);
+        let current = |sequence: u64, withdrawn: &[&str]| {
+            seal(&json!({
+                "version": "3.0.0", "sequence": sequence, "withdrawn": withdrawn,
+                "artifacts": {(TARGET): {"sha256":"current","payload_sha256":"current"}}
+            }))
+        };
+        let check = |live: &str, record: &str, hash: &str| {
+            verify(live.as_bytes(), pin, hash, "1.0.0", dir.path(), || {
+                Ok((record.as_bytes().to_vec(), live.as_bytes().to_vec()))
+            })
+        };
+        let live = current(3, &[]);
+        check(&live, &archive, &payload)?;
+        assert!(check(&live, &archive, "changed").is_err());
+        assert!(check(&live, &release("2.0.0", 2, &[]), &payload).is_err());
+        assert!(check(&live, &release("1.0.0", 3, &[]), &payload).is_err());
+        assert!(check(&live, "", &payload).is_err());
+        assert!(accept(archive.as_bytes(), pin, dir.path()).is_err());
+        let revoked = current(4, &[&package]);
+        let result = verify(live.as_bytes(), pin, &payload, "1.0.0", dir.path(), || {
+            Ok((archive.as_bytes().to_vec(), revoked.into_bytes()))
+        });
+        assert!(result.unwrap_err().is::<Unavailable>());
+        for (sequence, hash) in [(4, &package), (5, &payload)] {
+            let withdrawn = current(sequence, &[hash]);
+            let error = check(&withdrawn, &archive, &payload).unwrap_err();
+            assert!(error.is::<Unavailable>());
+            assert!(check(&live, &archive, &payload).is_err());
+        }
+        let stop = seal(&json!({"version":"3.0.0","sequence":6,"withdrawn":[],"artifacts":{}}));
+        assert!(
+            check(&stop, &archive, &payload)
+                .unwrap_err()
+                .is::<Unavailable>()
+        );
+        Ok(())
     }
 
     #[test]

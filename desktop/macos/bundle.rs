@@ -1,14 +1,14 @@
 //! Validate and exchange complete application bundles. A receipt is never
 //! sufficient to overwrite a different product in Applications.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+use boubou_runtime::installation;
 use semver::Version;
 use std::{
-    env,
     ffi::CString,
     fs, io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 pub(super) fn programs(bundle: &Path) -> PathBuf {
@@ -23,73 +23,8 @@ pub(super) fn cli(bundle: &Path) -> PathBuf {
     programs(bundle).join("boubou-cli")
 }
 
-fn team(path: &Path) -> Result<Option<String>> {
-    let info = Command::new("/usr/bin/codesign")
-        .args(["--display", "--verbose=2"])
-        .arg(path)
-        .output()?;
-    ensure!(
-        info.status.success(),
-        "Cannot read the application signature."
-    );
-    let details = String::from_utf8(info.stderr)?;
-    if details.lines().any(|line| line == "Signature=adhoc") {
-        ensure!(
-            cfg!(debug_assertions) || option_env!("BOUBOU_RELEASE_KEY").is_none(),
-            "Expected a Developer ID signature."
-        );
-        return Ok(None);
-    }
-    let id = details
-        .lines()
-        .find_map(|s| s.strip_prefix("TeamIdentifier="))
-        .filter(|s| s.len() == 10 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
-        .context("Missing Developer ID team.")?;
-    Ok(Some(id.into()))
-}
-
 pub(super) fn verified(bundle: &Path) -> Result<Version> {
-    for name in ["", "Contents", "Contents/MacOS"] {
-        ensure!(
-            bundle.join(name).symlink_metadata()?.is_dir(),
-            "Invalid application folder."
-        );
-    }
-    for path in [
-        bundle.join("Contents/Info.plist"),
-        executable(bundle),
-        cli(bundle),
-    ] {
-        ensure!(
-            path.symlink_metadata()?.is_file(),
-            "Invalid file in BouBou.app."
-        );
-    }
-    let signer = team(&env::current_exe()?)?;
-    ensure!(
-        team(bundle)? == signer,
-        "The application has a different publisher."
-    );
-    let mut requirement = String::from(r#"=identifier "ai.entropy.boubou""#);
-    if let Some(id) = signer {
-        requirement.push_str(&format!(" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
-            and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{id}\""));
-    }
-    ensure!(
-        Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict", "-R", &requirement])
-            .arg(bundle)
-            .stderr(Stdio::null())
-            .status()?
-            .success(),
-        "BouBou.app failed signature verification."
-    );
-    let output = Command::new("/usr/bin/plutil")
-        .args(["-extract", "BouBouVersion", "raw", "-o", "-"])
-        .arg(bundle.join("Contents/Info.plist"))
-        .output()?;
-    ensure!(output.status.success(), "Missing BouBou version.");
-    Ok(Version::parse(std::str::from_utf8(&output.stdout)?.trim())?)
+    Ok(Version::parse(&installation::verified(bundle)?)?)
 }
 
 pub(super) fn stage(source: &Path, destination: &Path) -> Result<()> {

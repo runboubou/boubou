@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -200,22 +199,21 @@ def restart(cli, offer=None):
         running = ["pgrep", "-f", f"^{re.escape(str(program))}( |$)"]
         if installed.MAC:
             pid, = subprocess.check_output(running, text=True).split()
-            if offer:
-                # The first-launch menu can keep AppKit tracking indefinitely
-                # on an unattended VM. Interrupt this idle fixture before staging.
-                os.kill(int(pid), signal.SIGTERM)
-            else:
-                # After staging, require a normal AppKit quit from the background.
-                quit_app = ('ObjC.import("AppKit"); '
-                            f'$.NSRunningApplication.runningApplicationWithProcessIdentifier({int(pid)}).terminate')
-                accepted = subprocess.check_output(["osascript", "-l", "JavaScript", "-e", quit_app],
-                                                   text=True, timeout=30)
-                require(accepted.strip() == "true", "AppKit declined the quit request")
+            # Leave the first-launch menu untouched. Both launches must accept normal Quit.
+            deadline = time.monotonic() + 10
+            quit_app = ('ObjC.import("AppKit"); '
+                        f'$.NSRunningApplication.runningApplicationWithProcessIdentifier({int(pid)}).terminate')
+            accepted = subprocess.check_output(["osascript", "-l", "JavaScript", "-e", quit_app],
+                                               text=True, timeout=10)
+            require(accepted.strip() == "true", "AppKit declined the quit request")
+            while subprocess.run(running, stdout=subprocess.DEVNULL).returncode == 0:
+                require(time.monotonic() < deadline, "BouBou did not quit within 10 seconds")
+                time.sleep(0.1)
             command = ["open", "-g", cli.parents[2], "--args", "--background"]
         else:
             run(program, "--stop", timeout=60)
             command = [program, "--panel"]
-        wait(lambda: subprocess.run(running, stdout=subprocess.DEVNULL).returncode == 1, "BouBou to quit")
+            wait(lambda: subprocess.run(running, stdout=subprocess.DEVNULL).returncode == 1, "BouBou to quit")
     # Each service start replaces this record. Polling the CLI instead could block the replacement.
     if offer:
         offer.rename(offer.with_name("stable.json"))

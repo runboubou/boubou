@@ -278,7 +278,10 @@ impl Setup {
 
     fn authorize() -> Result<(), Trouble> {
         let setup = env::current_exe().map_err(|_| Trouble::Verify)?;
-        install::authorize(&setup).map_err(|error| {
+        let update = env::args_os()
+            .skip(1)
+            .any(|arg| arg == AUTOMATIC || arg == "--update");
+        install::authorize(&setup, update).map_err(|error| {
             if error.is::<install::Unavailable>() {
                 Trouble::Unavailable
             } else {

@@ -5,7 +5,7 @@ use std::{env, fs::File, io, path::Path, sync::OnceLock};
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::accepted_cli;
+pub use mac::{accepted_cli, receipt, selected_app, verified};
 
 static PIN: OnceLock<File> = OnceLock::new();
 
@@ -88,6 +88,7 @@ pub fn pin_reader(program: &Path) -> io::Result<File> {
                 &crate::models::cache::account_root().map_err(io::Error::other)?,
                 Path::new("/Applications"),
                 env::args_os().skip(1).eq(["--version"]),
+                mac::approve,
             )
             .map_err(io::Error::other)?;
         } else {
@@ -169,7 +170,7 @@ pub(crate) fn verify_linux(program: &Path, selected: bool) -> anyhow::Result<()>
 }
 
 #[cfg(unix)]
-fn same_file(path: &Path, file: &File) -> io::Result<()> {
+pub(crate) fn same_file(path: &Path, file: &File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let at_path = path.symlink_metadata()?;
     let held = file.metadata()?;

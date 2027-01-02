@@ -264,6 +264,72 @@ class ReleaseChannel(unittest.TestCase):
         self.assertEqual((fixed["sequence"], fixed["version"]), (3, "1.2.4"))
         self.assertEqual(fixed["withdrawn"], withdrawn["withdrawn"])
 
+    def test_promotion_first_saves_the_outgoing_release(self):
+        self.tag("1.2.3")
+        self.publish(self.start(1))
+        self.assertFalse(any("releases/" in key for _, key in self.writes))
+        first, saved = self.objects[STABLE], ("download", "releases/1.2.3.json")
+        self.tag("1.2.4")
+        env = self.start(2)
+        self.refuses("Public bytes differ", self.publish, env, lambda: self.cdn.update({saved[1]: b"corrupt"}))
+        self.cdn.clear()
+        self.publish(env)
+        self.assertEqual(self.objects[saved], first)
+        self.assertEqual(self.writes[-2:], [saved, STABLE])
+        self.publish(self.start(3, "withdraw"))
+        self.tag("1.2.5")
+        self.publish(self.start(4))
+        self.assertEqual([key for _, key in self.writes if "releases/" in key], [saved[1]])
+
+    def test_withdrawing_an_older_version_keeps_the_live_downloads(self):
+        for number, version in enumerate(("1.2.3", "1.2.4"), 1):
+            self.tag(version)
+            self.publish(self.start(number))
+        older = verified(self.objects["download", "releases/1.2.3.json"], self.public)
+        live, parent = verified(self.objects[STABLE], self.public), sha256(self.objects[STABLE])
+        self.refuses("No older release", self.start, 3, "withdraw-version", WITHDRAW_VERSION="1.2.1")
+        for version in ("1.2.4", "1.2.5", "../1.2.3"):
+            self.refuses("Expected an older", self.start, 3, "withdraw-version", WITHDRAW_VERSION=version)
+        self.objects["download", "releases/1.2.2.json"] = self.objects["download", "releases/1.2.3.json"]
+        self.refuses("another version", self.start, 3, "withdraw-version", WITHDRAW_VERSION="1.2.2")
+        before = len(self.writes)
+        self.gh.clear()
+        import commands as templates
+        with patch.dict(self.states, private="failure", final="failure", live="failure"), \
+                patch.dict(templates.SIGNER, publisher="A different publisher on main"):
+            env = self.start(3, "withdraw-version", WITHDRAW_VERSION="1.2.3")
+            commands = f"commands/{env['CANDIDATE']}.json"
+            self.refuses("Public bytes differ", self.publish, env, lambda: self.cdn.update({commands: b"stale"}))
+            self.cdn.clear()
+            current = self.publish(env)
+        prefix = f"candidates/3/{env['CANDIDATE']}/"
+        self.assertEqual(self.writes[before:], [("stage", prefix + commands), ("stage", prefix + "stable.json"),
+                                                ("download", commands), STABLE])
+        removed = {item[field] for item in older["artifacts"].values() for field in ("sha256", "payload_sha256")}
+        self.assertEqual(current, dict(live, sequence=3, withdrawn=sorted(removed), previous_sha256=parent))
+        _, lines = read(self.objects[STABLE], self.public)
+        self.assertEqual(verified(self.objects["download", commands], self.public), lines)
+        self.publish(env)  # A lost reply changes nothing on the retry.
+        self.assertEqual(len(self.writes), before + 4)
+        self.refuses("already withdrawn", self.start, 4, "withdraw-version", WITHDRAW_VERSION="1.2.3")
+
+    def test_an_interrupted_promotion_keeps_the_saved_release(self):
+        for number, version in enumerate(("1.2.3", "1.2.4"), 1):
+            self.tag(version)
+            self.publish(self.start(number))
+        live, saved = self.objects[STABLE], ("download", "releases/1.2.4.json")
+        withdrawal = self.start(3, "withdraw-version", WITHDRAW_VERSION="1.2.3")
+        self.tag("1.2.5")
+        with self.assertRaisesRegex(Refused, "channel advanced"):
+            self.publish(self.start(4), lambda: self.publish(withdrawal))
+        self.assertEqual(self.objects[saved], live)
+        self.refuses("Expected an older", self.start, 5, "withdraw-version", WITHDRAW_VERSION="1.2.4")
+        env = self.start(4)
+        with patch.dict(self.objects, {saved: self.objects["download", "releases/1.2.3.json"]}):
+            self.refuses("A different release", self.publish, env)
+        self.assertEqual(self.publish(env)["sequence"], 4)
+        self.assertEqual(self.objects[saved], live)
+
     def test_a_rehearsal_can_check_the_key_but_cannot_use_the_channel(self):
         env = dict(self.base, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
                    OPERATION="rehearse", BOUBOU_RELEASE_KEY=self.public)

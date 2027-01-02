@@ -280,6 +280,10 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     if (self.preview) return;
     self.timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(__unused NSTimer *timer) {
         if (!NSEvent.pressedMouseButtons && !self.root.highlightedItem.submenu) [self refresh];
+        // Menu tracking holds back Apple Events such as Quit. Looking for the next
+        // event delivers them and leaves keys and clicks to the menu.
+        [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:nil
+                              inMode:NSEventTrackingRunLoopMode dequeue:NO];
     }];
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSEventTrackingRunLoopMode];
 }
@@ -403,6 +407,14 @@ void menu_row(void *view, int kind, const char *name, const char *info, int valu
             item.attributedTitle = text;
             item.accessibilityLabel = [NSString stringWithFormat:@"%@, %@",title,detail];
         }
+    }
+}
+
+// Allow Quit Apple Events through while the installed app checks its release.
+void bou_poll(void) {
+    @autoreleasepool {
+        [NSApplication.sharedApplication nextEventMatchingMask:0
+            untilDate:[NSDate dateWithTimeIntervalSinceNow:0.05] inMode:NSDefaultRunLoopMode dequeue:NO];
     }
 }
 

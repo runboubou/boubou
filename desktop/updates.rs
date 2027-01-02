@@ -303,13 +303,6 @@ pub(crate) fn on_launch(background: bool) -> bool {
             .unwrap_or(false)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn reserve(root: &Path) -> Result<File> {
-    let lock = files::managed_file(&root.join("update.lock"), true)?;
-    ensure!(try_activation(&lock)?, crate::unix::Busy);
-    Ok(lock)
-}
-
 fn try_activation(lock: &File) -> Result<bool> {
     match lock.try_lock() {
         Ok(()) => Ok(true),
