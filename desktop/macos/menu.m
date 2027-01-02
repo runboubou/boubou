@@ -206,6 +206,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 
 @interface BouBouMenu : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property(nonatomic) void *context;
+@property(nonatomic) BOOL launched, login;
 @property(nonatomic) BOOL preview, stopped, reset, tracking, launching;
 @property(nonatomic) NSTimeInterval deadline;
 @property(nonatomic, strong) NSRunningApplication *launcher;
@@ -214,18 +215,38 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 @property(nonatomic) NSTimer *timer;
 @end
 
+// Install the delegate before polling for Quit. AppKit delivers the initial
+// Open event asynchronously, on either side of the release check.
+static BouBouMenu *StartApp(void) {
+    static BouBouMenu *menu;
+    if (!menu) {
+        menu = [BouBouMenu new];
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        app.delegate = menu;
+        [app finishLaunching];
+    }
+    return menu;
+}
+
 @implementation BouBouMenu
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
+    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    self.login = event.eventID == kAEOpenApplication &&
+        [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
+    self.launched = YES;
+    [self installMenu];
+}
+
+- (void)installMenu {
+    if (!self.launched || !self.item || self.root) return;
     self.reset = !self.preview;
     self.root = [NSMenu new];
     self.root.minimumWidth = Width;
     self.root.autoenablesItems = NO;
     self.root.delegate = self;
     self.item.menu = self.root;
-    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
-    BOOL login = event.eventID == kAEOpenApplication &&
-        [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
-    if (self.preview || (!login && ![NSProcessInfo.processInfo.arguments containsObject:@"--background"])) {
+    if (self.preview || (!self.login && ![NSProcessInfo.processInfo.arguments containsObject:@"--background"])) {
         self.launching = YES;
         // AppKit can resize the item at the screen origin before moving it
         // into the menu bar. Opening there would anchor the menu on the left.
@@ -280,6 +301,10 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
     if (self.preview) return;
     self.timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(__unused NSTimer *timer) {
         if (!NSEvent.pressedMouseButtons && !self.root.highlightedItem.submenu) [self refresh];
+        // Menu tracking holds back Apple Events such as Quit. Looking for the next
+        // event delivers them and leaves keys and clicks to the menu.
+        [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:nil
+                              inMode:NSEventTrackingRunLoopMode dequeue:NO];
     }];
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSEventTrackingRunLoopMode];
 }
@@ -331,6 +356,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    if (!self.item) return NSTerminateNow;
     NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
     // The OS also uses this callback for session termination. Never veto logout or shutdown.
     AEKeyword reason = [[event attributeDescriptorForKeyword:kAEQuitReason] typeCodeValue];
@@ -339,6 +365,7 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
+    if (!self.item) return;
     [self stop];
     menu_shutdown(self.context);
 }
@@ -406,26 +433,33 @@ void menu_row(void *view, int kind, const char *name, const char *info, int valu
     }
 }
 
+// Allow Quit Apple Events through while the installed app checks its release.
+void bou_poll(void) {
+    @autoreleasepool {
+        StartApp();
+        [NSApp nextEventMatchingMask:0
+            untilDate:[NSDate dateWithTimeIntervalSinceNow:0.05] inMode:NSDefaultRunLoopMode dequeue:NO];
+    }
+}
+
 void menu_run(void *context, const void *svg, size_t length, bool preview) {
     @autoreleasepool {
-        BouBouMenu *menu = [BouBouMenu new];
+        BouBouMenu *menu = StartApp();
         if (!preview) {
             menu.launcher = NSWorkspace.sharedWorkspace.frontmostApplication;
             menu.deadline = NSProcessInfo.processInfo.systemUptime + 0.2;
         }
-        NSApplication *app = NSApplication.sharedApplication;
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         menu.context = context;
         menu.preview = preview;
         menu.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
         menu.item.button.image = BouBouMenuIcon(svg, length);
         menu.item.button.accessibilityLabel = preview ? @"BouBou Menu Preview" : @"BouBou menu";
         menu.item.button.toolTip = menu.item.button.accessibilityLabel;
-        app.delegate = menu;
-        [app run];
+        [menu installMenu];
+        [NSApp run];
         [menu stop];
         [NSStatusBar.systemStatusBar removeStatusItem:menu.item];
-        app.delegate = nil;
+        NSApp.delegate = nil;
     }
 }
 
@@ -446,10 +480,10 @@ bool bou_running(const char *path, bool stop) {
 
 void bou_error(const char *message) {
     @autoreleasepool {
-        NSApplication *app = NSApplication.sharedApplication;
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        StartApp();
         NSAlert *alert = [NSAlert new];
         alert.messageText = String(message);
+        alert.window.preventsApplicationTerminationWhenModal = NO;
         [alert runModal];
     }
 }

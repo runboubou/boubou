@@ -21,7 +21,11 @@ const PROFILES: [&str; 4] = [".bashrc", ".bash_profile", ".bash_login", ".profil
 /// Call this before the invoking shell changes its own `PATH`.
 pub(crate) fn register(home: &Path, target: &Path, allow_profile: bool) -> io::Result<PathBuf> {
     let mac = cfg!(target_os = "macos");
-    let path = env::var_os("PATH").unwrap_or_default();
+    let mut path = env::var_os("PATH").unwrap_or_default();
+    if mac {
+        // A Desktop launch has a shorter PATH than a terminal.
+        path.push(":/opt/homebrew/bin");
+    }
     register_on(
         mac,
         home,
@@ -59,6 +63,14 @@ fn register_on(
     check_home(home)?;
     if mac {
         follow_move(home, Path::new("/Applications"), target)?;
+        // Homebrew's own link already serves the command.
+        if let Some(link) = env::split_paths(path)
+            .filter(|bin| !bin.starts_with(home))
+            .map(|bin| bin.join("boubou"))
+            .find(|link| links_to(link, target))
+        {
+            return Ok(link);
+        }
     }
     let on_path = |bin: &Path| env::split_paths(path).any(|entry| entry == bin);
     let default = home.join(DEFAULT_BIN);
@@ -108,9 +120,8 @@ fn register_on(
     Ok(link)
 }
 
-/// Unlink only our own command. Homebrew also calls this on upgrades,
-/// which must leave shell preferences intact.
-pub(crate) fn unlink(home: &Path, target: &Path) -> io::Result<()> {
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn unregister(home: &Path, target: &Path) -> io::Result<()> {
     check_home(home)?;
     for bin in bins(cfg!(target_os = "macos"), home) {
         let link = bin.join("boubou");
@@ -118,12 +129,6 @@ pub(crate) fn unlink(home: &Path, target: &Path) -> io::Result<()> {
             fs::remove_file(link)?;
         }
     }
-    Ok(())
-}
-
-#[cfg(any(test, target_os = "linux"))]
-pub(crate) fn unregister(home: &Path, target: &Path) -> io::Result<()> {
-    unlink(home, target)?;
     // One protected profile must not keep the line in the others.
     let mut result = Ok(());
     for name in PROFILES {
@@ -401,6 +406,26 @@ mod tests {
             assert_eq!(link, bin.join("boubou"));
         }
         assert!(!home.join(".zprofile").exists());
+    }
+
+    #[test]
+    fn mac_leaves_the_command_to_an_exact_homebrew_link() {
+        let (root, home, target) = home();
+        let brew = root.path().join("homebrew/bin");
+        fs::create_dir_all(&brew).unwrap();
+        let link = brew.join("boubou");
+        let register = || register_on(true, &home, &target, true, brew.as_os_str()).unwrap();
+        symlink(&target, &link).unwrap();
+        assert_eq!(register(), link);
+        assert!(!home.join(".local").exists() && !home.join(".zprofile").exists());
+        // Another command there does not stand in for this app.
+        fs::remove_file(&link).unwrap();
+        symlink("/elsewhere/boubou", &link).unwrap();
+        assert_eq!(register(), home.join(".local/bin/boubou"));
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new("/elsewhere/boubou")
+        );
     }
 
     #[test]

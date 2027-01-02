@@ -30,9 +30,9 @@ def download(key):
     return response
 
 
-def active():
+def published(key=STABLE):
     try:
-        with download(STABLE) as response:
+        with download(key) as response:
             return response.read(65537)
     except HTTPError as error:
         if error.code != 404:
@@ -62,9 +62,11 @@ def operation(task):
     if os.environ.get("OPERATION") == "qualify":
         require(task in ("check", "prepare", "seal", "accept"), "Qualification cannot publish")
         return "qualify"
-    require(os.environ.get("OPERATION") == "withdraw" and task in ("check", "prepare", "fetch", "promote"),
+    action = os.environ.get("OPERATION")
+    require(action in ("withdraw", "withdraw-version") and
+            (task in ("check", "prepare", "fetch", "promote") or (action == "withdraw-version" and task == "upload")),
             "Explicit withdrawal required")
-    return "withdraw"
+    return action
 
 
 def unchanged(offer):
@@ -80,6 +82,10 @@ def unchanged(offer):
 
 def command_path(sha):
     return f"commands/{sha}.json"
+
+
+def history_path(version):
+    return f"releases/{version}.json"
 
 
 def objects(offer):
@@ -102,11 +108,13 @@ def prepare(folder, public, action, private):
     """No production write permissions. The private origin serves the actual channel paths."""
     run = os.environ["GITHUB_RUN_ID"]
     bucket = stage()
-    prior = active()
+    prior = published()
     parent = channel.sha256(prior) if prior is not None else None
     old = None
     if prior is not None:
-        old = channel.verified(prior, public, os.environ.get("PREVIOUS_RELEASE_KEY"))
+        # Keep the live release installable. Its installers only trust the key that signed it.
+        retired = None if action == "withdraw-version" else os.environ.get("PREVIOUS_RELEASE_KEY")
+        old = channel.verified(prior, public, retired)
         channel.check(old)
     if action == "qualify":
         identity = json.loads(os.environ["RELEASE_SOURCE"])
@@ -114,23 +122,61 @@ def prepare(folder, public, action, private):
         unchanged(offer)
     else:
         require(old and parent == os.environ["EXPECTED_OFFER"], "The channel changed. Review the current record.")
-        offer = channel.withdraw(old)
+        offer = channel.withdraw(old, history(public, old) if action == "withdraw-version" else None)
     offer["previous_sha256"] = parent
     envelope = channel.seal(offer, private)
     sha = channel.sha256(envelope)
-    _, commands = channel.read(envelope, public)
-    if action == "qualify":
+    _, commands = delivery(envelope, public, action)
+    if commands:
         (folder / "commands.json").write_bytes(channel.seal(commands, private))
     (folder / STABLE).write_bytes(envelope)
-    store(bucket, f"candidates/{run}/{sha}/", folder, offer, sha)
+    store(bucket, f"candidates/{run}/{sha}/", folder, offer, sha, packages=action == "qualify")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"candidate={sha}", file=output)
 
 
-def store(bucket, prefix, folder, offer, sha):
-    if offer["artifacts"]:
+def history(public, live):
+    """The record of an older release, which exists only if that release was live."""
+    version = os.environ["WITHDRAW_VERSION"]
+    require(channel.VERSION.fullmatch(version), "Expected an older X.Y.Z version")
+    require(tuple(map(int, version.split("."))) < tuple(map(int, live["version"].split("."))),
+            "Expected an older X.Y.Z version")
+    record = published(history_path(version))
+    require(record is not None, "No older release has this version")
+    offer = channel.verified(record, public)
+    channel.check(offer)
+    require(offer["version"] == version, "The record belongs to another version")
+    require(offer["sequence"] < live["sequence"], "Expected an earlier release record")
+    return offer
+
+
+def delivery(envelope, public, action):
+    if action != "withdraw-version":
+        return channel.read(envelope, public)
+    offer = channel.verified(envelope, public)
+    channel.check(offer)
+    if not offer["artifacts"]:
+        return offer, None
+    # The current scripts were tested with this release. Templates on main
+    # may already target another installer. Change only the channel digest.
+    parent = offer["previous_sha256"]
+    record = published(command_path(parent))
+    require(record is not None, "Missing published commands")
+    commands = channel.verified(record, public)
+    require(commands["offer_sha256"] == parent, "Commands belong to another release")
+    digest = channel.sha256(envelope)
+    scripts = commands["scripts"]
+    for name in ("install.sh", "install.ps1"):
+        require(parent in scripts[name], "Missing release digest in installer script")
+        scripts[name] = scripts[name].replace(parent, digest)
+    return offer, dict(commands, offer_sha256=digest)
+
+
+def store(bucket, prefix, folder, offer, sha, *, packages=True):
+    if packages:
         for key, name, _ in objects(offer):
             bucket.write(prefix + key, folder / name)
+    if offer["artifacts"]:
         bucket.write(prefix + command_path(sha), folder / "commands.json")
     bucket.write(prefix + STABLE, folder / STABLE)
 
@@ -148,17 +194,20 @@ def candidate(folder, public, action, *, fetch=False):
         bucket.get(prefix + STABLE, folder / STABLE)
     envelope = (folder / STABLE).read_bytes()
     require(channel.sha256(envelope) == sha, "Unexpected release candidate")
-    offer, commands = channel.read(envelope, public)
-    if action == "withdraw":
-        require(not offer["artifacts"] and offer["previous_sha256"] == os.environ["EXPECTED_OFFER"],
+    offer, commands = delivery(envelope, public, action)
+    withdrawal = action in ("withdraw", "withdraw-version")
+    if withdrawal:
+        require(offer["previous_sha256"] == os.environ["EXPECTED_OFFER"]
+                and (action == "withdraw-version" or not offer["artifacts"]),
                 "Withdrawal does not match the requested record")
-        return offer
+        if not commands:
+            return offer
     require(offer["artifacts"], "A release must include downloads")
     commands_file = folder / "commands.json"
     if fetch:
         bucket.get(prefix + command_path(sha), commands_file)
     require(channel.verified(commands_file.read_bytes(), public) == commands, "Unexpected commands")
-    if fetch:
+    if fetch and not withdrawal:
         for key, name, item in objects(offer):
             bucket.get(prefix + key, folder / name)
             path = folder / name
@@ -199,19 +248,34 @@ def approval(folder, *, resolve):
             bucket.write(key, pointer, previous=prior["ETag"] if prior else None)
 
 
-def origin(bucket, offer, expected):
+def origin(bucket, offer, expected, path):
     """Read R2 directly. Never infer a write condition from the CDN."""
-    with tempfile.TemporaryDirectory() as scratch:
-        path = Path(scratch) / STABLE
-        result = bucket.get(STABLE, path)
-        if result is None:
-            require(offer["previous_sha256"] is None, "The previous record disappeared")
-            return None
-        sha = digest(path)
-        if sha == expected:
-            return "current"
-        require(sha == offer["previous_sha256"] and result["ETag"], "The channel advanced")
-        return result["ETag"]
+    result = bucket.get(STABLE, path)
+    if result is None:
+        require(offer["previous_sha256"] is None, "The previous record disappeared")
+        return None
+    sha = digest(path)
+    if sha == expected:
+        return "current"
+    require(sha == offer["previous_sha256"] and result["ETag"], "The channel advanced")
+    return result["ETag"]
+
+
+def archive(bucket, live, public):
+    """Keep the outgoing record once per version. Its presence proves that the release was live."""
+    def read(path):
+        return channel.verified(path.read_bytes(), public, os.environ.get("PREVIOUS_RELEASE_KEY"))
+
+    offer = read(live)
+    if not offer["artifacts"]:
+        return  # New installations were stopped, so no release is outgoing.
+    key, saved = history_path(offer["version"]), live.with_name("history.json")
+    if bucket.get(key, saved):
+        require(channel.same_release(read(saved), offer), "A different release has this version")
+    else:
+        bucket.write(key, live, cache=IMMUTABLE)
+        saved = live
+    read_back(key, digest(saved), saved.stat().st_size)
 
 
 def windows_files(bucket, version):
@@ -225,30 +289,37 @@ def publish(folder, public, action, *, promote):
     sha = os.environ["CANDIDATE"]
     offer = candidate(folder, public, action)
     bucket = Bucket(os.environ["DOWNLOAD_BUCKET"])
-    etag = origin(bucket, offer, sha)
-    if action == "release" and etag != "current":
+    live = folder / "live.json"
+    etag = origin(bucket, offer, sha, live)
+    release = action == "release"
+    if offer["artifacts"] and etag != "current":
         commands = folder / "commands.json"
-        run, attempt = int(os.environ["QUALIFY_RUN"]), int(os.environ["QUALIFY_ATTEMPT"])
+        if release:
+            run, attempt = int(os.environ["QUALIFY_RUN"]), int(os.environ["QUALIFY_ATTEMPT"])
         if not promote:
-            unchanged(offer)
-            qualified(sha, run, attempt)
-            for key, name, item in objects(offer):
-                path = folder / name
-                require(digest(path) == item["sha256"], f"Changed {name}")
-                bucket.write(key, path, cache=IMMUTABLE)
+            if release:
+                unchanged(offer)
+                qualified(sha, run, attempt)
+                for key, name, item in objects(offer):
+                    path = folder / name
+                    require(digest(path) == item["sha256"], f"Changed {name}")
+                    bucket.write(key, path, cache=IMMUTABLE)
             bucket.write(command_path(sha), commands, cache=IMMUTABLE)
-        windows_files(bucket, offer["version"])
-        for key, _, item in objects(offer):
-            read_back(key, item["sha256"], item["size"])
         read_back(command_path(sha), digest(commands), commands.stat().st_size)
-        if promote:
-            unchanged(offer)
-            # A controller can retract a success while we verify public downloads.
-            qualified(sha, run, attempt)
+        if release:
+            windows_files(bucket, offer["version"])
+            for key, _, item in objects(offer):
+                read_back(key, item["sha256"], item["size"])
+            if etag:
+                archive(bucket, live, public)
+            if promote:
+                unchanged(offer)
+                # A controller can retract a success while we verify public downloads.
+                qualified(sha, run, attempt)
     if promote:
         if etag != "current":
             bucket.write(STABLE, folder / STABLE, previous=etag)
-        if action == "withdraw":  # No live job follows an emergency withdrawal.
+        if not release:  # No live job follows a withdrawal.
             read_back(STABLE, sha, (folder / STABLE).stat().st_size)
         print(f"Selected channel sequence {offer['sequence']} ({sha})")
 
@@ -258,7 +329,7 @@ def main(task):
     if task == "live":
         sha = os.environ["CANDIDATE"]
         release_checks.main("live", sha)
-        require(channel.sha256(active() or b"") == sha, "Unexpected live release")
+        require(channel.sha256(published() or b"") == sha, "Unexpected live release")
         return
     public = os.environ["BOUBOU_RELEASE_KEY"]
     if task in ("check", "rehearse"):

@@ -247,6 +247,12 @@ class ReleaseOffer(unittest.TestCase):
         fixed = release_offer.next_offer(source, artifacts, withdrawn)
         self.assertEqual((fixed["sequence"], fixed["withdrawn"]), (3, digests))
 
+        # An older release adds to earlier withdrawals. The live one stays available.
+        live = {**self.offer, "version": "1.2.5", "withdrawn": digests, "artifacts": self.artifacts}
+        removed = {item[field] for item in artifacts.values() for field in ("sha256", "payload_sha256")}
+        self.assertEqual(release_offer.withdraw(live, fixed),
+                         {**live, "sequence": 2, "withdrawn": sorted(removed.union(digests))})
+
 
 if __name__ == "__main__":
     unittest.main()

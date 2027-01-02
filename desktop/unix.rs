@@ -18,7 +18,8 @@ pub const BUSY: &str =
 const REGULAR: &str = "Open BouBou as a regular user and try again.";
 
 pub fn authorize(payload: &Path) -> Result<()> {
-    install::authorize(payload).map_err(|error| {
+    let update = env::args_os().nth(1).is_some_and(|arg| arg == "--update");
+    install::authorize(payload, update).map_err(|error| {
         if error.is::<install::Unavailable>() {
             error
         } else {

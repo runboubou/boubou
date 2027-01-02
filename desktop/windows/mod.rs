@@ -250,7 +250,7 @@ pub(crate) fn apply_update(file: &Path, automatic: bool, background: bool) -> an
     }
     // We are on the update thread. A refused handoff must put the action
     // back and permit the next natural launch to try again.
-    match setup.arg("--silent").status()?.code() {
+    match setup.args(["--silent", "--update"]).status()?.code() {
         Some(0) => Ok(true),
         Some(1 | 2) => Ok(false),
         Some(10) => Err(boubou_desktop::install::Unavailable.into()),

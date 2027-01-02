@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Type rehearse to sign privately, qualify to accept a release privately or withdraw to stop new installations
+        description: Type rehearse to sign privately, qualify to accept a release privately, withdraw to stop all new installations or withdraw-version to stop one older version
         type: string
         required: true
       expected:
-        description: Full main commit SHA for rehearse or qualify, or SHA-256 of the current stable.json for withdraw
+        description: Full main commit SHA for rehearse or qualify, or SHA-256 of the current stable.json for withdraw or withdraw-version
         required: true
         type: string
       draft_id:
@@ -18,6 +18,9 @@ on:
         type: string
       notes_sha256:
         description: SHA-256 of the exact UTF-8 draft notes for qualify
+        type: string
+      version:
+        description: Older X.Y.Z version for withdraw-version
         type: string
 
 permissions:
@@ -30,6 +33,7 @@ env:
   AWS_ENDPOINT_URL_S3: ${{ vars.R2_ENDPOINT }}
   OPERATION: ${{ inputs.operation }}
   EXPECTED_OFFER: ${{ inputs.expected }}
+  WITHDRAW_VERSION: ${{ inputs.version }}
 
 jobs:
   source:
@@ -63,7 +67,8 @@ jobs:
             identity=$(python3 -B .github/scripts/release_source.py "--$OPERATION")
             echo "identity=$identity" >> "$GITHUB_OUTPUT"
           else
-            [[ $OPERATION == withdraw ]]
+            [[ ( $OPERATION == withdraw && -z $WITHDRAW_VERSION ) ||
+               ( $OPERATION == withdraw-version && -n $WITHDRAW_VERSION ) ]]
             [[ $EXPECTED_OFFER =~ ^[0-9a-f]{64}$ ]]
           fi
       - name: Check the signing key before any installer reserves this version
@@ -172,7 +177,7 @@ jobs:
     needs: [source, verify, mac, windows, linux]
     if: >-
       !cancelled() && needs.source.result == 'success' &&
-      (github.event_name == 'release' || inputs.operation == 'withdraw' ||
+      (github.event_name == 'release' || startsWith(inputs.operation, 'withdraw') ||
        (inputs.operation == 'qualify' && needs.verify.result == 'success' && needs.mac.result == 'success' &&
         needs.windows.result == 'success' && needs.linux.result == 'success'))
     environment: ${{ github.event_name == 'release' && 'downloads' || 'release-authority' }}
@@ -251,7 +256,7 @@ jobs:
     name: Verify and publish ${{ needs.candidate.outputs.digest }}
     needs: [source, candidate]
     if: >-
-      !cancelled() && (github.event_name == 'release' || inputs.operation == 'withdraw') &&
+      !cancelled() && (github.event_name == 'release' || startsWith(inputs.operation, 'withdraw')) &&
       needs.source.result == 'success' && needs.candidate.result == 'success' &&
       needs.candidate.outputs.digest != ''
     environment: downloads
@@ -276,9 +281,10 @@ jobs:
       - name: Retrieve only the tested downloads
         env: *stage
         run: python3 -B .github/scripts/release_channel.py fetch
-      - name: Write immutable downloads and verify their public bytes
-        if: github.event_name == 'release'
+      - name: Write immutable files and verify their public bytes
+        if: inputs.operation != 'withdraw'
         env: &publish
+          PREVIOUS_RELEASE_KEY: ${{ vars.PREVIOUS_RELEASE_KEY }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python3 -B .github/scripts/release_channel.py upload
