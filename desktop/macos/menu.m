@@ -214,17 +214,35 @@ static NSView *Status(int kind, NSString *title, NSString *detail, int percent, 
 @property(nonatomic) NSTimer *timer;
 @end
 
+// AppKit must receive the initial Open event before we poll for Quit.
+// Capture the login flag now, but wait for approval before showing a menu.
+static BOOL FinishAppLaunch(void) {
+    static BOOL login;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        id observer = [center addObserverForName:NSApplicationDidFinishLaunchingNotification object:app
+            queue:nil usingBlock:^(NSNotification *note) {
+                NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+                login = event.eventID == kAEOpenApplication &&
+                    [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
+            }];
+        [app finishLaunching];
+        [center removeObserver:observer];
+    });
+    return login;
+}
+
 @implementation BouBouMenu
-- (void)applicationDidFinishLaunching:(NSNotification *)note {
+- (void)install:(BOOL)login {
     self.reset = !self.preview;
     self.root = [NSMenu new];
     self.root.minimumWidth = Width;
     self.root.autoenablesItems = NO;
     self.root.delegate = self;
     self.item.menu = self.root;
-    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
-    BOOL login = event.eventID == kAEOpenApplication &&
-        [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
     if (self.preview || (!login && ![NSProcessInfo.processInfo.arguments containsObject:@"--background"])) {
         self.launching = YES;
         // AppKit can resize the item at the screen origin before moving it
@@ -413,7 +431,8 @@ void menu_row(void *view, int kind, const char *name, const char *info, int valu
 // Allow Quit Apple Events through while the installed app checks its release.
 void bou_poll(void) {
     @autoreleasepool {
-        [NSApplication.sharedApplication nextEventMatchingMask:0
+        FinishAppLaunch();
+        [NSApp nextEventMatchingMask:0
             untilDate:[NSDate dateWithTimeIntervalSinceNow:0.05] inMode:NSDefaultRunLoopMode dequeue:NO];
     }
 }
@@ -425,19 +444,19 @@ void menu_run(void *context, const void *svg, size_t length, bool preview) {
             menu.launcher = NSWorkspace.sharedWorkspace.frontmostApplication;
             menu.deadline = NSProcessInfo.processInfo.systemUptime + 0.2;
         }
-        NSApplication *app = NSApplication.sharedApplication;
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        BOOL login = FinishAppLaunch();
         menu.context = context;
         menu.preview = preview;
         menu.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
         menu.item.button.image = BouBouMenuIcon(svg, length);
         menu.item.button.accessibilityLabel = preview ? @"BouBou Menu Preview" : @"BouBou menu";
         menu.item.button.toolTip = menu.item.button.accessibilityLabel;
-        app.delegate = menu;
-        [app run];
+        NSApp.delegate = menu;
+        [menu install:login];
+        [NSApp run];
         [menu stop];
         [NSStatusBar.systemStatusBar removeStatusItem:menu.item];
-        app.delegate = nil;
+        NSApp.delegate = nil;
     }
 }
 
@@ -458,10 +477,10 @@ bool bou_running(const char *path, bool stop) {
 
 void bou_error(const char *message) {
     @autoreleasepool {
-        NSApplication *app = NSApplication.sharedApplication;
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        FinishAppLaunch();
         NSAlert *alert = [NSAlert new];
         alert.messageText = String(message);
+        alert.window.preventsApplicationTerminationWhenModal = NO;
         [alert runModal];
     }
 }
