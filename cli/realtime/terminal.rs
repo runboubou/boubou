@@ -3,7 +3,7 @@ use super::models::Options;
 use anyhow::{Result, bail};
 use boubou_runtime::{Cancelled, models::catalog::Selection};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     terminal,
 };
 use std::{
@@ -32,20 +32,37 @@ impl Drop for Raw {
 }
 
 pub(super) fn key(timeout: Duration) -> Result<Option<KeyCode>> {
-    if event::poll(timeout)?
+    // The Unix tty reader skips even buffered input with a zero timeout.
+    if event::poll(timeout.max(Duration::from_millis(1)))?
         && let Event::Key(key) = event::read()?
         && key.kind == KeyEventKind::Press
     {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if matches!(key.code, KeyCode::Char('c' | 'd')) {
-                write("\r\n")?;
-                bail!(Cancelled);
-            }
-        } else {
-            return Ok(Some(key.code));
-        }
+        return decode(key);
     }
     Ok(None)
+}
+
+fn decode(key: KeyEvent) -> Result<Option<KeyCode>> {
+    // Windows can report AltGr characters as Ctrl+Alt.
+    if !key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
+        return Ok(Some(key.code));
+    }
+    if matches!(key.code, KeyCode::Char('c' | 'd')) {
+        write("\r\n")?;
+        bail!(Cancelled);
+    }
+    Ok(None)
+}
+
+pub(super) fn draft(text: &str) -> Result<()> {
+    let (cols, _) = terminal::size()?;
+    write(&format!("\r\x1b[2K>>> {}", visible(text, cols)))
+}
+
+fn visible(text: &str, cols: u16) -> &str {
+    // UTF-8 bytes bound the display width. Leave room for the prompt and cursor.
+    let width = usize::from(cols.saturating_sub(5));
+    &text[text.ceil_char_boundary(text.len().saturating_sub(width))..]
 }
 
 pub(super) fn write(text: &str) -> Result<()> {
@@ -105,6 +122,35 @@ pub(super) fn choose(current: &Options, check: &dyn Fn() -> Result<()>) -> Resul
             }
             write("\x1b[4A")?;
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_keeps_the_tail_on_one_row() {
+        assert_eq!(visible("abcdef", 10), "bcdef");
+        assert_eq!(visible("你好", 10), "好");
+        assert_eq!(visible("hi", 80), "hi");
+    }
+
+    #[test]
+    fn altgr_is_printable_but_control_shortcuts_still_exit() {
+        let ctrl = KeyModifiers::CONTROL;
+        let at = KeyCode::Char('@');
+        assert_eq!(
+            decode(KeyEvent::new(at, ctrl | KeyModifiers::ALT)).unwrap(),
+            Some(at)
+        );
+        for c in ['c', 'd'] {
+            assert!(
+                decode(KeyEvent::new(KeyCode::Char(c), ctrl))
+                    .unwrap_err()
+                    .is::<Cancelled>()
+            );
         }
     }
 }

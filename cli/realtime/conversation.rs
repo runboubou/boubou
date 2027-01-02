@@ -48,12 +48,15 @@ impl Reply {
             stopped: Some(stopped),
         })
     }
+
     // A spoken turn owns the reply slot while recognition and prompt preparation
     // are in flight, even before Runtime emits Created or the first sample.
     fn observe(&mut self, event: &Output) {
         match event {
             Output::Committed { .. } | Output::Created(_) => self.answering = true,
-            Output::Started { .. }
+            // Clear follows cancellation, even if a commit was already queued.
+            Output::Cleared
+            | Output::Started { .. }
             | Output::Done { .. }
             | Output::TranscriptionFailed { .. }
             | Output::Refused { .. } => self.answering = false,
@@ -70,7 +73,7 @@ impl Reply {
                     session.send(None, report)?;
                 }
             }
-            Output::Transcript { text, .. } if !text.is_empty() => {
+            Output::Transcript { text, .. } if self.answering && !text.is_empty() => {
                 write(&format!("{CLEAR}>>> {}\r\n", plain(&text)))?;
             }
             Output::Committed { .. } => write("\r\x1b[2KThinking...")?,
@@ -95,27 +98,22 @@ impl Reply {
                     }
                 }
             }
-            Output::TranscriptionFailed {
-                code: "no_speech", ..
-            } => (),
-            Output::Refused {
-                code: "response_cancelled",
-                ..
-            } => (),
-            Output::Refused {
-                code: "audio_too_long",
-                ..
-            } => {
-                write("\r\x1b[2KTry a shorter question.\r\n")?;
-            }
-            Output::TranscriptionFailed { code, .. } => bail!("Transcription failed ({code})"),
-            Output::Refused { code, field, .. } => {
-                bail!("Conversation refused {field} ({code})")
-            }
+            Output::TranscriptionFailed { code, .. } => refused(code, "transcription")?,
+            Output::Refused { code, field, .. } => refused(code, &field)?,
             _ => {}
         }
         Ok(())
     }
+}
+
+fn refused(code: &str, field: &str) -> Result<()> {
+    let message = match code {
+        "no_speech" | "response_cancelled" => return Ok(()),
+        "audio_too_long" | "input_too_long" => "Try a shorter question.",
+        "invalid_value" if field == "llm" => crate::run::UNREADABLE_INPUT,
+        _ => bail!("Conversation refused {field} ({code})"),
+    };
+    write(&format!("{CLEAR}{message}\r\n"))
 }
 
 pub(super) fn run(
@@ -200,7 +198,7 @@ pub(super) fn run(
                 }
                 _ => continue,
             }
-            write(&format!("{CLEAR}>>> {text}"))?;
+            terminal::draft(text)?;
         } else if key == KeyCode::Char(' ') && reply.busy() {
             let report = reply.finish(speaker.clear(), true);
             session.interrupt(Interrupt::Stop)?;
@@ -290,6 +288,7 @@ mod tests {
     fn recognition_owns_the_turn_until_silence_or_an_interruption() {
         let mut reply = Reply::default();
         for end in [
+            Output::Cleared,
             Output::TranscriptionFailed {
                 item_id: "one".into(),
                 code: "no_speech",
@@ -312,6 +311,15 @@ mod tests {
             reply.observe(&end);
             assert!(!reply.busy());
         }
+    }
+
+    #[test]
+    fn rejected_questions_are_recoverable_but_worker_failures_are_not() -> Result<()> {
+        refused("input_too_long", "response")?;
+        refused("invalid_value", "llm")?;
+        assert!(refused("invalid_value", "voice").is_err());
+        assert!(refused("inference_failed", "llm").is_err());
+        Ok(())
     }
 
     #[test]

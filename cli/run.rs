@@ -297,7 +297,7 @@ impl Run {
     }
 }
 
-const UNREADABLE_INPUT: &str = "The model cannot read this input.";
+pub(super) const UNREADABLE_INPUT: &str = "The model cannot read this input.";
 const SPEECH_ONLY: Usage = Usage::new("Only speech models accept --voice or -o.");
 const INVALID_WAV: Usage = Usage::new("Use a mono 16 kHz PCM16 WAV up to 600 seconds.");
 
