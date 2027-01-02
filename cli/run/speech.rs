@@ -1,24 +1,104 @@
 use super::*;
+use crate::speaker::{RATE, Speaker};
 use boubou_runtime::tts::Reading;
 use std::io::{BufWriter, Cursor, Seek};
 
-/// Open the private output before preparing or starting the selected reader.
+pub(super) const TOO_LONG: &str = "Speech input exceeds 4096 characters.";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Destination<'a> {
+    Play,
+    Wav,
+    File(&'a Path),
+}
+
+impl<'a> Destination<'a> {
+    pub(super) fn select(output: Option<&'a Path>, terminal: bool) -> Result<Self> {
+        match output {
+            Some(path) if path != Path::new("-") => Ok(Self::File(path)),
+            Some(_) if terminal => bail!(Usage::new("Redirect stdout to use -o -.")),
+            None if terminal => Ok(Self::Play),
+            _ => Ok(Self::Wav),
+        }
+    }
+}
+
+pub(super) fn prompt(
+    check: &dyn Fn() -> Result<()>,
+    speak: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    lines(
+        || {
+            stderr(">>> ")?;
+            read(None, MAX_INPUT_CHARS * 4, true, check)
+        },
+        speak,
+    )
+}
+
+fn lines(
+    mut read_line: impl FnMut() -> Result<Vec<u8>>,
+    mut speak: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    stderr("Enter text to speak (/bye to exit)\n")?;
+    loop {
+        let bytes = read_line()?;
+        let raw = bytes
+            .strip_suffix(b"\r\n")
+            .or_else(|| bytes.strip_suffix(b"\n"))
+            .unwrap_or(&bytes);
+        // A bounded read can split the last code point of an oversized line.
+        if raw.len() > MAX_INPUT_CHARS * 4 {
+            stderr(format!("{TOO_LONG}\n"))?;
+            continue;
+        }
+        let line = str::from_utf8(raw).map_err(|_| Usage::new("Use UTF-8 text."))?;
+        if bytes.is_empty() || line.trim() == "/bye" {
+            return Ok(());
+        }
+        if line.chars().count() > MAX_INPUT_CHARS {
+            stderr(format!("{TOO_LONG}\n"))?;
+        } else if !line.trim().is_empty() {
+            match speak(line) {
+                Err(e) if matches!(e.downcast_ref(), Some(InferenceError::InvalidInput)) => {
+                    stderr(format!("{UNREADABLE_INPUT}\n"))?;
+                }
+                result => result?,
+            }
+        }
+    }
+}
+
 pub(super) fn speak<'a>(
-    output: Option<&Path>,
+    output: Destination<'_>,
     out: &mut Emit<'_>,
     check: &dyn Fn() -> Result<()>,
     start: impl FnOnce() -> Result<Reading<'a>>,
 ) -> Result<()> {
-    if output == Some(Path::new("-")) {
-        let mut wav = Vec::new();
-        encode(start()?, Cursor::new(&mut wav), check)?;
-        check()?;
-        return out(wav);
-    }
-
     let path = match output {
-        Some(path) => super::new_output(path, "Choose a file for the WAV output.")?,
-        None => std::path::absolute("boubou.wav")?,
+        Destination::Play => {
+            let speaker = Speaker::open().context("To save without playback, use -o PATH")?;
+            let mut reading = start()?;
+            while let Some(frame) = reading.next_pcm(check)? {
+                speaker.wait(RATE as usize / 2, check)?;
+                speaker.push(
+                    frame
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(i16::from_le_bytes),
+                );
+            }
+            return speaker.wait(0, check);
+        }
+        Destination::Wav => {
+            let mut wav = Vec::new();
+            encode(start()?, Cursor::new(&mut wav), check)?;
+            check()?;
+            return out(wav);
+        }
+        Destination::File(path) => super::new_output(path, "Choose a file for the WAV output.")?,
     };
     let dir = path.parent().context("Missing output directory")?;
     #[cfg(unix)]
@@ -41,7 +121,10 @@ pub(super) fn speak<'a>(
     let (file, temp) = file.into_parts();
     let writer = BufWriter::new(file);
     encode(start()?, writer, check)?;
-    let path = publish(temp, path, output.is_none(), check)?;
+    check()?;
+    temp.persist_noclobber(&path)
+        .map_err(|e| e.error)
+        .context("Cannot save WAV")?;
     let mut bytes = path.into_os_string().into_encoded_bytes();
     bytes.push(b'\n');
     out(bytes)
@@ -56,7 +139,7 @@ fn encode(
         dest,
         hound::WavSpec {
             channels: 1,
-            sample_rate: 24000,
+            sample_rate: RATE,
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         },
@@ -69,27 +152,6 @@ fn encode(
     Ok(wav.finalize()?)
 }
 
-fn publish(
-    mut temp: tempfile::TempPath,
-    mut path: PathBuf,
-    numbered: bool,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<PathBuf> {
-    let mut next = 2;
-    loop {
-        check()?;
-        match temp.persist_noclobber(&path) {
-            Ok(()) => return Ok(path),
-            Err(e) if numbered && e.error.kind() == io::ErrorKind::AlreadyExists => {
-                temp = e.path;
-                path.set_file_name(format!("boubou-{next}.wav"));
-                next += 1;
-            }
-            Err(e) => return Err(e.error).context("Cannot save WAV"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +160,48 @@ mod tests {
         test_support::{isolated_host, loaded_reader, responding_to_speech},
     };
     use std::fs;
+
+    #[test]
+    fn stdout_selects_playback_unless_a_file_was_requested() {
+        use Destination::*;
+        assert_eq!(Destination::select(None, true).unwrap(), Play);
+        assert_eq!(Destination::select(None, false).unwrap(), Wav);
+        let dash = Path::new("-");
+        assert!(Destination::select(Some(dash), true).is_err());
+        assert_eq!(Destination::select(Some(dash), false).unwrap(), Wav);
+        let path = Path::new("voice.wav");
+        for tty in [true, false] {
+            assert_eq!(Destination::select(Some(path), tty).unwrap(), File(path));
+        }
+    }
+
+    #[test]
+    fn auditions_read_literal_lines_until_bye_or_eof() -> Result<()> {
+        for end in ["/bye\r\n", ""] {
+            let mut split = "🎙".repeat(MAX_INPUT_CHARS + 1).into_bytes();
+            split.truncate(MAX_INPUT_CHARS * 4 + 2);
+            let mut input = [
+                b" \n".to_vec(),
+                b"One?\n".to_vec(),
+                split,
+                b"reject\n".to_vec(),
+                b"Two.\r\n".to_vec(),
+                end.as_bytes().to_vec(),
+            ]
+            .into_iter();
+            let mut heard = Vec::new();
+            lines(
+                || Ok(input.next().unwrap()),
+                |line| {
+                    ensure!(line != "reject", InferenceError::InvalidInput);
+                    heard.push(line.to_owned());
+                    Ok(())
+                },
+            )?;
+            assert_eq!(heard, ["One?", "Two."]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_a_finalized_private_wav_is_published_and_never_over_another_file() -> Result<()> {
@@ -123,7 +227,7 @@ mod tests {
             vec![(Model::Speech(voice.clone()), loaded_reader()?)],
         );
         let speak = |text: &str,
-                     output: Option<&Path>,
+                     output: Destination,
                      emit: &mut Emit<'_>,
                      check: &dyn Fn() -> Result<()>| {
             super::speak(output, emit, check, || runtime.speak(&voice, text, check))
@@ -134,8 +238,13 @@ mod tests {
             out.extend(bytes);
             Ok(())
         };
-        speak("split", None, &mut emit, &|| Ok(()))?;
-        let path = std::env::current_dir()?.join("boubou-2.wav");
+        speak(
+            "split",
+            Destination::File(Path::new("voice.wav")),
+            &mut emit,
+            &|| Ok(()),
+        )?;
+        let path = std::env::current_dir()?.join("voice.wav");
         assert_eq!(out, [path.as_os_str().as_encoded_bytes(), b"\n"].concat());
         assert_eq!(fs::read("boubou.wav")?, b"keep");
         #[cfg(unix)]
@@ -149,7 +258,7 @@ mod tests {
         let mut wav = Vec::new();
         speak(
             "split",
-            Some(Path::new("-")),
+            Destination::Wav,
             &mut |bytes| {
                 wav = bytes;
                 Ok(())
@@ -167,7 +276,7 @@ mod tests {
 
         let other = Path::new("race.wav");
         let mut unexpected = |_| panic!("published interrupted output");
-        let result = speak("split", Some(other), &mut unexpected, &|| {
+        let result = speak("split", Destination::File(other), &mut unexpected, &|| {
             if !other.exists() {
                 fs::write(other, "another writer")?;
             }
@@ -181,9 +290,15 @@ mod tests {
             ensure!(std::time::Instant::now() < until, boubou_runtime::Cancelled);
             Ok(())
         };
-        let error = speak("cooperate", None, &mut unexpected, &stop).unwrap_err();
+        let error = speak(
+            "cooperate",
+            Destination::File(Path::new("cancelled.wav")),
+            &mut unexpected,
+            &stop,
+        )
+        .unwrap_err();
         assert!(error.is::<boubou_runtime::Cancelled>());
-        let error = speak("failed", None, &mut unexpected, &|| Ok(())).unwrap_err();
+        let error = speak("failed", Destination::Wav, &mut unexpected, &|| Ok(())).unwrap_err();
         assert!(matches!(error.downcast_ref(), Some(InferenceError::Failed)));
         assert_eq!(fs::read_dir(".")?.count(), 3);
         Ok(())

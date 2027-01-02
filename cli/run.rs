@@ -30,10 +30,13 @@ use std::{
 };
 
 #[derive(clap::Args)]
+#[command(
+    after_help = "Speech plays in the terminal. Redirect stdout to save a WAV. In PowerShell before 7.4, use -o PATH."
+)]
 pub struct Run {
     /// Model ID, short alias, @pin.json, bd1. ID, or Hugging Face source.
     model: String,
-    /// Text or an audio path. Use - for stdin. Omit for piped input or interactive chat.
+    /// Text or an audio path. Use - for stdin. Omit for piped input, chat or reading lines aloud.
     input: Option<OsString>,
     /// Require this model's exact backend.
     #[arg(long, value_name = "ID")]
@@ -44,7 +47,7 @@ pub struct Run {
     /// Use cached files only. Never download.
     #[arg(long)]
     offline: bool,
-    /// Write speech to a new WAV file, or use - for redirected stdout.
+    /// Save to a new WAV and print its path. Use - for redirected WAV bytes.
     #[arg(short, value_name = "PATH")]
     output: Option<PathBuf>,
 }
@@ -181,6 +184,12 @@ impl Run {
                 .map_err(|_| Usage::new("Unsupported voice for this model and backend."))?;
         }
 
+        boubou_runtime::models::cache::listen(if matches!(model, Model::Speech(_)) {
+            crate::speech_progress
+        } else {
+            crate::progress
+        });
+
         // A saved name is checked by the worker launch path. Never re-download on a hit.
         let mut reproduction = None;
         let mut prepare = || -> Result<Option<_>> {
@@ -206,19 +215,33 @@ impl Run {
                 "This model needs a reference recording. Use the /v1/audio/speech API."
             )),
             Model::Speech(binding) => {
-                ensure!(
-                    self.output.as_deref() != Some(Path::new("-")) || !io::stdout().is_terminal(),
-                    Usage::new("Redirect stdout to use -o -.")
-                );
-                let text = text(self.input, MAX_INPUT_CHARS * 4, check)?;
-                ensure!(
-                    text.chars().count() <= MAX_INPUT_CHARS,
-                    Usage::new("Speech input exceeds 4096 characters.")
-                );
-                speech::speak(self.output.as_deref(), out, check, || {
-                    prepare()?;
-                    runtime.speak(binding, &text, check)
-                })?;
+                let destination = speech::Destination::select(
+                    self.output.as_deref(),
+                    io::stdout().is_terminal(),
+                )?;
+                let interactive = self.input.is_none()
+                    && io::stdin().is_terminal()
+                    && matches!(destination, speech::Destination::Play);
+                let mut ready = false;
+                let mut speak = |line: &str| {
+                    speech::speak(destination, out, check, || {
+                        if !ready {
+                            prepare()?;
+                            ready = true;
+                        }
+                        runtime.speak(binding, line, check)
+                    })
+                };
+                if interactive {
+                    speech::prompt(check, speak)?;
+                } else {
+                    let text = text(self.input, MAX_INPUT_CHARS * 4, check)?;
+                    ensure!(
+                        text.chars().count() <= MAX_INPUT_CHARS,
+                        Usage::new(speech::TOO_LONG)
+                    );
+                    speak(&text)?;
+                }
             }
             _ if voice.is_some() || self.output.is_some() => bail!(SPEECH_ONLY),
             Model::Recognition(binding) => {

@@ -248,12 +248,10 @@ def voice_sample(cli, folder, *, offline):
     if offline:
         args.append("--offline")
     started = time.monotonic()
-    output = subprocess.check_output(args, cwd=folder, timeout=300, encoding="utf-8")
+    output = subprocess.check_output(args, cwd=folder, timeout=300)
     elapsed = time.monotonic() - started
-    path = folder / ("boubou-2.wav" if offline else "boubou.wav")
-    require(Path(output.strip()).samefile(path), "Unexpected voice output")
-    speech.check_audio(path.read_bytes())
-    print(f"{'Offline' if offline else 'First'} speech in {elapsed:.2f}s, {path.stat().st_size} WAV bytes")
+    speech.check_audio(output)
+    print(f"{'Offline' if offline else 'First'} speech in {elapsed:.2f}s, {len(output)} WAV bytes")
     if installed.WINDOWS:
         from check_windows_host import inventory
     else:

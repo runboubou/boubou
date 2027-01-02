@@ -62,11 +62,10 @@ Turn a sentence into speech directly in your terminal. No server is required.
 boubou run pocket-tts:english_2026-10 "The first boat leaves at sunrise."
 ```
 
-Open the WAV file at the path BouBou prints, or [listen to the sample](https://runboubou.com/examples/sunrise.wav).
-
-Now transcribe the same file with Whisper. If the filename differs from `boubou.wav`, use the one BouBou printed.
+To save the audio and transcribe it with Whisper, redirect the output to a new filename. The shell can overwrite an existing file. In [PowerShell before 7.4](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_redirection), replace `> boubou.wav` with `-o boubou.wav` to preserve binary audio.
 
 ```sh
+boubou run pocket-tts:english_2026-10 "The first boat leaves at sunrise." > boubou.wav
 boubou run whisper-tiny boubou.wav
 ```
 
@@ -84,7 +83,7 @@ boubou pull whisper-tiny
 boubou serve
 ```
 
-Clone this repository and open a new terminal at its root. Save [the sample](https://runboubou.com/examples/sunrise.wav) there as `boubou.wav` or use the path BouBou printed. Run the [example client](server/examples/README.md) with Node.js 22.18 or later.
+Clone this repository and open a new terminal at its root. Use the WAV you saved above or download [the sample](https://runboubou.com/examples/sunrise.wav) as `boubou.wav`. Run the [example client](server/examples/README.md) with Node.js 22.18 or later.
 
 ```sh
 node server/examples/client.mjs transcribe whisper-tiny boubou.wav
