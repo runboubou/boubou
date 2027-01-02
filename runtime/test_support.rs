@@ -132,17 +132,7 @@ pub fn isolated_host() -> anyhow::Result<Option<std::path::PathBuf>> {
         ));
         fs::create_dir(&dir)?;
         let test = dir.join(name);
-        #[cfg(windows)]
-        fs::copy(&exe, &test)?;
-        // Never let parallel forks inherit a writable handle to the executable.
-        #[cfg(unix)]
-        assert!(
-            process::Command::new("/bin/cp")
-                .arg(exe)
-                .arg(&test)
-                .status()?
-                .success()
-        );
+        copy_program(&exe, &test)?;
         let mut command = process::Command::new(test);
         // The isolated fixtures have CPU readers, even on a CUDA build host.
         #[cfg(all(target_os = "linux", feature = "cuda"))]
@@ -171,6 +161,48 @@ pub fn isolated_whisper() -> anyhow::Result<Option<std::path::PathBuf>> {
     #[cfg(windows)]
     std::fs::write(dir.join("boubou-whisper.exe"), b"unused")?;
     Ok(Some(dir))
+}
+
+/// Copy a program that a test then runs.
+///
+/// On Unix, a child process copies the file so the test process never holds
+/// the destination open for writing. A program that another test thread starts
+/// at that moment would inherit such a handle, and running the copy would fail
+/// with "Text file busy" until that child finished starting.
+pub fn copy_program(source: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let output = Command::new("/bin/cp")
+            .arg("--")
+            .arg(source)
+            .arg(target)
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            let message = if detail.is_empty() {
+                format!(
+                    "Could not copy {} to {} ({})",
+                    source.display(),
+                    target.display(),
+                    output.status
+                )
+            } else {
+                format!(
+                    "Could not copy {} to {}: {detail}",
+                    source.display(),
+                    target.display()
+                )
+            };
+            return Err(std::io::Error::other(message));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        std::fs::copy(source, target)?;
+        Ok(())
+    }
 }
 
 /// Write a program that a test then runs.
@@ -294,5 +326,84 @@ pub fn gguf() -> crate::models::pin::Manifest {
             sha256: crate::digest::sha256(&b"gguf"[..]).unwrap(),
         }],
         voices: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_program_preserves_executability_under_parallel_spawns() {
+        if passed_alone() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let copied_exe = dir
+            .path()
+            .join(format!("copied-host{}", env::consts::EXE_SUFFIX));
+        copy_program(&env::current_exe().unwrap(), &copied_exe).unwrap();
+        let listed = Command::new(&copied_exe)
+            .args(["--list", "--exact", "copy_program_probe_absent"])
+            .output()
+            .unwrap();
+        assert!(listed.status.success(), "{listed:?}");
+
+        #[cfg(unix)]
+        {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+
+            let source = dir.path().join("source.sh");
+            let script = format!(
+                "#!/bin/sh\nprintf 'copied-ok\\n'\n# {}\n",
+                "x".repeat(64 * 1024)
+            );
+            write_program(&source, &script);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let spawners: Vec<_> = (0..4)
+                .map(|_| {
+                    let stop = Arc::clone(&stop);
+                    thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            let status =
+                                Command::new("/bin/sh").args(["-c", ":"]).status().unwrap();
+                            assert!(status.success());
+                        }
+                    })
+                })
+                .collect();
+
+            let result = std::panic::catch_unwind(|| {
+                for index in 0..25 {
+                    let target = dir.path().join(format!("-copy-{index}.sh"));
+                    copy_program(&source, &target).unwrap();
+                    let output = Command::new(&target).output().unwrap();
+                    assert!(output.status.success(), "{output:?}");
+                    assert_eq!(output.stdout, b"copied-ok\n");
+                }
+            });
+
+            stop.store(true, Ordering::Relaxed);
+            for handle in spawners {
+                handle.join().unwrap();
+            }
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_program_reports_a_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-program");
+        let target = dir.path().join("copied-program");
+        let error = copy_program(&missing, &target).unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert!(!target.exists());
     }
 }

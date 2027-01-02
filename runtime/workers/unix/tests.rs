@@ -259,14 +259,12 @@ fn a_worker_receives_only_the_descriptors_meant_for_it() -> Result<()> {
 
 #[test]
 fn a_pinned_reader_gets_no_writable_charge() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir()?;
     let probe = dir.path().join("reader");
-    std::fs::write(
+    crate::test_support::write_program(
         &probe,
         "#!/bin/sh\nif [ -e /dev/fd/5 ]; then echo exposed; else echo private; fi >&4\nread -r _ <&4\n",
-    )?;
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700))?;
+    );
     let mut command = Server::command(probe);
     command.arg("--bb1").env(FILES, "");
     let charge = File::create_new(dir.path().join("record"))?;
