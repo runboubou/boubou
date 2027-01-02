@@ -59,7 +59,12 @@ fn lines(
         if line.chars().count() > MAX_INPUT_CHARS {
             stderr(format!("{TOO_LONG}\n"))?;
         } else if !line.trim().is_empty() {
-            speak(line)?;
+            match speak(line) {
+                Err(e) if matches!(e.downcast_ref(), Some(InferenceError::InvalidInput)) => {
+                    stderr(format!("{UNREADABLE_INPUT}\n"))?;
+                }
+                result => result?,
+            }
         }
     }
 }
@@ -179,6 +184,7 @@ mod tests {
                 b" \n".to_vec(),
                 b"One?\n".to_vec(),
                 split,
+                b"reject\n".to_vec(),
                 b"Two.\r\n".to_vec(),
                 end.as_bytes().to_vec(),
             ]
@@ -187,6 +193,7 @@ mod tests {
             lines(
                 || Ok(input.next().unwrap()),
                 |line| {
+                    ensure!(line != "reject", InferenceError::InvalidInput);
                     heard.push(line.to_owned());
                     Ok(())
                 },
