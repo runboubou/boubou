@@ -407,7 +407,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "boubou"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "block2",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "boubou-candle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "boubou-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "boubou-game-link"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "boubou-runtime",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "boubou-llama"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "boubou-onnx"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "boubou-pocket"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "boubou-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "boubou-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "boubou-whisper"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "data-encoding",
