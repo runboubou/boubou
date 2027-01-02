@@ -20,11 +20,11 @@
   <a href="https://runboubou.com/research/">Research</a>
 </p>
 
-## Install BouBou v0.1.0
+## Install BouBou v0.1.1
 
 Download the installer or run **one** command for your system.
 
-**macOS 15+** (Apple silicon) · [BouBou.dmg](https://dl.runboubou.com/macos/0.1.0/BouBou.dmg)
+**macOS 15+** (Apple silicon) · [BouBou.dmg](https://dl.runboubou.com/macos/0.1.1/BouBou.dmg)
 
 ```sh
 curl -fsSL https://runboubou.com/install.sh | sh
@@ -34,7 +34,7 @@ curl -fsSL https://runboubou.com/install.sh | sh
 brew install boubou
 ```
 
-**Windows 11** (x64, PowerShell) · [BouBou-Setup.exe](https://dl.runboubou.com/windows/0.1.0/BouBou-Setup.exe)
+**Windows 11** (x64, PowerShell) · [BouBou-Setup.exe](https://dl.runboubou.com/windows/0.1.1/BouBou-Setup.exe)
 
 ```powershell
 irm https://runboubou.com/install.ps1 | iex
@@ -44,7 +44,7 @@ irm https://runboubou.com/install.ps1 | iex
 winget install BouBou
 ```
 
-**Linux** (x86_64, glibc) · [.tar.gz](https://dl.runboubou.com/linux/0.1.0/BouBou-linux-x64.tar.gz) · [.deb](https://dl.runboubou.com/linux/0.1.0/BouBou-linux-x64.deb) · [.rpm](https://dl.runboubou.com/linux/0.1.0/BouBou-linux-x64.rpm)
+**Linux** (x86_64, glibc) · [.tar.gz](https://dl.runboubou.com/linux/0.1.1/BouBou-linux-x64.tar.gz) · [.deb](https://dl.runboubou.com/linux/0.1.1/BouBou-linux-x64.deb) · [.rpm](https://dl.runboubou.com/linux/0.1.1/BouBou-linux-x64.rpm)
 
 ```sh
 curl -fsSL https://runboubou.com/install.sh | sh
